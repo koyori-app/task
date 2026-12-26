@@ -1,9 +1,11 @@
 import { describe, it, expect } from 'vitest';
 import {
+  buildSelectOptions,
   CUSTOM_FIELD_TYPES,
   customFieldTypeMeta,
+  moveSelectOptionRow,
   parseSelectOptions,
-  serializeSelectOptions,
+  toSelectOptionRows,
 } from '../custom-field-types';
 
 describe('CUSTOM_FIELD_TYPES', () => {
@@ -51,61 +53,130 @@ describe('parseSelectOptions', () => {
     expect(parseSelectOptions('')).toEqual([]);
     expect(parseSelectOptions(' \n \n')).toEqual([]);
   });
+});
 
-  // backend は label !== value を許可し、タスク表示には label を使う。
-  // 編集 UI は value のみを行として扱うため、既存 options を渡して label を引き継ぐ。
-  it('既存 options を渡すと value 一致の label を引き継ぐ（表示名を value で潰さない）', () => {
-    const existing = [
-      { label: '優先度：高', value: 'high' },
-      { label: '低め', value: 'low' },
-    ];
-    expect(parseSelectOptions('high\nlow', existing)).toEqual(existing);
-  });
-
-  it('既存にない value は label = value になる（新規追加分）', () => {
-    const existing = [{ label: '優先度：高', value: 'high' }];
-    expect(parseSelectOptions('high\nmid', existing)).toEqual([
-      { label: '優先度：高', value: 'high' },
-      { label: 'mid', value: 'mid' },
+describe('toSelectOptionRows', () => {
+  it('options を順番どおりに行へ変換する', () => {
+    expect(
+      toSelectOptionRows([
+        { label: '優先度：高', value: 'high' },
+        { label: '低め', value: 'low' },
+      ]),
+    ).toEqual([
+      { value: 'high', label: '優先度：高' },
+      { value: 'low', label: '低め' },
     ]);
   });
 
-  it('行から消えた既存 option は結果に残らない', () => {
-    const existing = [
-      { label: '優先度：高', value: 'high' },
-      { label: '低め', value: 'low' },
-    ];
-    expect(parseSelectOptions('high', existing)).toEqual([{ label: '優先度：高', value: 'high' }]);
-  });
-
-  it('existing が配列でない・要素が壊れている場合は label = value にフォールバックする', () => {
-    expect(parseSelectOptions('high', null)).toEqual([{ label: 'high', value: 'high' }]);
-    expect(parseSelectOptions('high', 'not-an-array')).toEqual([{ label: 'high', value: 'high' }]);
-    expect(parseSelectOptions('high', [{ value: 'high' }, null, 42])).toEqual([
-      { label: 'high', value: 'high' },
-    ]);
+  it('配列でない値と壊れた要素を捨てる', () => {
+    expect(toSelectOptionRows(null)).toEqual([]);
+    expect(toSelectOptionRows('高')).toEqual([]);
+    expect(
+      toSelectOptionRows([
+        null,
+        42,
+        { label: '高' },
+        { value: '中' },
+        { label: '低', value: '低' },
+      ]),
+    ).toEqual([{ value: '低', label: '低' }]);
   });
 });
 
-describe('serializeSelectOptions', () => {
-  it('options 配列を 1 行に 1 つのテキストへ戻す（parseSelectOptions の逆）', () => {
+describe('buildSelectOptions', () => {
+  it('既存の行は表示名を変えても value を保つ', () => {
+    expect(buildSelectOptions([{ value: 'high', label: ' 最優先 ' }])).toEqual({
+      options: [{ label: '最優先', value: 'high' }],
+    });
+  });
+
+  it('変わっていない既存の行は、表示名の前後の空白も元のまま残す', () => {
+    const original = [
+      { value: 'm', label: ' M ' },
+      { value: 'l', label: ' L ' },
+    ];
+    expect(buildSelectOptions([{ value: 'l', label: 'L' }, original[0]], original)).toEqual({
+      options: [
+        { label: 'L', value: 'l' },
+        { label: ' M ', value: 'm' },
+      ],
+    });
+  });
+
+  it('新しい行は value = label になり、空の新しい行は捨てる', () => {
     expect(
-      serializeSelectOptions([
-        { label: '高', value: '高' },
-        { label: '中', value: '中' },
+      buildSelectOptions([
+        { value: 'high', label: '高' },
+        { value: null, label: '  ' },
+        { value: null, label: ' 中 ' },
       ]),
-    ).toBe('高\n中');
+    ).toEqual({
+      options: [
+        { label: '高', value: 'high' },
+        { label: '中', value: '中' },
+      ],
+    });
   });
 
-  it('parseSelectOptions とラウンドトリップする', () => {
-    const text = '高\n中\n低';
-    expect(serializeSelectOptions(parseSelectOptions(text))).toBe(text);
+  it('既存の行の空の表示名はエラーになる', () => {
+    expect(buildSelectOptions([{ value: 'high', label: ' ' }])).toEqual({
+      error: '選択肢の表示名を入力してください',
+    });
   });
 
-  it('配列でない値・value を持たない要素は安全に無視する', () => {
-    expect(serializeSelectOptions(null)).toBe('');
-    expect(serializeSelectOptions(undefined)).toBe('');
-    expect(serializeSelectOptions('高')).toBe('');
-    expect(serializeSelectOptions([{ label: '高' }, { value: '中' }])).toBe('中');
+  it('選択肢が 0 件ならエラーになる', () => {
+    const error = '選択肢を1行に1つ以上入力してください';
+    expect(buildSelectOptions([])).toEqual({ error });
+    expect(buildSelectOptions([{ value: null, label: '' }])).toEqual({ error });
+  });
+
+  it('新しい行が既存の行の value と重なれば、相手の表示名をエラーに入れる（並び順によらない）', () => {
+    const existing = { value: 'high', label: '優先度：高' };
+    const added = { value: null, label: 'high' };
+    const error = '「優先度：高」と同じ値の選択肢がすでにあります';
+    expect(buildSelectOptions([existing, added])).toEqual({ error });
+    expect(buildSelectOptions([added, existing])).toEqual({ error });
+  });
+
+  it('新しい行どうしの重複はエラーになる', () => {
+    expect(
+      buildSelectOptions([
+        { value: null, label: '中' },
+        { value: null, label: '中 ' },
+      ]),
+    ).toEqual({ error: '「中」と同じ値の選択肢がすでにあります' });
+  });
+
+  it('表示名が同じでも value が違えば通る', () => {
+    expect(
+      buildSelectOptions([
+        { value: 'high', label: '高' },
+        { value: null, label: '高' },
+      ]),
+    ).toEqual({
+      options: [
+        { label: '高', value: 'high' },
+        { label: '高', value: '高' },
+      ],
+    });
+  });
+});
+
+describe('moveSelectOptionRow', () => {
+  const rows = [
+    { value: 'a', label: 'A' },
+    { value: 'b', label: 'B' },
+    { value: null, label: 'C' },
+  ];
+
+  it('行を 1 つ上・下へ動かし、元の配列は変えない', () => {
+    expect(moveSelectOptionRow(rows, 1, -1)).toEqual([rows[1], rows[0], rows[2]]);
+    expect(moveSelectOptionRow(rows, 1, 1)).toEqual([rows[0], rows[2], rows[1]]);
+    expect(rows.map((row) => row.label)).toEqual(['A', 'B', 'C']);
+  });
+
+  it('先頭を上へ・末尾を下へは元の配列のまま', () => {
+    expect(moveSelectOptionRow(rows, 0, -1)).toBe(rows);
+    expect(moveSelectOptionRow(rows, 2, 1)).toBe(rows);
   });
 });

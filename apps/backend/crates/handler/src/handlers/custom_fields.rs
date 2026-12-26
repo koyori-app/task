@@ -83,7 +83,7 @@ pub async fn create_custom_field(
     request_body = UpdateCustomFieldRequest,
     responses(
         (status = 200, description = "更新後のカスタムフィールド", body = ProjectCustomFieldResponse),
-        (status = 409, description = "変更後の名前のカスタムフィールドがプロジェクトにすでにある（一意制約の違反）", body = ServerError),
+        (status = 409, description = "変更後の名前のカスタムフィールドがすでにある、または外す選択肢を使っているタスクがある", body = ServerError),
         CrudErrors,
         BadInputErrors,
     )
