@@ -1391,6 +1391,156 @@ async fn github_issue_sync_suite() {
         &app,
     ))
     .await;
+
+    // 13. 直らない失敗では書き戻しの要求を下ろし、一時的な失敗では残す
+    Box::pin(permanent_push_failures_drop_the_request(
+        &app,
+        &mock_server,
+        &github,
+    ))
+    .await;
+}
+
+/// 再試行しても直らない応答では要求を下ろし（残すとスイープが 5 分ごとに積み直し続ける）、
+/// レート制限と相手の障害では残す（TASK-874）
+async fn permanent_push_failures_drop_the_request(
+    app: &TestApp,
+    mock_server: &MockServer,
+    github: &common::settings::GithubAppSettings,
+) {
+    let message = |status: u16, message: &str| {
+        ResponseTemplate::new(status).set_body_json(serde_json::json!({ "message": message }))
+    };
+    let archived = "Repository was archived so is read-only.";
+    // （場合の名、応答、要求が下りるか）
+    let cases = [
+        ("404", message(404, "Not Found"), true),
+        ("410", message(410, "This issue was deleted"), true),
+        (
+            "422",
+            ResponseTemplate::new(422).set_body_json(serde_json::json!({
+                "message": "Validation Failed",
+                "errors": [{
+                    "resource": "Issue",
+                    "code": "custom",
+                    "field": "body",
+                    "message": "body is too long (maximum is 65536 characters)"
+                }]
+            })),
+            true,
+        ),
+        (
+            "422 + 連続した書き込みの制限",
+            ResponseTemplate::new(422).set_body_json(serde_json::json!({
+                "message": "Validation Failed",
+                "errors": [{
+                    "resource": "Issue",
+                    "code": "custom",
+                    "field": "body",
+                    "message": "was submitted too quickly"
+                }]
+            })),
+            false,
+        ),
+        (
+            "403 + retry-after",
+            message(403, "Forbidden").insert_header("retry-after", "60"),
+            false,
+        ),
+        (
+            "403 + 一次制限の使い切り",
+            message(403, "Forbidden")
+                .insert_header("x-ratelimit-remaining", "0")
+                .insert_header("x-ratelimit-reset", "1893456000"),
+            false,
+        ),
+        (
+            "403 + 二次制限の本文",
+            message(
+                403,
+                "You have exceeded a secondary rate limit. Please wait a few minutes before you try again.",
+            ),
+            false,
+        ),
+        ("429", message(429, "Too Many Requests"), false),
+        ("503", message(503, "Service Unavailable"), false),
+        // 最後に置く。下りた後の保存し直しをこのタスクで確かめる
+        ("403", message(403, archived), true),
+    ];
+
+    let owner = app.insert_user(false, false).await;
+    let tp = app.insert_tenant_project(owner.id).await;
+    seed_statuses(app, tp.project_id).await;
+    insert_integration(app, tp.project_id, owner.id).await;
+    import_project(&app.state.db, &app.state.http_client, github, tp.project_id)
+        .await
+        .expect("import");
+    let imported = link_for_number(app, tp.project_id, 1).await;
+    let task_id = imported.task_id;
+    let save_title = |title: String| async move {
+        let task = tasks::Entity::find_by_id(task_id)
+            .one(&app.state.db)
+            .await
+            .expect("query task")
+            .expect("task");
+        let mut active: tasks::ActiveModel = task.into();
+        active.title = Set(title);
+        active.update(&app.state.db).await.expect("update task");
+        assert!(
+            mark_pending_push(&app.state.db, task_id)
+                .await
+                .expect("mark pending")
+        );
+    };
+    let push = || {
+        push_task(
+            &app.state.db,
+            &app.state.http_client,
+            &app.state.settings,
+            task_id,
+        )
+    };
+
+    for (name, response, dropped) in cases {
+        save_title(format!("書き戻せない変更（{name}）")).await;
+        Mock::given(method("PATCH"))
+            .and(path_regex(r"^/repos/acme/backend/issues/\d+$"))
+            .respond_with(response)
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(mock_server)
+            .await;
+        let before_patches = patch_count(mock_server).await;
+
+        let pushed = push().await;
+        assert_eq!(pushed.is_ok(), dropped, "{name}: {pushed:?}");
+        assert_eq!(
+            patch_count(mock_server).await,
+            before_patches + 1,
+            "{name}: PATCH は 1 回"
+        );
+        let link = link_for_number(app, tp.project_id, 1).await;
+        assert_eq!(link.pending_push, !dropped, "{name}");
+        assert_eq!(
+            link.synced_hash, imported.synced_hash,
+            "{name}: 書けていないので同期済みにしない"
+        );
+        let swept = service::github::sync::find_pending_push_tasks(&app.state.db)
+            .await
+            .expect("find pending");
+        assert_eq!(swept.contains(&task_id), !dropped, "{name}: スイープの対象");
+    }
+
+    // 下りた後でも、保存し直せば書き戻す
+    save_title("保存し直した題".into()).await;
+    let before_patches = patch_count(mock_server).await;
+    push().await.expect("push after a dropped request");
+    assert_eq!(patch_count(mock_server).await, before_patches + 1);
+    let link = link_for_number(app, tp.project_id, 1).await;
+    assert!(!link.pending_push);
+    assert_ne!(link.synced_hash, imported.synced_hash);
+
+    app.cleanup_user(owner.id).await;
 }
 
 /// 閉じた Issue の反映と取り込みを、既定の完了を未完了に変える操作と重ねると、付け替わった先の
