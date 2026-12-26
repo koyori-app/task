@@ -106,7 +106,8 @@ const props = defineProps<{
 
 /**
  * スレッドの中の返信の編集・削除の失敗。一覧にも出す。別のタスクへ移って戻るとスレッドが
- * 閉じていて、返信の中だけでは気づけない
+ * 閉じていて、返信の中だけでは気づけない。絞り込みが「履歴」で親コメントの行を描かない
+ * ときは、親の分も出す
  */
 const replyOperationFailures = computed(() => {
   const failures: {
@@ -118,7 +119,8 @@ const replyOperationFailures = computed(() => {
   }[] = [];
   const { onClearUpdateError, onClearDeleteError } = props;
   for (const thread of props.threads) {
-    for (const { id } of thread.replies) {
+    const comments = showsComments.value ? thread.replies : [thread, ...thread.replies];
+    for (const { id } of comments) {
       const operation = props.commentOperations?.[id];
       if (operation?.updateError) {
         failures.push({

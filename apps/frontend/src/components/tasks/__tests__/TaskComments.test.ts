@@ -1233,6 +1233,37 @@ describe('TaskComments', () => {
     },
   );
 
+  it('絞り込みが「履歴」のときは、親コメントの失敗も入力欄の下に出し、スレッドを開ける', async () => {
+    const onClearDeleteError = vi.fn();
+    const wrapper = mountComments({
+      threads: [thread('c-1', '親1'), thread('c-2', '親2')],
+      filter: 'history',
+      onClearDeleteError,
+      commentOperations: {
+        'c-1': {
+          updating: false,
+          deleting: false,
+          updateError: null,
+          deleteError: 'コメントを削除できませんでした（boom）',
+        },
+      },
+    });
+    expect(wrapper.get('form').text()).toContain('コメントを削除できませんでした（boom）');
+    await wrapper.get('form button[aria-label="コメントの削除の失敗を閉じる"]').trigger('click');
+    expect(onClearDeleteError).toHaveBeenCalledExactlyOnceWith('c-1');
+
+    const open = wrapper.findAll('button').find((b) => b.text() === 'スレッドを開く');
+    await open!.trigger('click');
+    expect(wrapper.findAll('[data-task-comment]')[0].text()).toContain(
+      'コメントを削除できませんでした（boom）',
+    );
+
+    // 絞り込みを戻せば行の中に出るので、入力欄の下には重ねない
+    await wrapper.get('button[aria-label="コメント一覧へ戻る"]').trigger('click');
+    await wrapper.setProps({ filter: 'all' });
+    expect(wrapper.get('form').text()).not.toContain('コメントを削除できませんでした');
+  });
+
   it.each([
     ['更新', 'updateError', 'onClearUpdateError'],
     ['削除', 'deleteError', 'onClearDeleteError'],
