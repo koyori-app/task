@@ -1,5 +1,5 @@
 import { useQueryClient, type QueryClient } from '@tanstack/vue-query';
-import { shallowReactive } from 'vue';
+import { shallowReactive, toValue, watch, type MaybeRefOrGetter } from 'vue';
 
 type OperationState = { status: 'pending' } | { status: 'failed'; error: unknown };
 
@@ -56,4 +56,20 @@ export function useOperationStates() {
       }
     },
   };
+}
+
+/**
+ * 選んでいるテナントが替わったら（未選択になったときも）、前のテナントの処理中と失敗を捨てる。
+ * キーはテナントの UUID で始まる。
+ */
+export function useDiscardOperationsOnTenantSwitch(
+  tenantId: MaybeRefOrGetter<string | null>,
+): void {
+  const operations = useOperationStates();
+  watch(
+    () => toValue(tenantId),
+    (_, left) => {
+      if (left !== null) operations.discard(`${left}/`);
+    },
+  );
 }

@@ -85,8 +85,10 @@ const {
     ids: { method: string; id: string | null }[];
     holdDelete: boolean;
     rejectDelete: boolean;
+    /** true の間は DELETE を通信エラーで落とす */
+    networkDown: boolean;
     releaseDelete?: () => void;
-  } = { ids: [], holdDelete: false, rejectDelete: false };
+  } = { ids: [], holdDelete: false, rejectDelete: false, networkDown: false };
 
   const fetchMock = async (input: Request) => {
     const url = input.url;
@@ -94,6 +96,7 @@ const {
     if (method !== 'GET') {
       writeControl.ids.push({ method, id: input.headers.get('X-Task-Mutation-Id') });
     }
+    if (method === 'DELETE' && writeControl.networkDown) throw new TypeError('Failed to fetch');
     if (method === 'DELETE' && writeControl.holdDelete) {
       await new Promise<void>((resolve) => (writeControl.releaseDelete = resolve));
     }
@@ -286,6 +289,7 @@ describe('useTaskDetail のキャッシュ同期', () => {
     writeControl.ids = [];
     writeControl.holdDelete = false;
     writeControl.rejectDelete = false;
+    writeControl.networkDown = false;
     resetMutationIds();
   });
 
@@ -1270,9 +1274,103 @@ describe('useTaskDetail のキャッシュ同期', () => {
       expect(queryClient.getQueryData(otherTaskQueryKey)).toBeDefined();
       // 移った先の画面を閉じたり、一覧へ飛ばしたりしない
       expect(onAfterDelete).not.toHaveBeenCalled();
+
+      taskId.value = TASK_SEQ_KEY;
+      await flushPromises();
+      expect(detail.deleteError.value).toBeNull();
     });
 
-    it('削除に失敗してから別のタスクへ移ったら、エラーを残さない', async () => {
+    it('削除の後の処理が例外を投げても、削除の失敗として出さない', async () => {
+      mountHost();
+      await flushPromises();
+      // 後の処理の例外は握り潰さず、未処理の拒否として出る
+      const unhandled = vi.fn();
+      const listeners = process.listeners('unhandledRejection');
+      process.removeAllListeners('unhandledRejection');
+      process.on('unhandledRejection', unhandled);
+      try {
+        onAfterDelete.mockImplementation(() => {
+          throw new Error('移動に失敗');
+        });
+        detail.confirmDelete();
+        await flushPromises();
+        expect(onAfterDelete).toHaveBeenCalledTimes(1);
+        expect(detail.deleteError.value).toBeNull();
+        await vi.waitFor(() => expect(unhandled).toHaveBeenCalledTimes(1));
+      } finally {
+        process.removeAllListeners('unhandledRejection');
+        for (const listener of listeners) process.on('unhandledRejection', listener);
+      }
+    });
+
+    it('通信の失敗では、一覧の取り直しを待たずに失敗を出す', async () => {
+      mountHost();
+      await flushPromises();
+      vi.spyOn(queryClient, 'invalidateQueries').mockReturnValue(new Promise(() => {}));
+      writeControl.networkDown = true;
+      detail.confirmDelete();
+      await flushPromises();
+      expect(queryClient.invalidateQueries).toHaveBeenCalled();
+      expect(detail.deleteError.value).toBe('タスクの削除に失敗しました');
+    });
+
+    it('画面を閉じた後に削除が失敗しても、同じタスクを開き直すと出す', async () => {
+      const host = mountHost();
+      await flushPromises();
+      writeControl.holdDelete = true;
+      writeControl.rejectDelete = true;
+      detail.confirmDelete();
+      await flushPromises();
+      host.unmount();
+      writeControl.releaseDelete!();
+      await flushPromises();
+
+      mountHost(OTHER_TASK_SEQ_KEY);
+      await flushPromises();
+      expect(detail.deleteError.value).toBeNull();
+      mountHost();
+      await flushPromises();
+      expect(detail.deleteError.value).toBe('タスクの削除に失敗しました');
+    });
+
+    it('閉じた削除の失敗は、移って戻っても出さない', async () => {
+      const taskId = ref(TASK_SEQ_KEY);
+      mountHost(taskId);
+      await flushPromises();
+      writeControl.rejectDelete = true;
+      detail.confirmDelete();
+      await flushPromises();
+      detail.dismissDeleteError();
+      expect(detail.deleteError.value).toBeNull();
+
+      for (const id of [OTHER_TASK_SEQ_KEY, TASK_SEQ_KEY]) {
+        taskId.value = id;
+        await flushPromises();
+      }
+      expect(detail.deleteError.value).toBeNull();
+    });
+
+    it('失敗の後でもう一度削除すると、応答を待つ間は失敗を出さず、成功すれば今までどおり終わる', async () => {
+      mountHost();
+      await flushPromises();
+      writeControl.rejectDelete = true;
+      detail.confirmDelete();
+      await flushPromises();
+      expect(detail.deleteError.value).toBe('タスクの削除に失敗しました');
+
+      writeControl.rejectDelete = false;
+      writeControl.holdDelete = true;
+      detail.confirmDelete();
+      await flushPromises();
+      expect(detail.deleteError.value).toBeNull();
+      expect(onAfterDelete).not.toHaveBeenCalled();
+      writeControl.releaseDelete!();
+      await flushPromises();
+      expect(detail.deleteError.value).toBeNull();
+      expect(onAfterDelete).toHaveBeenCalledTimes(1);
+    });
+
+    it('削除に失敗してから別のタスクへ移ったら移った先には出さず、戻るとまた出す', async () => {
       const taskId = ref(TASK_SEQ_KEY);
       mountHost(taskId);
       await flushPromises();
@@ -1284,6 +1382,29 @@ describe('useTaskDetail のキャッシュ同期', () => {
       taskId.value = OTHER_TASK_SEQ_KEY;
       await flushPromises();
       expect(detail.deleteError.value).toBeNull();
+
+      taskId.value = TASK_SEQ_KEY;
+      await flushPromises();
+      expect(detail.deleteError.value).toBe('タスクの削除に失敗しました');
+    });
+
+    it('移った先で削除の失敗が届いても、元のタスクへ戻ると出す', async () => {
+      const taskId = ref(TASK_SEQ_KEY);
+      mountHost(taskId);
+      await flushPromises();
+      writeControl.holdDelete = true;
+      writeControl.rejectDelete = true;
+      detail.confirmDelete();
+      await flushPromises();
+      taskId.value = OTHER_TASK_SEQ_KEY;
+      await flushPromises();
+      writeControl.releaseDelete!();
+      await flushPromises();
+      expect(detail.deleteError.value).toBeNull();
+
+      taskId.value = TASK_SEQ_KEY;
+      await flushPromises();
+      expect(detail.deleteError.value).toBe('タスクの削除に失敗しました');
     });
 
     it.each([

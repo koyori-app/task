@@ -1,8 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 import { mount } from '@vue/test-utils';
 import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
+import { nextTick, ref } from 'vue';
 
-import { useOperationStates } from '../useOperationStates';
+import { useDiscardOperationsOnTenantSwitch, useOperationStates } from '../useOperationStates';
 
 function use(queryClient = new QueryClient()) {
   let states!: ReturnType<typeof useOperationStates>;
@@ -88,5 +89,43 @@ describe('useOperationStates', () => {
     void use(queryClient).run('a/', never);
     expect(use(queryClient).state('a/')?.status).toBe('pending');
     expect(use().state('a/')).toBeUndefined();
+  });
+
+  it('テナントを切り替えると前のテナントの分だけを捨て、後から届いた失敗も載せない', async () => {
+    const tenant = ref<string | null>(null);
+    let states!: ReturnType<typeof useOperationStates>;
+    mount(
+      {
+        setup() {
+          states = useOperationStates();
+          useDiscardOperationsOnTenantSwitch(tenant);
+          return () => null;
+        },
+      },
+      { global: { plugins: [[VueQueryPlugin, { queryClient: new QueryClient() }]] } },
+    );
+    const fail = () => Promise.reject(new Error('失敗'));
+    await states.run('a/failed/', fail);
+    await states.run('b/failed/', fail);
+    let reject!: (error: Error) => void;
+    const running = states.run('a/pending/', () => new Promise<void>((_, r) => (reject = r)));
+
+    // 選択が決まっただけでは消さない
+    tenant.value = 'a';
+    await nextTick();
+    expect(states.state('a/failed/')?.status).toBe('failed');
+
+    tenant.value = 'b';
+    await nextTick();
+    reject(new Error('遅れた失敗'));
+    await running;
+    expect(states.state('a/failed/')).toBeUndefined();
+    expect(states.state('a/pending/')).toBeUndefined();
+    expect(states.state('b/failed/')?.status).toBe('failed');
+
+    // 未選択になったときも、前のテナントの分を捨てる
+    tenant.value = null;
+    await nextTick();
+    expect(states.state('b/failed/')).toBeUndefined();
   });
 });

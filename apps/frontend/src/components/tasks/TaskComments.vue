@@ -6,7 +6,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, useTemplateRef, wa
 import CommentEditor from '@/components/tasks/CommentEditor.vue';
 import TaskActivityEntry from '@/components/tasks/TaskActivityEntry.vue';
 import TaskCommentItem from '@/components/tasks/TaskCommentItem.vue';
-import { Button, Skeleton, Spinner } from '@koyori-app/ui-vue';
+import { Alert, Button, Skeleton, Spinner } from '@koyori-app/ui-vue';
 import {
   beginCommentDraftSend,
   getCommentDraft,
@@ -78,14 +78,8 @@ const props = defineProps<{
   submitPending?: boolean;
   /** 新規投稿の失敗。新規投稿フォームの直下に出す */
   submitError?: string | null;
-  /**
-   * 返信の失敗。`replyErrorThreadId` のスレッドの中にだけ出す。
-   *
-   * 新規投稿の `submitError` と表示の文脈を分ける（片方の失敗がもう片方の
-   * 入力欄の下に出ると、どちらが失敗したのか分からない）。
-   */
-  replyError?: string | null;
-  replyErrorThreadId?: string | null;
+  /** 返信の失敗（スレッドの ID → 文言）。そのスレッドの中と、一覧の入力欄の下に出す */
+  replyErrors?: Record<string, string>;
   /** 更新リクエスト進行中のコメント ID */
   updatingCommentId?: string | null;
   /** 更新失敗のメッセージと対象コメント ID（当該コメントの中に出す） */
@@ -105,8 +99,10 @@ const props = defineProps<{
   onUpdate: (commentId: string, body: string) => Promise<boolean>;
   /** 削除の確定（useTaskComments.deleteComment） */
   onDelete: (commentId: string) => Promise<boolean>;
-  /** 返信フォームを開き直すときに前回の失敗表示を消す（useTaskComments.clearReplyError） */
-  onClearReplyError?: () => void;
+  /** 新規投稿の失敗を閉じる（useTaskComments.dismissSubmitError） */
+  onDismissSubmitError?: () => void;
+  /** 返信の失敗を閉じる（useTaskComments.dismissReplyError） */
+  onDismissReplyError?: (threadId: string) => void;
   /** 編集 UI の開閉で前回の失敗表示を消す（useTaskComments.clearUpdateError） */
   onClearUpdateError?: () => void;
   /** 削除確認の開閉で前回の失敗表示を消す（useTaskComments.clearDeleteError） */
@@ -291,12 +287,10 @@ async function submitDraft() {
 }
 
 function showThread(threadId: string) {
-  props.onClearReplyError?.();
   openThreadId.value = threadId;
 }
 
 function backToList() {
-  props.onClearReplyError?.();
   openThreadId.value = null;
 }
 
@@ -384,12 +378,13 @@ async function deleteThread(threadId: string) {
             :on-clear-delete-error="onClearDeleteError"
           />
 
-          <p
-            v-if="replyError && replyErrorThreadId === openThread.id"
-            class="px-2 text-xs text-destructive"
-          >
-            {{ replyError }}
-          </p>
+          <Alert
+            v-if="replyErrors?.[openThread.id]"
+            class="mx-2"
+            :message="replyErrors[openThread.id]"
+            dismiss-label="返信の失敗を閉じる"
+            :on-dismiss="onDismissReplyError && (() => onDismissReplyError?.(openThread!.id))"
+          />
         </template>
 
         <template v-else>
@@ -574,10 +569,27 @@ async function deleteThread(threadId: string) {
         新規投稿の失敗は一覧の文脈でだけ出す。入力欄は一覧とスレッドで共有なので、
         そのまま出すとスレッドを開いた瞬間「まだ送っていない返信が失敗した」ように見える。
         消さずに隠すのは、下書きと同じで一覧へ戻れば理由がまた読めるようにするため。
+        返信の失敗は一覧にも出す。別のタスクへ移って戻るとスレッドが閉じていて、中だけでは気づけない。
       -->
-      <p v-if="submitError && !openThread" class="mt-1 text-xs text-destructive">
-        {{ submitError }}
-      </p>
+      <template v-if="!openThread">
+        <Alert
+          v-if="submitError"
+          class="mt-1"
+          :message="submitError"
+          dismiss-label="投稿の失敗を閉じる"
+          :on-dismiss="onDismissSubmitError"
+        />
+        <Alert
+          v-for="(message, threadId) in replyErrors"
+          :key="threadId"
+          class="mt-1"
+          :message="message"
+          retry-label="スレッドを開く"
+          :on-retry="() => showThread(threadId)"
+          dismiss-label="返信の失敗を閉じる"
+          :on-dismiss="onDismissReplyError && (() => onDismissReplyError?.(threadId))"
+        />
+      </template>
     </form>
   </section>
 </template>

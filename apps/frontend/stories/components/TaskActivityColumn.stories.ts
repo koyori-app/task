@@ -1,5 +1,5 @@
 import type { Meta, StoryObj } from '@storybook/vue3-vite';
-import { expect, waitFor, within } from 'storybook/test';
+import { expect, userEvent, waitFor, within } from 'storybook/test';
 
 import TaskComments from '@/components/tasks/TaskComments.vue';
 import type { CommentThread } from '@/composables/useTaskComments';
@@ -108,6 +108,32 @@ export const ShortHistory: Story = {
     await expect(
       feed.getBoundingClientRect().bottom - last.getBoundingClientRect().bottom,
     ).toBeLessThan(16);
+  },
+};
+
+export const SubmitFailures: Story = {
+  name: '投稿と返信の失敗を入力欄の下に出す',
+  args: {
+    threads: [comment('c-1', '2026-06-20T02:00:00Z', 'コメントです')],
+    submitError: 'コメントを投稿できませんでした（forbidden）',
+    replyErrors: { 'c-1': '返信を投稿できませんでした（thread deleted）' },
+    onDismissSubmitError: () => {},
+    onDismissReplyError: () => {},
+  },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const alerts = await canvas.findAllByRole('alert');
+    await expect(alerts).toHaveLength(2);
+    // 304px の列からはみ出さず、文言も潰れない
+    const form = canvasElement.querySelector('form') as HTMLElement;
+    await expect(form.scrollWidth).toBeLessThanOrEqual(form.clientWidth);
+    for (const alert of alerts) await expect(alert.clientWidth).toBeGreaterThan(80);
+
+    await userEvent.click(canvas.getByRole('button', { name: 'スレッドを開く' }));
+    await expect(canvas.findByText('田中 のスレッド')).resolves.toBeInTheDocument();
+    await expect(canvas.getByRole('alert')).toHaveTextContent('返信を投稿できませんでした');
+    await userEvent.click(canvas.getByRole('button', { name: 'コメント一覧へ戻る' }));
+    await expect(canvas.findAllByRole('alert')).resolves.toHaveLength(2);
   },
 };
 

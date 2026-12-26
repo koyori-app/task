@@ -1,10 +1,12 @@
-import { computed, ref, type MaybeRefOrGetter, toValue, watch } from 'vue';
+import { computed, ref, type MaybeRefOrGetter, toValue } from 'vue';
 import { useQuery, useQueryClient } from '@tanstack/vue-query';
 
 import { fetchClient, apiClient, queryErrorStatus } from '@/lib/api-vue-query';
 import type { components } from '@/generated/api';
 import { useMutationPendingFor } from '@/composables/useMutationPendingFor';
+import { useOperationStates } from '@/composables/useOperationStates';
 import { ACTIVITIES_PATH } from '@/composables/useTaskActivities';
+import { forgeOperationScope } from '@/composables/useTaskForge';
 
 export const LIST_COMMENTS_PATH =
   '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/comments' as const;
@@ -53,23 +55,27 @@ export interface UseTaskCommentsParams {
  * タスクコメント（一覧・投稿・編集・削除）のロジック。
  * useTaskDetail と同じ流儀: vue-query の一覧 query + apiClient.useMutation、
  * mutateAsync の Promise 側でキャッシュ更新（query key は開始時点で固定）、
- * 失敗はエラー ref に積んで表示側へ渡す。
+ * 編集・削除の失敗はエラー ref に、投稿の失敗は宛先ごとに `useOperationStates` に持って表示側へ渡す。
  * コメントは client 取得のため、失敗してもページ本体（タスク詳細）には影響しない。
  */
 export function useTaskComments(params: UseTaskCommentsParams) {
   const tenantId = computed(() => toValue(params.tenantId) ?? null);
   const projectId = computed(() => toValue(params.projectId) ?? null);
   const taskId = computed(() => String(toValue(params.taskId) ?? ''));
-  /** 投稿の宛先。taskId は表示用の ID で、別のテナントに同じ値がありうるので 3 つで見る */
-  const target = computed(() => [tenantId.value, projectId.value, taskId.value].join('/'));
 
   const queryClient = useQueryClient();
+  const operations = useOperationStates();
 
-  /** 新規投稿の失敗。返信の失敗は replyError に分け、それぞれのフォーム直下に出す */
-  const submitError = ref<string | null>(null);
-  const replyError = ref<string | null>(null);
-  /** 返信に失敗したスレッドの ID。返信フォームの直下にエラーを出すために持つ */
-  const replyErrorThreadId = ref<string | null>(null);
+  /** 投稿の宛先。新規と返信先のスレッドごとに分ける */
+  function submitKey(parentCommentId?: string | null) {
+    const scope = forgeOperationScope(tenantId.value, projectId.value, taskId.value);
+    return `${scope}comment/${parentCommentId ? `reply/${parentCommentId}` : 'new'}/`;
+  }
+  function submitFailure(summary: string, parentCommentId?: string) {
+    const state = operations.state(submitKey(parentCommentId));
+    return state?.status === 'failed' ? apiErrorMessage(state.error, summary) : null;
+  }
+
   const updateError = ref<string | null>(null);
   const deleteError = ref<string | null>(null);
   /** 更新・削除の対象コメント ID（進行中のみ非 null）。ボタンの disabled に使う */
@@ -136,26 +142,33 @@ export function useTaskComments(params: UseTaskCommentsParams) {
     };
   }
 
-  /** 返信フォームを開き直すときに前回の失敗表示を消す */
-  function clearReplyError() {
-    replyError.value = null;
-    replyErrorThreadId.value = null;
+  const threads = computed<CommentThread[]>(() => commentsQuery.data.value?.comments ?? []);
+
+  // 投稿の失敗は、利用者が閉じるか送り直すまで残す（応答までに別のタスクへ移っても、戻れば出る）
+  const submitError = computed(() => submitFailure('コメントを投稿できませんでした'));
+  /** 返信の失敗（スレッドの ID → 文言）。一覧に無いスレッドの分は出さない */
+  const replyErrors = computed(() => {
+    const errors: Record<string, string> = {};
+    for (const { id } of threads.value) {
+      const message = submitFailure('返信を投稿できませんでした', id);
+      if (message) errors[id] = message;
+    }
+    return errors;
+  });
+  function dismissSubmitError() {
+    operations.dismiss(submitKey());
+  }
+  function dismissReplyError(threadId: string) {
+    operations.dismiss(submitKey(threadId));
   }
 
-  // 別のタスクへ移ったら前のタスクの投稿の失敗を残さない。
-  // 編集・削除の失敗はコメントの ID と組で持つので、移った先には出ない
-  watch(target, () => {
-    submitError.value = null;
-    clearReplyError();
-  });
-
-  /** 編集 UI を開閉するときに前回の失敗表示を消す（clearReplyError と同型） */
+  /** 編集 UI を開閉するときに前回の失敗表示を消す */
   function clearUpdateError() {
     updateError.value = null;
     updateErrorCommentId.value = null;
   }
 
-  /** 削除確認を開閉するときに前回の失敗表示を消す（clearReplyError と同型） */
+  /** 削除確認を開閉するときに前回の失敗表示を消す */
   function clearDeleteError() {
     deleteError.value = null;
     deleteErrorCommentId.value = null;
@@ -167,37 +180,23 @@ export function useTaskComments(params: UseTaskCommentsParams) {
    */
   async function submitComment(body: string, parentCommentId?: string | null): Promise<boolean> {
     if (!tenantId.value || !projectId.value || !taskId.value) return false;
-    submitError.value = null;
-    replyError.value = null;
-    replyErrorThreadId.value = null;
     // ペイン切替などで unmount しても完走した結果を対象タスクのキャッシュへ書けるよう、
     // query key は開始時点で固定する（useTaskDetail.mutateTask と同じ理由）
     const queryKey = commentsQueryKey.value;
-    const startedTarget = target.value;
-    try {
+    let posted = false;
+    await operations.run(submitKey(parentCommentId), async () => {
       await createCommentMutation.mutateAsync({
         params: { path: taskPathParams() },
         body: { body, parent_comment_id: parentCommentId ?? null },
       });
+      posted = true;
       // 作成レスポンス（TaskCommentResponse）は一覧のスレッド形と型が違い
       // user 情報も含まないため、一覧を invalidate して取り直す。
       // 待たない。成否は POST で決まり、取り直しの遅延・失敗・一時停止で入力欄を止めない
       // （invalidateQueries は取り直しの失敗で reject しない）
       void invalidateAfterCommentMutation(queryKey);
-      return true;
-    } catch (error) {
-      // 移った先のタスクの入力欄には出さない
-      if (startedTarget !== target.value) return false;
-      // 失敗の出し先をフォームごとに分ける: 返信の失敗を最下部の新規投稿
-      // フォームに出すと、失敗した場所から離れて気づけない
-      if (parentCommentId) {
-        replyError.value = apiErrorMessage(error, '返信を投稿できませんでした');
-        replyErrorThreadId.value = parentCommentId;
-      } else {
-        submitError.value = apiErrorMessage(error, 'コメントを投稿できませんでした');
-      }
-      return false;
-    }
+    });
+    return posted;
   }
 
   /**
@@ -262,7 +261,7 @@ export function useTaskComments(params: UseTaskCommentsParams) {
   }
 
   return {
-    threads: computed<CommentThread[]>(() => commentsQuery.data.value?.comments ?? []),
+    threads,
     /** 本文の `<@利用者ID>` の印から引ける表示情報（名前・アイコン・退会や対象外か） */
     mentions: computed<Record<string, MentionedUser>>(
       () => commentsQuery.data.value?.mentions ?? {},
@@ -275,15 +274,15 @@ export function useTaskComments(params: UseTaskCommentsParams) {
     },
     submitPending: useMutationPendingFor(['post', LIST_COMMENTS_PATH], taskPathParams),
     submitError,
-    replyError,
-    replyErrorThreadId,
+    replyErrors,
     updatingCommentId,
     updateError,
     updateErrorCommentId,
     deletingCommentId,
     deleteError,
     deleteErrorCommentId,
-    clearReplyError,
+    dismissSubmitError,
+    dismissReplyError,
     clearUpdateError,
     clearDeleteError,
     submitComment,

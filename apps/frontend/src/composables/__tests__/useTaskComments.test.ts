@@ -359,11 +359,10 @@ describe('useTaskComments', () => {
     expect(posted).toBe(false);
     expect(comments.submitError.value).toBe('コメントを投稿できませんでした（forbidden）');
     // 新規投稿の失敗は返信側のエラーには入らない
-    expect(comments.replyError.value).toBe(null);
-    expect(comments.replyErrorThreadId.value).toBe(null);
+    expect(comments.replyErrors.value).toEqual({});
   });
 
-  it('返信が API に拒否されたら replyError と対象スレッド ID に入れる（submitError には入れない）', async () => {
+  it('返信が API に拒否されたら replyErrors に対象スレッドの分を入れる（submitError には入れない）', async () => {
     control.threads = [sampleThread('c-1', '親コメント')];
     control.rejectPost = { status: 400, message: 'thread deleted' };
     mountHost();
@@ -372,8 +371,9 @@ describe('useTaskComments', () => {
     const posted = await comments.submitComment('返信です', 'c-1');
 
     expect(posted).toBe(false);
-    expect(comments.replyError.value).toBe('返信を投稿できませんでした（thread deleted）');
-    expect(comments.replyErrorThreadId.value).toBe('c-1');
+    expect(comments.replyErrors.value).toEqual({
+      'c-1': '返信を投稿できませんでした（thread deleted）',
+    });
     expect(comments.submitError.value).toBe(null);
   });
 
@@ -384,20 +384,32 @@ describe('useTaskComments', () => {
     /** 失敗の表示先をまとめて見る */
     const errors = () => ({
       submit: comments.submitError.value,
-      reply: comments.replyError.value,
-      threadId: comments.replyErrorThreadId.value,
+      replies: comments.replyErrors.value,
     });
-    const noErrors = { submit: null, reply: null, threadId: null };
+    const noErrors = { submit: null, replies: {} };
     const failed = parentId
-      ? { submit: null, reply: '返信を投稿できませんでした（boom）', threadId: parentId }
-      : { submit: 'コメントを投稿できませんでした（boom）', reply: null, threadId: null };
+      ? { submit: null, replies: { [parentId]: '返信を投稿できませんでした（boom）' } }
+      : { submit: 'コメントを投稿できませんでした（boom）', replies: {} };
+    /** 投稿の応答を止めて送る。戻り値を呼ぶと失敗が届く */
+    async function submitHeld() {
+      let release!: () => void;
+      control.postGate = new Promise<void>((resolve) => (release = resolve));
+      const posting = comments.submitComment('本文', parentId);
+      await flushPromises();
+      return async () => {
+        release();
+        // 下書きを元の宛先に残すため、戻り値は失敗のまま
+        await expect(posting).resolves.toBe(false);
+        await flushPromises();
+      };
+    }
 
     beforeEach(() => {
       control.threads = [sampleThread('c-1', '親コメント')];
       control.rejectPost = { status: 500, message: 'boom' };
     });
 
-    it('失敗してから移ったら、エラーを残さない', async () => {
+    it('失敗してから移ったら移った先には出さず、戻るとまた出す', async () => {
       const taskId = ref(TASK_SEQ_KEY);
       mountHost(taskId);
       await flushPromises();
@@ -406,6 +418,51 @@ describe('useTaskComments', () => {
 
       taskId.value = OTHER_TASK_SEQ_KEY;
       await flushPromises();
+      expect(errors()).toEqual(noErrors);
+
+      taskId.value = TASK_SEQ_KEY;
+      await flushPromises();
+      expect(errors()).toEqual(failed);
+    });
+
+    it('移った先で失敗が届いても、元のタスクへ戻ると出す', async () => {
+      const taskId = ref(TASK_SEQ_KEY);
+      mountHost(taskId);
+      await flushPromises();
+      const fail = await submitHeld();
+      taskId.value = OTHER_TASK_SEQ_KEY;
+      await flushPromises();
+      await fail();
+      expect(errors()).toEqual(noErrors);
+
+      taskId.value = TASK_SEQ_KEY;
+      await flushPromises();
+      expect(errors()).toEqual(failed);
+    });
+
+    it('画面を閉じた後に失敗が届いても、同じタスクを開き直すと出す', async () => {
+      const host = mountHost();
+      await flushPromises();
+      const fail = await submitHeld();
+      host.unmount();
+      await fail();
+
+      mountHost(OTHER_TASK_SEQ_KEY);
+      await flushPromises();
+      expect(errors()).toEqual(noErrors);
+      mountHost();
+      await flushPromises();
+      expect(errors()).toEqual(failed);
+    });
+
+    it('同じ宛先へ送り直して成功すると、true を返して失敗を消す', async () => {
+      mountHost();
+      await flushPromises();
+      await comments.submitComment('本文', parentId);
+      expect(errors()).toEqual(failed);
+
+      control.rejectPost = undefined;
+      await expect(comments.submitComment('本文', parentId)).resolves.toBe(true);
       expect(errors()).toEqual(noErrors);
     });
 
@@ -416,10 +473,7 @@ describe('useTaskComments', () => {
       const taskId = ref(TASK_SEQ_KEY);
       mountHost(taskId);
       await flushPromises();
-      let release!: () => void;
-      control.postGate = new Promise<void>((resolve) => (release = resolve));
-      const posting = comments.submitComment('本文', parentId);
-      await flushPromises();
+      const fail = await submitHeld();
       expect(comments.submitPending.value).toBe(true);
       for (const id of moves) {
         taskId.value = id;
@@ -428,25 +482,37 @@ describe('useTaskComments', () => {
         expect(comments.submitPending.value).toBe(id === TASK_SEQ_KEY);
       }
 
-      release();
-      // 下書きを元の宛先に残すため、戻り値は失敗のまま
-      await expect(posting).resolves.toBe(false);
+      await fail();
       expect(errors()).toEqual(expected);
     });
   });
 
-  it('clearReplyError は返信失敗の表示を消す', async () => {
-    control.threads = [sampleThread('c-1', '親コメント')];
+  it('新規と返信の失敗は別々に残り、閉じた分だけ消える', async () => {
+    control.threads = [sampleThread('c-1', '親1'), sampleThread('c-2', '親2')];
+    control.rejectPost = { status: 500, message: 'boom' };
+    mountHost();
+    await flushPromises();
+    await comments.submitComment('返信です', 'c-1');
+    await comments.submitComment('返信です', 'c-2');
+    await comments.submitComment('新規です');
+    expect(Object.keys(comments.replyErrors.value)).toEqual(['c-1', 'c-2']);
+
+    comments.dismissReplyError('c-1');
+    expect(Object.keys(comments.replyErrors.value)).toEqual(['c-2']);
+    expect(comments.submitError.value).not.toBeNull();
+
+    comments.dismissSubmitError();
+    expect(comments.submitError.value).toBeNull();
+    expect(Object.keys(comments.replyErrors.value)).toEqual(['c-2']);
+  });
+
+  it('一覧に無いスレッドへの返信の失敗は出さない', async () => {
     control.rejectPost = { status: 400, message: 'thread deleted' };
     mountHost();
     await flushPromises();
-
-    await comments.submitComment('返信です', 'c-1');
-    expect(comments.replyError.value).not.toBe(null);
-
-    comments.clearReplyError();
-    expect(comments.replyError.value).toBe(null);
-    expect(comments.replyErrorThreadId.value).toBe(null);
+    await expect(comments.submitComment('返信です', 'c-gone')).resolves.toBe(false);
+    expect(comments.replyErrors.value).toEqual({});
+    expect(comments.submitError.value).toBeNull();
   });
 
   it('編集は PUT body を送り、成功で true を返して一覧を取り直す', async () => {

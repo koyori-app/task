@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { flushPromises, mount } from '@vue/test-utils';
 import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
 
+import { useOperationStates } from '@/composables/useOperationStates';
+import { forgeOperationScope } from '@/composables/useTaskForge';
 import TaskForgeSection from '../TaskForgeSection.vue';
 
 afterEach(() => {
@@ -404,6 +406,41 @@ describe('TaskForgeSection', () => {
         global: { plugins: [[VueQueryPlugin, { queryClient }]] },
       });
     }
+
+    // 失敗の寿命は操作の種類ごとに違う。PR の操作はタスクを離れたら消し、削除とコメントは閉じるまで残す
+    it.each([
+      [
+        '別のタスクへ移る',
+        (wrapper: ReturnType<typeof mountSection>) => wrapper.setProps({ taskId: 'TASK-2' }),
+      ],
+      ['欄を閉じる', (wrapper: ReturnType<typeof mountSection>) => wrapper.unmount()],
+    ])('%sと PR の操作の失敗は消し、同じタスクの削除とコメントの失敗は残す', async (_, leave) => {
+      stubRole(() => Response.json({}));
+      const queryClient = new QueryClient();
+      let operations!: ReturnType<typeof useOperationStates>;
+      mount(
+        {
+          setup() {
+            operations = useOperationStates();
+            return () => null;
+          },
+        },
+        { global: { plugins: [[VueQueryPlugin, { queryClient }]] } },
+      );
+      const wrapper = mountSection(queryClient);
+      await flushPromises();
+      const scope = forgeOperationScope('tenant-1', 'project-1', 'TASK-1');
+      const kept = ['delete/', 'comment/new/', 'comment/reply/c-1/'];
+      for (const kind of ['role/pr-1/', ...kept]) {
+        await operations.run(`${scope}${kind}`, () => Promise.reject(new Error('失敗')));
+      }
+
+      await leave(wrapper);
+      expect(operations.state(`${scope}role/pr-1/`)).toBeUndefined();
+      for (const kind of kept) {
+        expect(operations.state(`${scope}${kind}`)?.status).toBe('failed');
+      }
+    });
 
     it('PUT …/role を送り、forge とアクティビティを取り直す', async () => {
       const calls = stubRole(() => Response.json({ ...pullRequest, role: 'implementation' }));
