@@ -252,7 +252,7 @@ export default defineConfig(({ command }) => ({
           // 何のために: pre-push の hook は frontend の全単体試験を並べて撃つ。Coder の load average が 10〜18 の中では、
           // 単独なら 1〜4 秒で通る試験が 5 秒を越えて次々に落ちた（#1209 とその後の実測: 5987ms、5118ms、6746ms）。
           // 一本ずつ上限を足して追うのをやめ、unit の既定を上げる。#1209 で個別に 30 秒にした二本はそのまま残す。
-          // storybook と e2e の上限は変えない。
+          // storybook の上限は、下の storybook の project で別に決める。e2e の上限は変えない。
           // 何が起きたら戻すか: 全単体試験を並べて撃っても、どの試験も 5 秒を十分下回るようになったら、既定に戻す。
           testTimeout: 15_000,
           // 偽の fetch に登録していない通信を試験の失敗にする（TASK-690）
@@ -302,9 +302,17 @@ export default defineConfig(({ command }) => ({
         ],
         test: {
           name: 'storybook',
+          // 一つの試験の上限を 60 秒（既定は 15 秒）、iframe の準備とブラウザーの接続の上限を 180 秒（既定は 60 秒）にする。
+          // 何のために: pre-commit の hook は、同じマシンで Rust のビルドが並ぶ中でもストーリーの試験を回す。そこで試験や
+          // iframe の準備が時間切れになった（TASK-892）。20 コアでの実測では、全件が負荷なしで 37 秒、負荷 80 で 145 秒かかり、
+          // 負荷 240 では 15 秒の時間切れが出た。
+          // 何が起きたら戻すか: 負荷の高い中で回しても、どの試験も 15 秒を十分下回るようになったら、既定に戻す。
+          testTimeout: 60_000,
+          env: { VITEST_BROWSER_IFRAME_TIMEOUT: '180000' },
           browser: {
             enabled: true,
             headless: true,
+            connectTimeout: 180_000,
             provider: playwright({}),
             instances: [
               {
