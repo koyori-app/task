@@ -19,6 +19,7 @@ import { useProjectFileUpload } from '@/composables/useProjectFileUpload';
 import type { ReactionController } from '@/composables/useReactions';
 import type { CommentThread } from '@/composables/useTaskComments';
 import { buildTimeline, type ActivityFilter, type ActivityLookups } from '@/lib/activity-timeline';
+import { commentBodyError, trimCommentBody } from '@/lib/comment-body';
 import type { MentionCandidate, MentionTable } from '@/lib/comment-mention';
 import type { ActivityItem } from '@/lib/task-activity';
 
@@ -261,9 +262,13 @@ onMounted(() => {
 });
 onBeforeUnmount(() => resizeObserver?.disconnect());
 
+/** 送る本文。「空白だけ」の判定と上限は API と同じ規則で見る */
+const composerBody = computed(() => trimCommentBody(newDraft.value));
+const composerLengthError = computed(() => commentBodyError(composerBody.value));
+
 /** 入力欄はふだん 1 行にして一覧の場所を空ける。書いている間と下書きがある間は広げる */
 const composerFocused = ref(false);
-const composerExpanded = computed(() => composerFocused.value || !!newDraft.value.trim());
+const composerExpanded = computed(() => composerFocused.value || !!composerBody.value);
 
 function onComposerFocusOut(event: FocusEvent) {
   const form = event.currentTarget as HTMLElement;
@@ -275,8 +280,8 @@ function onComposerFocusOut(event: FocusEvent) {
  * 入力欄を 1 つに保つことで、書いている途中に場所を見失わない。
  */
 async function submitDraft() {
-  const body = newDraft.value.trim();
-  if (!body || composerBusy.value || composerUploading.value) return;
+  const body = composerBody.value;
+  if (!body || composerLengthError.value || composerBusy.value || composerUploading.value) return;
   // 送信先と下書きの置き場は**開始時に固定する**。送信中も「コメント一覧へ戻る」は
   // 押せるし、スレッドが消えれば watch が一覧へ戻すので、await の後に
   // openThreadId を読み直すと別の下書きを消すことになる
@@ -564,7 +569,7 @@ async function deleteThread(threadId: string) {
           <Button
             type="submit"
             :ariaLabel="composerBusy ? '送信中' : openThread ? '返信する' : 'コメントする'"
-            :disabled="composerBusy || composerUploading || !newDraft.trim()"
+            :disabled="composerBusy || composerUploading || !composerBody || !!composerLengthError"
           >
             <template #icon>
               <Spinner v-if="composerBusy" hide-label />
@@ -578,6 +583,9 @@ async function deleteThread(threadId: string) {
         そのまま出すとスレッドを開いた瞬間「まだ送っていない返信が失敗した」ように見える。
         消さずに隠すのは、下書きと同じで一覧へ戻れば理由がまた読めるようにするため。
       -->
+      <p v-if="composerLengthError" class="mt-1 text-xs text-destructive">
+        {{ composerLengthError }}
+      </p>
       <p v-if="submitError && !openThread" class="mt-1 text-xs text-destructive">
         {{ submitError }}
       </p>

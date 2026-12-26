@@ -312,4 +312,20 @@ mod tests {
         assert!(list.comments[0].reactions.is_empty());
         assert!(list.comments[0].replies[0].reactions.is_empty());
     }
+
+    /// 「空白だけ」は Rust の `str::trim`（Unicode の White_Space）で見る。フロントエンドの
+    /// `lib/comment-body.ts` の `trimCommentBody` も同じ集合に合わせている。
+    #[test]
+    fn blank_body_follows_the_unicode_white_space_set() {
+        let body = |body: &str| {
+            CreateCommentRequest {
+                body: body.into(),
+                parent_comment_id: None,
+            }
+            .validate()
+        };
+        assert!(body("\u{0085}").is_err());
+        assert!(body(" \u{3000}\n\t").is_err());
+        assert!(body("\u{feff}").is_ok());
+    }
 }
