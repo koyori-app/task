@@ -633,6 +633,34 @@ describe('useTaskDetail のキャッシュ同期', () => {
         progress_pct: otherTask.progress_pct,
       });
     });
+
+    it('移った先で届いた古い進捗の保存の失敗は、移った先に出さず、前のタスクに戻ると帯に出す', async () => {
+      const taskId = ref(TASK_SEQ_KEY);
+      mountHost(taskId);
+      await flushPromises();
+      await startProgress(60);
+      const failProgress = putControl.fail!;
+      const done = await startStatus('status-done');
+      taskId.value = OTHER_TASK_SEQ_KEY;
+      await flushPromises();
+
+      failProgress(500);
+      done.resolve({ ...baseTask, status_id: 'status-done', progress_pct: 100 });
+      await flushPromises();
+
+      expect(cached()).toMatchObject({ status_id: 'status-done', progress_pct: 100 });
+      expect(queryClient.getQueryState(taskQueryKey)?.isInvalidated).toBe(true);
+      expect(queryClient.getQueryState(otherTaskQueryKey)?.isInvalidated).toBe(false);
+      expect(detail.displayTask.value?.progress_pct).toBe(otherTask.progress_pct);
+      expect(detail.fieldErrors.value.progress_pct).toBeUndefined();
+      expect(detail.saveFailures.value).toEqual([]);
+
+      taskId.value = TASK_SEQ_KEY;
+      await flushPromises();
+      expect(detail.saveFailures.value).toEqual([
+        { field: 'progress_pct', message: '進捗の更新に失敗しました' },
+      ]);
+    });
   });
 
   it('状態以外の更新では、completed_at を応答で書き換えない', async () => {
