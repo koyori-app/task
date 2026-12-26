@@ -939,13 +939,21 @@ describe('TaskComments', () => {
         return { feed, el };
       }
 
-      it('上へ読み進めた後に別のタスクへ切り替えたら、最新の位置へ移る', async () => {
-        const wrapper = mountComments({ taskId: 'a', threads: [thread('c-a', 'タスク A')] });
+      it.each([
+        ['別のタスク', { taskId: 'b' }],
+        ['別のテナントの同じ表示 ID のタスク', { tenantId: 't-b', projectId: 'p-b' }],
+      ])('上へ読み進めた後に%sへ切り替えたら、最新の位置へ移る', async (_, moved) => {
+        const wrapper = mountComments({
+          tenantId: 't-a',
+          projectId: 'p-a',
+          taskId: 'a',
+          threads: [thread('c-a', 'タスク A')],
+        });
         const { feed, el } = overflowingFeed(wrapper);
         el.scrollTop = 0;
         await feed.trigger('scroll');
 
-        await wrapper.setProps({ taskId: 'b', threads: [thread('c-b', 'タスク B')] });
+        await wrapper.setProps({ ...moved, threads: [thread('c-b', 'タスク B')] });
         await nextTick();
 
         expect(el.scrollTop).toBe(1000);

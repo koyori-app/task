@@ -231,6 +231,20 @@ describe('TaskForgeSection', () => {
       await flushPromises();
       expect(selectedTab(wrapper)).toBe('ブランチ 0');
     });
+
+    it('別のテナントの同じ表示 ID のタスクへ移ったら、選んだタブを残さない', async () => {
+      const wrapper = await mountWith({ commits: [commit] });
+      await tabs(wrapper)[2].trigger('click');
+      expect(selectedTab(wrapper)).toBe('ブランチ 0');
+
+      await wrapper.setProps({
+        tenantId: 'tenant-2',
+        projectId: 'project-2',
+        tenantDisplayId: 'other',
+      });
+      await flushPromises();
+      expect(selectedTab(wrapper)).toBe('コミット 1');
+    });
   });
 
   it('コミットのタブは先頭行・短縮 SHA・作者（無ければ git の author 名）を出す', async () => {
@@ -256,6 +270,77 @@ describe('TaskForgeSection', () => {
     const button = wrapper.findAll('button').find((b) => b.text().includes('PR をリンク'))!;
     expect(button.attributes('disabled')).toBeUndefined();
     expect(wrapper.text()).not.toContain('リポジトリを連携してください');
+  });
+
+  it('別のタスクへ移ったら、PR をリンクするダイアログを閉じる', async () => {
+    const wrapper = await mountWith({ repository });
+    await wrapper
+      .findAll('button')
+      .find((b) => b.text().includes('PR をリンク'))!
+      .trigger('click');
+    expect(wrapper.find('form').exists()).toBe(true);
+
+    await wrapper.setProps({ taskId: 'TASK-2' });
+    expect(wrapper.find('form').exists()).toBe(false);
+  });
+
+  it.each([
+    ['成功したら閉じる', 200],
+    ['失敗したら知らせる', 500],
+  ])('PR のリンクの応答を待つ間に移って戻ると二重に送らず、%s', async (_, status) => {
+    const wrapper = await mountWith({ repository });
+    const base = globalThis.fetch as unknown as (request: Request) => Promise<Response>;
+    const sent: string[] = [];
+    let respond!: (response: Response) => void;
+    vi.stubGlobal('fetch', (request: Request) => {
+      if (request.method !== 'POST') return base(request);
+      sent.push(new URL(request.url).pathname);
+      return new Promise<Response>((resolve) => (respond ??= resolve));
+    });
+    const button = (text: string) => wrapper.findAll('button').find((b) => b.text() === text);
+    const open = async () => {
+      await wrapper
+        .findAll('button')
+        .find((b) => b.text().includes('PR をリンク'))!
+        .trigger('click');
+      await flushPromises();
+    };
+    const submit = async () => {
+      await wrapper.get('#forge-pr-number').setValue('87');
+      await wrapper.get('form').trigger('submit');
+      await flushPromises();
+    };
+    const pathOf = (task: string) =>
+      `/api/v1/tenants/tenant-1/projects/project-1/tasks/${task}/forge/pull-requests`;
+    await open();
+    await submit();
+    expect(sent).toEqual([pathOf('TASK-1')]);
+
+    await wrapper.setProps({ taskId: 'TASK-2' });
+    await open();
+    expect(button('リンクする')!.attributes('disabled')).toBeUndefined();
+    await submit();
+    expect(sent).toEqual([pathOf('TASK-1'), pathOf('TASK-2')]);
+
+    await wrapper.setProps({ taskId: 'TASK-1' });
+    await open();
+    expect(button('リンク中…')!.attributes('disabled')).toBeDefined();
+    expect(button('キャンセル')!.attributes('disabled')).toBeDefined();
+    await submit();
+    expect(sent).toHaveLength(2);
+
+    respond(Response.json({}, { status }));
+    await flushPromises();
+    if (status === 200) {
+      expect(wrapper.find('form').exists()).toBe(false);
+      return;
+    }
+    expect(wrapper.get('form [role="alert"]').text()).toBe('PR をリンクできませんでした');
+    expect(button('リンクする')!.attributes('disabled')).toBeUndefined();
+    // 閉じたら、開き直したダイアログに前の失敗を残さない
+    await button('キャンセル')!.trigger('click');
+    await open();
+    expect(wrapper.find('form [role="alert"]').exists()).toBe(false);
   });
 
   it('PR の行の操作メニューに「実装 PR にする」と「リンクを外す」を出す', async () => {
@@ -348,7 +433,29 @@ describe('TaskForgeSection', () => {
       expect(wrapper.find('[role="alert"]').exists()).toBe(false);
     });
 
-    it('応答が返るまで表示は変えず、失敗したら一覧の下に出す', async () => {
+    it('応答を待つ間は、同じ PR の役割だけを止める', async () => {
+      const wrapper = await mountWith({
+        pull_requests: [pullRequest, { ...pullRequest, id: 'pr-2', number: 88 }],
+      });
+      const base = globalThis.fetch as unknown as (request: Request) => Promise<Response>;
+      const sent: string[] = [];
+      vi.stubGlobal('fetch', (request: Request) => {
+        if (request.method !== 'PUT') return base(request);
+        sent.push(new URL(request.url).pathname.split('/').at(-2)!);
+        return new Promise<Response>(() => {});
+      });
+      const item = (index: number) =>
+        menuItem(wrapper.findAll('[data-forge-pull-request]')[index]!, '実装 PR にする');
+      await item(0).trigger('click');
+      await flushPromises();
+      expect(item(0).attributes('aria-disabled')).toBeDefined();
+      expect(item(1).attributes('aria-disabled')).toBeUndefined();
+      await item(1).trigger('click');
+      await flushPromises();
+      expect(sent).toEqual(['pr-1', 'pr-2']);
+    });
+
+    it('応答が返るまで表示は変えず、失敗したら取り直して一覧の下に出す', async () => {
       const calls = stubRole(() => Response.json({ message: 'not-found' }, { status: 404 }));
       const queryClient = new QueryClient();
       const invalidate = vi.spyOn(queryClient, 'invalidateQueries');
@@ -363,7 +470,9 @@ describe('TaskForgeSection', () => {
       expect(calls.some((call) => call.method === 'PUT')).toBe(true);
       expect(wrapper.get('[role="alert"]').text()).toBe('PR の役割を変えられませんでした');
       expect(wrapper.findAll('[data-forge-pull-request]')).toHaveLength(1);
-      expect(invalidate).not.toHaveBeenCalled();
+      expect(invalidate).toHaveBeenCalledWith({
+        queryKey: ['get', '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/forge'],
+      });
     });
   });
 
