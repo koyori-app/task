@@ -216,6 +216,25 @@ describe('ReviewFindingRow', () => {
     expect(wrapper.emitted('transition')).toEqual([['rejected', '仕様どおりの挙動だった']]);
   });
 
+  it('助けの要請は理由が空だと確定できず、入力すると理由を note に入れて送る', async () => {
+    const wrapper = mountRow();
+    bodyButton('助けを求める…')!.click();
+    await flushPromises();
+
+    const form = wrapper.get('[data-testid="finding-form-help"]');
+    expect(form.text()).toContain('この指摘で助けを求める');
+    expect(form.text()).toContain('指摘は未解決のままです。');
+    const confirm = wrapper.get('[data-testid="finding-form-confirm"]');
+    expect(confirm.attributes('disabled')).toBeDefined();
+    await confirm.trigger('click');
+    expect(wrapper.emitted('transition')).toBeUndefined();
+
+    await wrapper.get('textarea').setValue('手元で再現できない');
+    expect(confirm.attributes('disabled')).toBeUndefined();
+    await confirm.trigger('click');
+    expect(wrapper.emitted('transition')).toEqual([['help_wanted', '手元で再現できない']]);
+  });
+
   it('キャンセルで入力欄を閉じ、操作のボタンへ戻る', async () => {
     const wrapper = mountRow();
     bodyButton('取り下げる…')!.click();

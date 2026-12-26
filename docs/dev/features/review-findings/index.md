@@ -69,7 +69,7 @@ erDiagram
 
 PR を出し直すと、元の PR に残したレビューの記録は新しい PR に移らない。マージ済みの PR を revert して出し直す、PR を閉じて別ブランチで作り直す、スタックを組み替えて PR を分ける・まとめる、といった場面である。元の PR の未解決の指摘を、新しい PR へ引き継げる。
 
-- 引き継ぐのは未解決（`open` / `fixing` / `fixed`）の指摘だけである。`verified` / `deferred` / `rejected` は写さない
+- 引き継ぐのは未解決（`open` / `fixing` / `help_wanted` / `fixed`）の指摘だけである。`verified` / `deferred` / `rejected` は写さない
 - 元の PR の記録は変えない。引き継ぎ先へ新しいラウンドとして写し、既存のラウンドへは追記しない
 - 未解決の指摘を持つ元のラウンド 1 本につき、写しのラウンドを 1 本作る。元のラウンド番号の昇順で採番する
 - 写しのラウンドの作成者と `head_sha` は元のラウンドのままにする。引き継いだ人は `carried_by`、元のラウンドは `carried_from_review_id` に持つ
@@ -87,7 +87,7 @@ PR 一覧でも写しはレビューのラウンド数と最終レビュー時�
 
 ### 状態遷移
 
-指摘は `open` から始まる。修正の経路は `fixing` と `fixed` を通って `verified` で終わり、Low / Nit の繰り延べ（`deferred`）と指摘の取り下げ（`rejected`）は `open` との間を行き来する。
+指摘は `open` から始まる。修正の経路は `fixing` と `fixed` を通って `verified` で終わり、Low / Nit の繰り延べ（`deferred`）と指摘の取り下げ（`rejected`）は `open` との間を行き来する。直せない指摘は `help_wanted` にして、助けを求めていることを知らせる。
 
 ```mermaid
 stateDiagram-v2
@@ -96,6 +96,11 @@ stateDiagram-v2
   fixing --> open : 着手の取り消し
   open --> fixed : 修正宣言
   fixing --> fixed : 修正宣言
+  open --> help_wanted : 助けの要請
+  fixing --> help_wanted : 助けの要請
+  help_wanted --> open : 要請の取り消し
+  help_wanted --> fixing : 修正の再開
+  help_wanted --> fixed : 修正宣言
   fixed --> verified : レビュー側の確認
   fixed --> open : 差し戻し（レビュー側のみ）
   open --> deferred : 繰り延べ（Low と Nit のみ）
@@ -110,6 +115,7 @@ stateDiagram-v2
 | 遷移 | 誰が | 条件 |
 |---|---|---|
 | `open → fixing` / `fixing → open` / `fixing → fixed` / `open → fixed` | `write:review` を持つ誰でも | `fixing` は修正側が着手を知らせる状態で、経なくてもよい |
+| `open → help_wanted` / `fixing → help_wanted` / `help_wanted → open` / `help_wanted → fixing` / `help_wanted → fixed` | `write:review` を持つ誰でも | `help_wanted` は直せないので助けを求めている状態である。助ける人が引き取るときも `fixing` へ移す |
 | `fixed → verified` | レビュー側 | `fixed` を宣言した本人は不可 |
 | `fixed → open`（差し戻し） | レビュー側 | 宣言した本人の制限は無い。再レビューの「未対応」判定に相当する |
 | `open → deferred` | `write:review` を持つ誰でも | `low` / `nit` の指摘だけ。`high` / `medium` は 409 |
@@ -120,6 +126,8 @@ stateDiagram-v2
 
 - `fixing` から `verified` / `deferred` / `rejected` へは直接進めず、`fixed` か `open` を経る
 - `fixing` はマージ可否の集計で `open` / `fixed` と同じく未解決に数える。`fixed_by` は記録しない
+- `help_wanted` からも `verified` / `deferred` / `rejected` へは直接進めず、`fixed` か `open` を経る。マージ可否の集計では未解決に数え、`fixed_by` は記録しない
+- `help_wanted` の通知の宛先は、ほかの状態遷移と同じである。同じ PR のレビューの関係者（ラウンドの作成者・`fixed_by`・PR の作者）から操作した本人を除いた人に届く。本人のほかに関係者がいない PR では、誰にも届かない
 - 「より新しいラウンドの作成者」は `rejected` にできない。他人の指摘が誤りだと思ったら、自分のラウンドで反論を出すか、修正側として `fixed` を宣言する
 - 代行で棄却された件数は集計と要約コメントに常設する。数えるのは代行で棄却された指摘の件数で、遷移の回数ではない
 - `verified` は終端で、戻さない。誤りだったと分かったら新しいラウンドで指摘を出し直す
@@ -158,7 +166,7 @@ stateDiagram-v2
 
 ### マージ可否
 
-マージ可否は「ラウンドが 1 件以上ある」かつ「open / fixing / fixed の High・Medium が 0」である。
+マージ可否は「ラウンドが 1 件以上ある」かつ「open / fixing / help_wanted / fixed の High・Medium が 0」である。
 
 - 写しのラウンド（[引き継ぎ](#引き継ぎ)）はラウンド数・最新ラウンドの `head_sha` に数えない。指摘の件数には入る。写しだけの PR は `unreviewed` で、`rounds` は最後のレビューのラウンド番号を指す
 - 集計は最新ラウンドの `head_sha` を返す。現在の HEAD と突き合わせるのは呼び出し側である。読み取り API から GitHub を呼ばない
@@ -173,7 +181,7 @@ stateDiagram-v2
 |---|---|
 | `unlinked` | 集計対象のリポジトリが確定しない（連携なし） |
 | `unreviewed` | ラウンドが 0 件 |
-| `blocked` | open / fixing / fixed の High・Medium がある |
+| `blocked` | open / fixing / help_wanted / fixed の High・Medium がある |
 | `stale_unknown` | `cached_pr_head_sha` が無い |
 | `outdated` | `cached_pr_head_sha` ≠ `latest_head_sha` |
 | `ready` | 上のいずれでもない（`pr_head_checked_at` を併記する） |
@@ -286,7 +294,7 @@ task notifications settings --project TASK --email ""      # メールは受け�
 
 | 終了する条件 | 理由 |
 |---|---|
-| High / Medium が open・fixing・fixed のいずれかで残っている | マージ基準 |
+| High / Medium が open・fixing・help_wanted・fixed のいずれかで残っている | マージ基準 |
 | ラウンドが 1 件も無い | レビューされていない。「指摘なし」とは違う |
 | 最新ラウンドの `head_sha` が照合対象の HEAD と違う | レビュー後にコミットが積まれている |
 | 照合する HEAD が決まらない | 判断できないので通さない。`--no-head-check` で明示的に外せる |
@@ -322,7 +330,7 @@ PR の題・作者・現在の head は `reviews` に持たず、PR 行の `titl
 | `title` | 1 行の要約 |
 | `body` | 詳細（markdown）。再現条件・根拠を書く |
 | `file` / `line` | 位置情報（任意）。インラインコメントの代替はこのテキスト情報で足りる |
-| `state` | `open` / `fixing` / `fixed` / `verified` / `deferred` / `rejected` |
+| `state` | `open` / `fixing` / `help_wanted` / `fixed` / `verified` / `deferred` / `rejected` |
 | `deferred_task_id` | 繰り延べ時に自動起票した通常タスクへのリンク（任意） |
 | `fixed_by` | 最後に `fixed` を宣言した利用者。差し戻し後も消さない。自分の修正の `verified` を止める判定に使う |
 | `carried_root_finding_id` | 写しの大元の指摘 ID。外部キーにせず削除後も保持する |
@@ -369,7 +377,7 @@ PR 単位の読み取りの規則は次のとおりである。
 
 `/reviews/pull-requests` の行（`ReviewedPullRequest`）は次のとおりである。可否は返さない。
 
-- `unresolved`（未解決数）は open / fixing / fixed を数える。`blocking`（塞いでいる件数）は同じ状態の High / Medium のみを数える。`blocking_fixed` は `blocking` の内数で確認（verified）待ちの分である。`unresolved_fixed` は `unresolved` の内数で、重大度を問わず fixed を数える
+- `unresolved`（未解決数）は open / fixing / help_wanted / fixed を数える。`blocking`（塞いでいる件数）は同じ状態の High / Medium のみを数える。`blocking_fixed` は `blocking` の内数で確認（verified）待ちの分である。`unresolved_fixed` は `unresolved` の内数で、重大度を問わず fixed を数える
 - ラウンド数とホスト上の PR の状態 `state`（`open` / `closed` / `merged` / `unknown`）を持つ
 - `repository` は集計対象のリポジトリ（`owner/name`）で、GitHub 連携が無ければ null である
 - PR 行（`forge_pull_requests`）から `state`・`merged_at`・`merge_effects_processed_at`・`pull_request_id`・`host`・`html_url` を返す。PR 行とはラウンドの `pull_request_id` で結ぶ。`host_url` は連携先のホストの URL で、webhook の前でも画面が PR へのリンクを組める。連携の無いプロジェクトの PR 行はラウンドを結ぶためだけの行なので、応答には出さない（`state = unknown`、他は null）。`html_url` は、ラウンドの起票で用意した PR 行が webhook を受けるまで null である
@@ -471,13 +479,13 @@ PR の一覧と PR の詳細の 2 画面である。
 ### 指摘の一覧と操作
 
 - 指摘はファイルごとにまとめ、左にファイルの木を置く。木の節を選ぶと、絞り込まずに一覧のそのまとまりへ移る
-- ファイルの件数は「解決 / 全体」で、木の節と一覧のファイルの見出しで同じ数を出す。解決に数えるのは verified・deferred・rejected で、fixed は数えない。open・fixing が残れば赤、残りが fixed だけなら橙、全部解決なら緑である。件数は絞り込みに関係なく、そのファイルの全指摘で数える
+- ファイルの件数は「解決 / 全体」で、木の節と一覧のファイルの見出しで同じ数を出す。解決に数えるのは verified・deferred・rejected で、fixed は数えない。open・fixing・help_wanted が残れば赤、残りが fixed だけなら橙、全部解決なら緑である。件数は絞り込みに関係なく、そのファイルの全指摘で数える
 - 絞り込みは検索（題・本文・ファイル）、状態と重大度（複数選択）、Round、レビュアーである。Round を選ぶと、そのラウンドが見た head をホストのコミットへのリンクで出す
 - 指摘は 1 行に畳み、選んだ行だけを開いて本文と操作を出す。↑ ↓ で選択を前後に動かし、Esc で外す
-- 状態遷移の操作は fixing / fixed / verified / deferred / rejected と、戻り遷移（fixed → open の差し戻し、fixing → open の着手の取り消し、deferred → open、rejected → open）である
+- 状態遷移の操作は fixing / help_wanted / fixed / verified / deferred / rejected と、戻り遷移（fixed → open の差し戻し、fixing → open の着手の取り消し、help_wanted → open の助けの要請の取り消し、deferred → open、rejected → open）である
 - 出すボタンは指摘の `available_actions` そのものである。役割制約はすべて backend が判定済みである
 - 自分が fixed を宣言した指摘には、無効の「確認した」と、確認できない理由を添える
-- 繰り延べと取り下げは行の中に理由の入力欄を開き、理由を `note` として送る。繰り延べの理由は任意で、取り下げの理由は画面で必須にする。API は `note` を任意のまま受ける
+- 助けの要請・繰り延べ・取り下げは行の中に理由の入力欄を開き、理由を `note` として送る。繰り延べの理由は任意で、助けの要請と取り下げの理由は画面で必須にする。API は `note` を任意のまま受ける
 - `deferred` の行は、繰り延べ先のタスクの番号をタスク詳細へのリンクで出す
 - 開いた行には最後の遷移を 1 件出し、行のメニューから全部の遷移履歴に切り替えられる
 - 内容を直した指摘には「編集済み」の印を出し、直した時刻を印の title に出す。画面から内容を直す操作は持たない（直すのは CLI と API）
@@ -626,3 +634,4 @@ Forgejo と GitLab の改名で移すのは、ラウンドと PR の行だけで
 | 2026-12-15 | 代行での取り下げをテナント `Admin` にも開ける。ゲートを守らない相手に `Admin` を加える（2026-08-26 と 2026-08-28 の決定を改める。TASK-732） | オーナーが居ないと、退会した人の誤った指摘を取り下げられる人が居ない。`Admin` は `Member` を除名して条件を自分で作れるが、オーナーと同じく件数と遷移履歴に残る |
 | 2026-12-17 | 繰り延べ先タスクの起票・クローズ・再オープンで、通常のタスクの変更と同じ履歴・通知・Webhook・書き戻しの要求を出す。クローズと再オープンはステータスが実際に変わったときだけ出し、本文に写したメンションは通知しない（TASK-775） | タスクを直接書いていたので、起票の履歴が無く、ウォッチャーも Webhook の購読者も連携先の Issue も変化を知らなかった。写したメンションは、利用者がタスクで名指ししたものではない |
 | 2026-12-23 | 自動の承認と変更要求を、本人のアカウント設定（`users.review_auto_approve` / `users.review_auto_request_changes`）でそれぞれ ON / OFF にできるようにする（TASK-685）。承認の OFF は再承認も、変更要求の OFF は既存の承認の取り消しも止める。投稿のたびに設定を読み、PR ごとのロックを取った後に読み直す。GitLab の Bot の動作は変えない | どちらも本人名義で自動に行われており、承認は自分でやりたいが変更要求は自動で行いたいという要望に応える。投稿名義の本人が所有し、GitHub・Forgejo の全プロジェクトに共通にする。設定をジョブに持たせず実行時に読むので、変えた後の判定から効き、設定変更のたびにジョブを積まなくて済む。将来の承認を約束する本文は、後で設定を変えられるため外す |
+| 2026-12-25 | 状態に `help_wanted`（助けを求める）を足す（TASK-854）。未解決に数え、遷移は `open`・`fixing` との行き来と `fixed` への宣言だけを、修正側に開く。理由は画面だけで必須にし、API・CLI・MCP の `note` は任意のままにする | 直せない指摘を知らせる状態が無く、`fixing` のまま止まって見える。確認・繰り延べ・取り下げの主体の規則は、`fixed` か `open` を経させることでそのまま効く |
