@@ -565,3 +565,19 @@ describe('TaskGroupedRow の更新中の見た目', () => {
     expect(deadline()).toBeUndefined();
   });
 });
+
+describe('TaskGroupedRow のコメント欄', () => {
+  it('上限を超えた下書きのまま閉じると、上限のエラーも消える', async () => {
+    const wrapper = mountRow();
+    await wrapper.get('button[aria-label="コメントを追加"]').trigger('click');
+    const input = wrapper.findComponent('[aria-label="コメント"]');
+    (input.props('onValueChange') as (v: string) => void)('あ'.repeat(65_537));
+    await wrapper.vm.$nextTick();
+    expect(wrapper.find('[role="alert"]').exists()).toBe(true);
+
+    const close = wrapper.findAll('button').find((button) => button.text() === '閉じる');
+    await close!.trigger('click');
+    expect(wrapper.find('[aria-label="コメント"]').exists()).toBe(false);
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+  });
+});
