@@ -1819,7 +1819,9 @@ pub enum AutoReviewAction {
 
 /// `ids` のうち、`action` を自動で行う設定が有効な人の ID。
 ///
-/// 見つからない人（消された利用者など）は含めない。DB エラーはそのまま返す
+/// 見つからない人（消された利用者など）と凍結された人は含めない。消された利用者の行は
+/// 墓標として残り、設定の列もそのまま残るので、`is_suspended` で外す（ジョブがトークンを
+/// 引いてからロックを待つ間に削除された場合も、ここで外れる）。DB エラーはそのまま返す
 /// （呼び出し側は設定を確かめられない人に投稿しない）。
 pub async fn enabled_reviewers<C: ConnectionTrait>(
     db: &C,
@@ -1835,6 +1837,7 @@ pub async fn enabled_reviewers<C: ConnectionTrait>(
     };
     let enabled: Vec<Uuid> = users::Entity::find()
         .filter(users::Column::Id.is_in(ids.iter().copied()))
+        .filter(users::Column::IsSuspended.eq(false))
         .filter(column.eq(true))
         .select_only()
         .column(users::Column::Id)
