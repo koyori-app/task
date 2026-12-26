@@ -3619,6 +3619,37 @@ mod other_projects {
         fx.finish().await;
     }
 
+    /// ロックを待つ間に本人が凍結（削除を含む）されたら、解放後も承認しない。
+    /// 墓標の行には設定の列が残るので、凍結を判定で外す。
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn an_approval_rereads_the_suspension_after_taking_the_lock() {
+        let fx = setup(None).await;
+        fx.round(&fx.b, PR_NUMBER, REVIEWED_HEAD, "low").await;
+        let held = fx.hold().await;
+        let before = fx.waiters().await;
+        let b = fx.spawn(&fx.b, limits());
+        fx.wait_for_waiters(before, 1).await;
+
+        entity::users::Entity::update_many()
+            .col_expr(
+                entity::users::Column::IsSuspended,
+                sea_orm::sea_query::Expr::value(true),
+            )
+            .filter(entity::users::Column::Id.eq(fx.user))
+            .exec(&fx.app.state.db)
+            .await
+            .expect("suspend");
+        held.commit().await.expect("release");
+        Fx::finished(b).await.expect("job B");
+        assert!(
+            fx.states().is_empty(),
+            "ロックの後に凍結を読み直し、凍結された人では承認しない: {:?}",
+            fx.states()
+        );
+        fx.finish().await;
+    }
+
     /// ロックを待つ間に本人が自動の変更要求を OFF にしたら、解放後も変更要求を出さない。
     #[serial_test::serial]
     #[tokio::test]
