@@ -3,7 +3,7 @@ use sea_orm::prelude::Uuid;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use utoipa::ToSchema;
-use validator::Validate;
+use validator::{Validate, ValidationError};
 
 use entity::task_comments;
 use entity::users::AccountKind;
@@ -192,9 +192,33 @@ pub struct ActivityListResponse {
     pub next_cursor: Option<String>,
 }
 
+/// コメント本文の上限（文字数）。フロントエンドの `CommentBody.vue` の `MAX_RENDER_LENGTH` と
+/// 同じ値に手で合わせる
+pub const MAX_COMMENT_LEN: u64 = 65_536;
+
+fn validate_not_blank(body: &str) -> Result<(), ValidationError> {
+    if body.trim().is_empty() {
+        return Err(
+            ValidationError::new("blank").with_message("空白だけの本文は指定できません".into())
+        );
+    }
+    Ok(())
+}
+
 #[derive(Validate, Deserialize, ToSchema, serde::Serialize)]
 pub struct CreateCommentRequest {
-    #[validate(length(min = 1))]
+    /// 本文。空白だけの本文は 400 になる
+    // message が無いと、validator は送られた本文をエラーの文に入れる
+    #[validate(
+        length(
+            min = 1,
+            max = MAX_COMMENT_LEN,
+            message = "1〜65,536 文字で指定してください"
+        ),
+        custom(function = "validate_not_blank")
+    )]
+    #[schema(min_length = 1, max_length = 65_536)]
+    // utoipa はリテラルしか受けない。MAX_COMMENT_LEN と同じ値
     pub body: String,
     #[schema(value_type = Option<String>, format = "uuid")]
     pub parent_comment_id: Option<Uuid>,
@@ -202,7 +226,16 @@ pub struct CreateCommentRequest {
 
 #[derive(Validate, Deserialize, ToSchema)]
 pub struct UpdateCommentRequest {
-    #[validate(length(min = 1))]
+    /// 本文。空白だけの本文は 400 になる
+    #[validate(
+        length(
+            min = 1,
+            max = MAX_COMMENT_LEN,
+            message = "1〜65,536 文字で指定してください"
+        ),
+        custom(function = "validate_not_blank")
+    )]
+    #[schema(min_length = 1, max_length = 65_536)]
     pub body: String,
 }
 
@@ -278,5 +311,21 @@ mod tests {
 
         assert!(list.comments[0].reactions.is_empty());
         assert!(list.comments[0].replies[0].reactions.is_empty());
+    }
+
+    /// 「空白だけ」は Rust の `str::trim`（Unicode の White_Space）で見る。フロントエンドの
+    /// `lib/comment-body.ts` の `trimCommentBody` も同じ集合に合わせている。
+    #[test]
+    fn blank_body_follows_the_unicode_white_space_set() {
+        let body = |body: &str| {
+            CreateCommentRequest {
+                body: body.into(),
+                parent_comment_id: None,
+            }
+            .validate()
+        };
+        assert!(body("\u{0085}").is_err());
+        assert!(body(" \u{3000}\n\t").is_err());
+        assert!(body("\u{feff}").is_ok());
     }
 }

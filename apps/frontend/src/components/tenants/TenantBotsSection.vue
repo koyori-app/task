@@ -144,13 +144,17 @@ function toggleScope(scope: TokenScope, checked: boolean) {
     : scopes.value.filter((entry) => entry !== scope);
 }
 
+/** backend の `payload::personal_tokens::MAX_TOKEN_PROJECTS` と同じ値 */
+const MAX_TOKEN_PROJECTS = 100;
+const tooManyProjects = computed(() => projectIds.value.length > MAX_TOKEN_PROJECTS);
+
 const canIssue = computed(
   () =>
     !!selectedBot.value &&
     !selectedBot.value.is_suspended &&
     tokenName.value.trim() !== '' &&
     scopes.value.length > 0 &&
-    (!restrictProjects.value || projectIds.value.length > 0),
+    (!restrictProjects.value || (projectIds.value.length > 0 && !tooManyProjects.value)),
 );
 
 async function issueToken() {
@@ -384,7 +388,14 @@ async function onRevokeConfirm() {
               :checked="restrictProjects"
               :on-checked-change="(checked: boolean) => (restrictProjects = checked)"
             />
-            <Field v-if="restrictProjects" id="bot-token-projects" label="使えるプロジェクト">
+            <Field
+              v-if="restrictProjects"
+              id="bot-token-projects"
+              label="使えるプロジェクト"
+              :error="
+                tooManyProjects ? `プロジェクトは ${MAX_TOKEN_PROJECTS} 件まで選べます` : undefined
+              "
+            >
               <Picker
                 label="使えるプロジェクト"
                 selection-mode="multiple"

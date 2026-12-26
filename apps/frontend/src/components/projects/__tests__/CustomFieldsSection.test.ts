@@ -310,6 +310,27 @@ describe('CustomFieldsSection', () => {
     expect(document.body.textContent).toContain('選択肢を1行に1つ以上入力してください');
   });
 
+  it('編集(select): 選択肢の 10,000 文字は送信でき、10,001 文字は送信せずエラーを表示する', async () => {
+    updateMutateAsync.mockResolvedValue({});
+    mountSection();
+    await flushPromises();
+
+    ariaButton('優先度 を編集').click();
+    await flushPromises();
+
+    const optionsTextarea = document.body.querySelector<HTMLTextAreaElement>('#optionsText');
+    await new DOMWrapper(optionsTextarea!).setValue(`高\n${'😀'.repeat(10_001)}`);
+    await dialogForm().trigger('submit');
+    await flushPromises();
+    expect(updateMutateAsync).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain('選択肢は1つ10,000文字以内で入力してください');
+
+    await new DOMWrapper(optionsTextarea!).setValue(`高\n${'😀'.repeat(10_000)}`);
+    await dialogForm().trigger('submit');
+    await flushPromises();
+    expect(updateMutateAsync).toHaveBeenCalledTimes(1);
+  });
+
   it('編集(select): 名前だけ変えたときは options を送らない（既存の label を壊さない）', async () => {
     updateMutateAsync.mockResolvedValue({});
     mountSection();

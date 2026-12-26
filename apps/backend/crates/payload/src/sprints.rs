@@ -45,9 +45,18 @@ pub struct CompleteSprintRequest {
     pub move_incomplete_to_backlog: bool,
 }
 
+/// 1 回の割り当てで渡せるタスクの上限（重複をまとめる前の件数）
+pub const ASSIGN_MAX_TASKS: u64 = 100;
+
 #[derive(Validate, Deserialize, ToSchema)]
 pub struct AssignTasksRequest {
-    #[validate(length(min = 1))]
+    #[validate(length(
+        min = 1,
+        max = ASSIGN_MAX_TASKS,
+        message = "1〜100 件で指定してください"
+    ))]
+    #[schema(min_items = 1, max_items = 100)]
+    // utoipa はリテラルしか受けない。ASSIGN_MAX_TASKS と同じ値
     pub task_ids: Vec<Uuid>,
 }
 

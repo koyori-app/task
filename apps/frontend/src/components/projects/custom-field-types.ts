@@ -8,6 +8,7 @@ import {
   PhTextAa,
 } from '@phosphor-icons/vue';
 import type { components } from '@/generated/api';
+import { codePointLength } from '@/lib/code-points';
 
 export type CustomFieldType = components['schemas']['CustomFieldType'];
 
@@ -67,6 +68,18 @@ export function parseSelectOptions(text: string, existing?: unknown): CustomFiel
     options.push({ label: labelByValue.get(value) ?? value, value });
   }
   return options;
+}
+
+/** backend の `payload::custom_fields::MAX_CUSTOM_FIELD_VALUE_LEN` と同じ値（code point で数える） */
+const MAX_OPTION_VALUE_LENGTH = 10_000;
+
+/** 送る前に分かる選択肢の誤り。無ければ null */
+export function selectOptionsError(options: CustomFieldSelectOption[]): string | null {
+  if (options.length === 0) return '選択肢を1行に1つ以上入力してください';
+  if (options.some(({ value }) => codePointLength(value) > MAX_OPTION_VALUE_LENGTH)) {
+    return '選択肢は1つ10,000文字以内で入力してください';
+  }
+  return null;
 }
 
 /**

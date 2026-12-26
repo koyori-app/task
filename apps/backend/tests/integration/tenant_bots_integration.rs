@@ -169,6 +169,19 @@ async fn tenant_bots_token_expiry_projects_suspension_and_audits() {
     let foreign = app.insert_tenant_project(owner.id).await;
     let denied=app.post_json_with_session(&path,json!({"name":"foreign","scopes":["api"],"project_ids":[foreign.project_id],"expires_at":Utc::now()+Duration::days(1)})).await;
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    // 空と 101 件は 400
+    let too_many: Vec<Uuid> = (0..101).map(|_| Uuid::new_v4()).collect();
+    for project_ids in [vec![], too_many] {
+        let res = app
+            .post_json_with_session(
+                &path,
+                json!({"name":"limit","scopes":["api"],"project_ids":project_ids,"expires_at":Utc::now()+Duration::days(1)}),
+            )
+            .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let body: serde_json::Value = res.json().await.expect("error json");
+        assert_eq!(body["message"], "project_ids: 1〜100 件で指定してください");
+    }
     let token = issue(
         &app,
         tenant.tenant_id,
