@@ -22,6 +22,7 @@ use crate::auth::create_password_hash_async;
 use crate::db::{is_postgres_unique_violation, with_transaction};
 use crate::email::normalize_email;
 use crate::passkeys::count_user_passkeys;
+use crate::user_guard::lock_user;
 
 /// コールバックで決まった利用者。`verify_email_to` が `Some` なら、呼び出し側が確認メールを送る
 /// （新しく作った利用者で、プロバイダーが email を確認済みと知らせなかった時だけ）。
@@ -173,8 +174,8 @@ pub async fn disconnect_connection(
 }
 
 /// パスワードを持たない利用者に、初回のパスワードを付ける。
-pub async fn set_initial_password<C: DbConn>(
-    db: &C,
+pub async fn set_initial_password(
+    db: &impl DbConn<Conn = DatabaseConnection>,
     user_id: Uuid,
     password: String,
 ) -> Result<(), OAuthError> {
@@ -192,9 +193,21 @@ pub async fn set_initial_password<C: DbConn>(
         .await
         .map_err(OAuthError::from)?;
 
+    // ハッシュの計算の間に停止・強制削除されたか、別の要求が付けていれば書かない
+    let txn = db.begin().await?;
+    let user = lock_user(&txn, user_id)
+        .await?
+        .ok_or(OAuthError::Unauthorized)?;
+    if user.is_suspended {
+        return Err(OAuthError::AccountSuspended);
+    }
+    if user.password_hash.is_some() {
+        return Err(OAuthError::PasswordAlreadySet);
+    }
     let mut active: users::ActiveModel = user.into();
     active.password_hash = Set(Some(password_hash));
-    active.update(db).await?;
+    active.update(&txn).await?;
+    txn.commit().await?;
 
     Ok(())
 }
@@ -250,11 +263,15 @@ pub async fn resolve_user_and_connection(
     if let Some(link_user_id) = link_user_id {
         // 別々のアカウントを同時に結んでも 1 件になるよう、利用者の行で直列にする
         let txn = db.begin().await?;
-        users::Entity::find_by_id(link_user_id)
+        let user = users::Entity::find_by_id(link_user_id)
             .lock_exclusive()
             .one(&txn)
             .await?
             .ok_or(OAuthError::Unauthorized)?;
+        // 認証の後に停止・強制削除された利用者に、認証情報を足さない
+        if user.is_suspended {
+            return Err(OAuthError::AccountSuspended);
+        }
         ensure_no_provider_conflict(
             &txn,
             link_user_id,

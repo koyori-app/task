@@ -873,6 +873,35 @@ pub async fn require_project_access<C: ConnectionTrait>(
     }
 }
 
+/// **指定した利用者**を担当者に足せるかを確認する。[`require_project_access`] に加えて、強制削除した
+/// 利用者を拒否する。担当の行を足すのと同じトランザクションで、既存のタスクの行を取る前に呼ぶ
+/// （[`crate::user_guard`]）。タスクの行の後で確かめるなら [`require_assignable_locked`] を使う。
+pub async fn require_assignable<C: ConnectionTrait>(
+    db: &C,
+    tenant_id: Uuid,
+    project_id: Uuid,
+    user_id: Uuid,
+) -> Result<(), AppError> {
+    let user = crate::user_guard::lock_user_ref(db, user_id).await?;
+    require_assignable_locked(db, tenant_id, project_id, user.as_ref()).await
+}
+
+/// [`require_assignable`] のうち、ロックを取らない判定だけ。`user` には、同じトランザクションで
+/// ロックを取った文が返した行だけを渡す。
+pub async fn require_assignable_locked<C: ConnectionTrait>(
+    db: &C,
+    tenant_id: Uuid,
+    project_id: Uuid,
+    user: Option<&users::Model>,
+) -> Result<(), AppError> {
+    match user {
+        Some(user) if !user.is_tombstone() => {
+            require_project_access(db, tenant_id, project_id, user.id).await
+        }
+        _ => Err(AppError::Forbidden),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
