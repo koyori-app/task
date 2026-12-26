@@ -2044,6 +2044,41 @@ describe('createCollabSession', () => {
     expect(session.snapshot.saveState).toBe('saved');
   });
 
+  it('403 の後のすぐの送り直しの応答が時間切れになっても、同じ要求 ID のまま送り直し、seq は 1 つだけ', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.overrides.set('updates', [403]);
+    const releaseMe = server.hold('me');
+    type(session, 'x');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(server.routes('me')).toHaveLength(1);
+
+    // /me が通ってすぐの送り直しは、サーバーが受理する（seq を 1 つ振る）が、応答だけが届かない
+    const releaseReply = server.holdReply('updates');
+    releaseMe();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(server.routes('updates')).toHaveLength(2);
+    expect(server.updates).toHaveLength(1);
+    expect(server.requests.size).toBe(1);
+
+    // 30 秒で打ち切って、同じ要求 ID のまま遅れて送り直す
+    await vi.advanceTimersByTimeAsync(31_000);
+    const sent = server
+      .routes('updates')
+      .map((call) => call.body as { update: string; request_id: string; client_id: string });
+    expect(sent).toHaveLength(3);
+    expect(sent[1]).toEqual(sent[0]);
+    expect(sent[2]).toEqual(sent[0]);
+    expect(server.updates).toHaveLength(1);
+    expect(server.requests.size).toBe(1);
+    expect(session.snapshot.status).toBe('synced');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(session.snapshot.saveState).toBe('saved');
+    expect(server.body).toContain('x');
+    releaseReply();
+  });
+
   it('受理済みの更新の再送は、状態の上限に近くても 413 にならない', async () => {
     const { session } = open();
     await session.start();
