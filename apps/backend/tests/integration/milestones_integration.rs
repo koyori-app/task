@@ -135,7 +135,18 @@ async fn milestone_crud_and_progress() {
     assert_eq!(detail["progress_pct"], 50);
     assert_eq!(detail["task_counts"], json!({ "total": 2, "done": 1 }));
 
-    // 更新: 名前の変更と説明の消去
+    // 詳細: 割り切れない完了率は切り捨てる（3 件中 1 件で 33）
+    insert_task(&app, tp.project_id, user.id, 4, todo, id, false).await;
+    let detail: Value = app
+        .get_with_session(&path)
+        .await
+        .json()
+        .await
+        .expect("detail");
+    assert_eq!(detail["progress_pct"], 33);
+    assert_eq!(detail["task_counts"], json!({ "total": 3, "done": 1 }));
+
+    // 更新:名前の変更と説明の消去
     let updated = app
         .put_json_with_session(&path, json!({ "name": "v1.0", "clear_description": true }))
         .await;

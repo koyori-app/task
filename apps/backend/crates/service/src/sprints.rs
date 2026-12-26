@@ -18,8 +18,11 @@ use sea_orm::{
     prelude::{DateTimeWithTimeZone, Uuid},
 };
 
+/// スプリントの期間（終了日 − 開始日）の上限。スケジュール API の範囲と同じ
+const MAX_SPRINT_DAYS: i64 = 92;
+
 fn validate_date_range(start: NaiveDate, end: NaiveDate) -> Result<(), AppError> {
-    if start > end {
+    if start > end || (end - start).num_days() > MAX_SPRINT_DAYS {
         return Err(AppError::BadRequest);
     }
     Ok(())
@@ -111,7 +114,10 @@ fn build_burndown(
         .count();
     let span_days = (sprint.end_date - sprint.start_date).num_days();
     let mut points = Vec::new();
-    let mut cursor = sprint.start_date;
+    // 上限より長い既存のスプリントでは、直近の日だけを返す
+    let mut cursor = end_cap
+        .checked_sub_signed(chrono::Duration::days(MAX_SPRINT_DAYS))
+        .map_or(sprint.start_date, |d| d.max(sprint.start_date));
 
     while cursor <= end_cap {
         let day_offset = (cursor - sprint.start_date).num_days();
@@ -253,9 +259,12 @@ pub async fn update_sprint(
         return Err(AppError::Conflict);
     }
 
-    let start = payload.start_date.unwrap_or(sprint.start_date);
-    let end = payload.end_date.unwrap_or(sprint.end_date);
-    validate_date_range(start, end)?;
+    // 日付を送らない更新は、上限より長い既存のスプリントでも通す
+    if payload.start_date.is_some() || payload.end_date.is_some() {
+        let start = payload.start_date.unwrap_or(sprint.start_date);
+        let end = payload.end_date.unwrap_or(sprint.end_date);
+        validate_date_range(start, end)?;
+    }
 
     let mut active: sprints::ActiveModel = sprint.into();
     if let Some(v) = payload.name {

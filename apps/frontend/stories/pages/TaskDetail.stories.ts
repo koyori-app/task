@@ -8,6 +8,8 @@ import { KFM_STORY_INPUTS } from '@/lib/kfm-story-fixtures/inputs';
 import kfmChecklistHtml from '@/lib/kfm-story-fixtures/rendered/gfm-task-list.html?raw';
 import kfmDescriptionHtml from '@/lib/kfm-story-fixtures/rendered/task-detail-description.html?raw';
 import TaskDetailOverlay from '@/components/tasks/TaskDetailOverlay.vue';
+import { useOperationStates } from '@/composables/useOperationStates';
+import { forgeOperationScope } from '@/composables/useTaskForge';
 import type { MentionTable } from '@/lib/comment-mention';
 import { applyReaction, type ReactionSummary, type ReactionUser } from '@/lib/reactions';
 
@@ -1972,6 +1974,32 @@ export const DeleteFailure: Story = {
       within(dialog).findByText('タスクの削除に失敗しました'),
     ).resolves.toBeInTheDocument();
     await expect(canvas.getByRole('heading', { name: 'OAuth 対応を実装する' })).toBeInTheDocument();
+  },
+};
+
+/** 別のタスクへ移っている間に届いた削除の失敗。戻ると、確認を開いていなくても帯に出る */
+export const DeleteFailureAfterReturn: Story = {
+  name: '離れている間に届いた削除の失敗',
+  beforeEach: () => createMockFetch(),
+  decorators: [
+    () => ({
+      setup() {
+        const scope = forgeOperationScope(TENANT_UUID, 'proj-eng', 'ENG-1');
+        void useOperationStates().run(`${scope}delete/`, () => Promise.reject(new Error('失敗')));
+      },
+      template: '<story />',
+    }),
+    storyDecorator(),
+  ],
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    // 閉じた確認ダイアログの中にも同じ文言があるので、見えている alert で引く
+    await waitFor(() =>
+      expect(canvas.getAllByRole('alert').map((alert) => alert.textContent)).toContainEqual(
+        expect.stringContaining('タスクの削除に失敗しました'),
+      ),
+    );
+    await expect(canvas.queryByRole('dialog')).toBeNull();
   },
 };
 
