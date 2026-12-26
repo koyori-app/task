@@ -664,6 +664,9 @@ pub async fn transition_finding<C: DbConn<Conn: TransactionTrait>>(
 ) -> Result<ChangedFinding, AppError> {
     let db = db.conn();
     let txn = db.begin().await?;
+    // 操作者の行は指摘・タスクの行より先に取る（強制削除の「利用者の行 → タスク行」と同じ向き。
+    // 繰り延べ先タスクを開き直す・畳む経路が、タスク行の後に操作者を指す活動を記録するため）
+    crate::user_guard::ensure_active_actor(&txn, actor_id).await?;
 
     // 指摘の行を掴んでから状態を読む。掴まないと、同じ open の指摘へ deferred が
     // 同時に届いたとき双方が繰り延べ先タスクを起票し、後勝ちのリンクだけが残って

@@ -843,6 +843,62 @@ async fn creator_updating_own_task_does_not_deadlock_with_deletion() {
     assert!(task.deleted_at.is_some());
 }
 
+/// 対象が自分の作ったタスクの説明の版を消し、タスクの行を取った後に対象の強制削除を投げる。
+/// 版の削除も操作者の行をタスクの行より先に取るので、デッドロックしない。
+#[tokio::test]
+async fn creator_deleting_own_description_revision_does_not_deadlock_with_deletion() {
+    let f = setup_owned_by_target().await;
+    let db = &f.app.state.db;
+    let task = f.create_task(f.target.id, &[]).await.expect("task");
+    let now = chrono::Utc::now();
+    let old = entity::task_description_revisions::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        task_id: Set(task.id),
+        body: Set("old".into()),
+        editor_id: Set(Some(f.target.id)),
+        created_at: Set((now - chrono::Duration::seconds(10)).into()),
+    }
+    .insert(db)
+    .await
+    .expect("old revision");
+    entity::task_description_revisions::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        task_id: Set(task.id),
+        body: Set("new".into()),
+        editor_id: Set(Some(f.target.id)),
+        created_at: Set(now.into()),
+    }
+    .insert(db)
+    .await
+    .expect("latest revision");
+    let held = f.hold_activities(task.id).await;
+    let (deleted_revision, deleted_user) = f
+        .race(
+            held,
+            service::task_description_revisions::delete_revision(
+                db,
+                f.tp.tenant_id,
+                f.tp.project_id,
+                task.id,
+                old.id,
+                f.target.id,
+                origin(),
+            ),
+            f.delete(),
+        )
+        .await;
+    f.release_activities(task.id).await;
+    deleted_revision.expect("delete revision");
+    deleted_user.expect("delete user");
+    assert!(
+        entity::task_description_revisions::Entity::find_by_id(old.id)
+            .one(db)
+            .await
+            .expect("query revision")
+            .is_none()
+    );
+}
+
 /// 対象が自分の作ったタスクで自分の分を完了にし、タスクの行を取った後に対象の強制削除を投げる。
 /// 完了も操作者の行を先に取るので、デッドロックしない。
 #[tokio::test]
