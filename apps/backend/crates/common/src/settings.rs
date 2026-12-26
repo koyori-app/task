@@ -797,7 +797,7 @@ fn load_forgejo_settings(settings: &Settings) -> Result<Option<ForgejoSettings>,
     }))
 }
 
-/// 絶対 URL の http(s) ベースのみ許可（`http:/host` のような scheme 直後1スラッシュは拒否）。
+/// 前後の空白と末尾の `/` を落とす。
 fn normalized_origin(raw: &str) -> String {
     raw.trim().trim_end_matches('/').to_string()
 }
@@ -815,6 +815,7 @@ fn validate_allow_origin(raw: &str) -> Result<(), validator::ValidationError> {
     Ok(())
 }
 
+/// 絶対 URL の http(s) ベースのみ許可（`http:/host` のような scheme 直後1スラッシュは拒否）。
 fn validate_email_verification_app_url(raw: &str) -> Result<(), validator::ValidationError> {
     let url = raw.trim();
     if url.is_empty() {
