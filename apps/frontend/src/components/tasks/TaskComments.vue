@@ -153,7 +153,7 @@ const uploadFile = useProjectFileUpload(
 const composerSending = computed(() =>
   isCommentDraftSending(userId.value, draftTaskKey.value, openThreadId.value),
 );
-/** 入力欄を止めるか。今の宛先が送信中か、このペインの POST が進行中 */
+/** 入力欄を止めるか。今の宛先が送信中か、今のタスクへの POST が進行中 */
 const composerBusy = computed(() => !!props.submitPending || composerSending.value);
 
 /** 入力欄が貼り付けたファイルを上げている最中か。その間は送信を止める（途中の本文を送らない） */
@@ -243,14 +243,11 @@ watch([sections, openThread], () => void nextTick(syncScroll));
 watch([() => props.filter, openThreadId], () => {
   pinnedToBottom = true;
 });
-watch(
-  () => props.taskId,
-  () => {
-    pinnedToBottom = true;
-    distanceFromBottom = null;
-    void nextTick(syncScroll);
-  },
-);
+watch([() => props.tenantId, () => props.projectId, () => props.taskId], () => {
+  pinnedToBottom = true;
+  distanceFromBottom = null;
+  void nextTick(syncScroll);
+});
 
 let resizeObserver: ResizeObserver | undefined;
 onMounted(() => {

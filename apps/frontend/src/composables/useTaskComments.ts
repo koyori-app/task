@@ -1,8 +1,9 @@
-import { computed, ref, type MaybeRefOrGetter, toValue } from 'vue';
+import { computed, ref, type MaybeRefOrGetter, toValue, watch } from 'vue';
 import { useQuery, useQueryClient } from '@tanstack/vue-query';
 
 import { fetchClient, apiClient, queryErrorStatus } from '@/lib/api-vue-query';
 import type { components } from '@/generated/api';
+import { useMutationPendingFor } from '@/composables/useMutationPendingFor';
 import { ACTIVITIES_PATH } from '@/composables/useTaskActivities';
 
 export const LIST_COMMENTS_PATH =
@@ -59,6 +60,8 @@ export function useTaskComments(params: UseTaskCommentsParams) {
   const tenantId = computed(() => toValue(params.tenantId) ?? null);
   const projectId = computed(() => toValue(params.projectId) ?? null);
   const taskId = computed(() => String(toValue(params.taskId) ?? ''));
+  /** 投稿の宛先。taskId は表示用の ID で、別のテナントに同じ値がありうるので 3 つで見る */
+  const target = computed(() => [tenantId.value, projectId.value, taskId.value].join('/'));
 
   const queryClient = useQueryClient();
 
@@ -139,6 +142,13 @@ export function useTaskComments(params: UseTaskCommentsParams) {
     replyErrorThreadId.value = null;
   }
 
+  // 別のタスクへ移ったら前のタスクの投稿の失敗を残さない。
+  // 編集・削除の失敗はコメントの ID と組で持つので、移った先には出ない
+  watch(target, () => {
+    submitError.value = null;
+    clearReplyError();
+  });
+
   /** 編集 UI を開閉するときに前回の失敗表示を消す（clearReplyError と同型） */
   function clearUpdateError() {
     updateError.value = null;
@@ -163,6 +173,7 @@ export function useTaskComments(params: UseTaskCommentsParams) {
     // ペイン切替などで unmount しても完走した結果を対象タスクのキャッシュへ書けるよう、
     // query key は開始時点で固定する（useTaskDetail.mutateTask と同じ理由）
     const queryKey = commentsQueryKey.value;
+    const startedTarget = target.value;
     try {
       await createCommentMutation.mutateAsync({
         params: { path: taskPathParams() },
@@ -175,6 +186,8 @@ export function useTaskComments(params: UseTaskCommentsParams) {
       void invalidateAfterCommentMutation(queryKey);
       return true;
     } catch (error) {
+      // 移った先のタスクの入力欄には出さない
+      if (startedTarget !== target.value) return false;
       // 失敗の出し先をフォームごとに分ける: 返信の失敗を最下部の新規投稿
       // フォームに出すと、失敗した場所から離れて気づけない
       if (parentCommentId) {
@@ -260,7 +273,7 @@ export function useTaskComments(params: UseTaskCommentsParams) {
     refetchComments: () => {
       void commentsQuery.refetch();
     },
-    submitPending: computed(() => createCommentMutation.isPending.value),
+    submitPending: useMutationPendingFor(['post', LIST_COMMENTS_PATH], taskPathParams),
     submitError,
     replyError,
     replyErrorThreadId,

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { defineComponent, ref, type MaybeRefOrGetter } from 'vue';
+import { computed, defineComponent, ref, toValue, type MaybeRefOrGetter } from 'vue';
 import { mount, flushPromises } from '@vue/test-utils';
 import { VueQueryPlugin, QueryClient } from '@tanstack/vue-query';
 import type { paths } from '@/generated/api';
@@ -84,8 +84,9 @@ const {
   const writeControl: {
     ids: { method: string; id: string | null }[];
     holdDelete: boolean;
+    rejectDelete: boolean;
     releaseDelete?: () => void;
-  } = { ids: [], holdDelete: false };
+  } = { ids: [], holdDelete: false, rejectDelete: false };
 
   const fetchMock = async (input: Request) => {
     const url = input.url;
@@ -131,6 +132,7 @@ const {
       });
     }
     if (method === 'DELETE' && url.endsWith(`/tasks/${TASK_SEQ_KEY}`)) {
+      if (writeControl.rejectDelete) return jsonResponse({ message: 'boom' }, 500);
       return new Response(null, { status: 204 });
     }
     return jsonResponse({ message: 'not found' }, 404);
@@ -168,8 +170,8 @@ vi.mock('@/lib/api-vue-query', async (importOriginal) => {
 });
 
 vi.mock('@/composables/useResolvedTenantId', () => ({
-  useResolvedTenantId: () => ({
-    tenantId: ref(TENANT_ID),
+  useResolvedTenantId: (displayId: MaybeRefOrGetter<string>) => ({
+    tenantId: computed(() => (toValue(displayId) === 'acme' ? TENANT_ID : 'tenant-2')),
     isTenantNotFound: ref(false),
     isResolving: ref(false),
     isError: ref(false),
@@ -177,8 +179,8 @@ vi.mock('@/composables/useResolvedTenantId', () => ({
 }));
 
 vi.mock('@/composables/useResolvedProjectId', () => ({
-  useResolvedProjectId: () => ({
-    projectId: ref(PROJECT_ID),
+  useResolvedProjectId: (tenantId: MaybeRefOrGetter<string>) => ({
+    projectId: computed(() => (toValue(tenantId) === TENANT_ID ? PROJECT_ID : 'project-2')),
     isProjectNotFound: ref(false),
     isResolving: ref(false),
     isError: ref(false),
@@ -239,11 +241,14 @@ describe('useTaskDetail のキャッシュ同期', () => {
   let detail: ReturnType<typeof useTaskDetail>;
   let onAfterDelete: ReturnType<typeof vi.fn<(listHref: string) => void>>;
 
-  function mountHost(taskId: MaybeRefOrGetter<string> = TASK_SEQ_KEY) {
+  function mountHost(
+    taskId: MaybeRefOrGetter<string> = TASK_SEQ_KEY,
+    tenantDisplayId: MaybeRefOrGetter<string> = 'acme',
+  ) {
     const Host = defineComponent({
       setup() {
         detail = useTaskDetail({
-          tenantDisplayId: 'acme',
+          tenantDisplayId,
           projectKey: 'ENG',
           taskId,
           onAfterDelete,
@@ -280,6 +285,7 @@ describe('useTaskDetail のキャッシュ同期', () => {
     taskGetControl.signals = [];
     writeControl.ids = [];
     writeControl.holdDelete = false;
+    writeControl.rejectDelete = false;
     resetMutationIds();
   });
 
@@ -1037,6 +1043,78 @@ describe('useTaskDetail のキャッシュ同期', () => {
     });
   });
 
+  it.each<[string, () => void, () => unknown]>([
+    ['ステータス', () => detail.onStatusChange('status-2'), () => detail.statusError.value],
+    ['優先度', () => detail.onPriorityChange('High'), () => detail.priorityError.value],
+    ['ラベル', () => detail.onSaveLabels(['label-1']), () => detail.labelsError.value],
+    [
+      'タイトル',
+      () => detail.onSaveTitle('新しいタイトル'),
+      () => detail.fieldErrors.value.title ?? null,
+    ],
+  ])('%sの保存に失敗してから別のタスクへ移ったら、エラーを残さない', async (_, save, error) => {
+    const taskId = ref(TASK_SEQ_KEY);
+    mountHost(taskId);
+    await flushPromises();
+    save();
+    await flushPromises();
+    putControl.fail!(500);
+    await flushPromises();
+    expect(error()).not.toBeNull();
+
+    taskId.value = OTHER_TASK_SEQ_KEY;
+    await flushPromises();
+    expect(error()).toBeNull();
+  });
+
+  describe('別のテナントの同じ表示 ID のタスクへ移ったとき', () => {
+    it('前のタスクの保存と削除のエラー・楽観更新を残さない', async () => {
+      const tenant = ref('acme');
+      mountHost(TASK_SEQ_KEY, tenant);
+      await flushPromises();
+      detail.onPriorityChange('High');
+      await flushPromises();
+      putControl.fail!(500);
+      writeControl.rejectDelete = true;
+      detail.confirmDelete();
+      await flushPromises();
+      detail.onSaveTitle('保存中のタイトル');
+      await flushPromises();
+      expect(detail.priorityError.value).not.toBeNull();
+      expect(detail.deleteError.value).not.toBeNull();
+      expect(detail.fieldUpdating.value.title).toBe(true);
+
+      tenant.value = 'other';
+      await flushPromises();
+      expect(detail.priorityError.value).toBeNull();
+      expect(detail.deleteError.value).toBeNull();
+      expect(detail.fieldUpdating.value.title).toBe(false);
+      expect(detail.displayTask.value?.title).toBe(baseTask.title);
+    });
+
+    it('移った先の保存が先に完了しても、移る前のタスクの保存をキャッシュへ反映する', async () => {
+      const tenant = ref('acme');
+      mountHost(TASK_SEQ_KEY, tenant);
+      await flushPromises();
+      detail.onSaveTitle('前のタスクの新タイトル');
+      await flushPromises();
+      const resolveFirst = putControl.resolve!;
+
+      tenant.value = 'other';
+      await flushPromises();
+      detail.onSaveTitle('移った先の新タイトル');
+      await flushPromises();
+      putControl.resolve!({ ...baseTask, title: '移った先の新タイトル' });
+      await flushPromises();
+      resolveFirst({ ...baseTask, title: '前のタスクの新タイトル' });
+      await flushPromises();
+
+      expect(queryClient.getQueryData(taskQueryKey)).toMatchObject({
+        title: '前のタスクの新タイトル',
+      });
+    });
+  });
+
   // 担当者全員の完了が必要なタスクを、未完了の担当者が残るまま完了へ移すと backend が 409 で止める
   it.each([
     [409, 'assignees-not-done', '担当者全員が完了にするまで完了へ移せません'],
@@ -1190,6 +1268,90 @@ describe('useTaskDetail のキャッシュ同期', () => {
 
       expect(queryClient.getQueryState(taskQueryKey)).toBeUndefined();
       expect(queryClient.getQueryData(otherTaskQueryKey)).toBeDefined();
+      // 移った先の画面を閉じたり、一覧へ飛ばしたりしない
+      expect(onAfterDelete).not.toHaveBeenCalled();
+    });
+
+    it('削除に失敗してから別のタスクへ移ったら、エラーを残さない', async () => {
+      const taskId = ref(TASK_SEQ_KEY);
+      mountHost(taskId);
+      await flushPromises();
+      writeControl.rejectDelete = true;
+      detail.confirmDelete();
+      await flushPromises();
+      expect(detail.deleteError.value).toBe('タスクの削除に失敗しました');
+
+      taskId.value = OTHER_TASK_SEQ_KEY;
+      await flushPromises();
+      expect(detail.deleteError.value).toBeNull();
+    });
+
+    it.each([
+      ['移った先のタスク', [OTHER_TASK_SEQ_KEY], null],
+      ['戻ってきた元のタスク', [OTHER_TASK_SEQ_KEY, TASK_SEQ_KEY], 'タスクの削除に失敗しました'],
+    ])('移った後に削除が失敗したとき、%sでの deleteError', async (_, moves, expected) => {
+      const taskId = ref(TASK_SEQ_KEY);
+      mountHost(taskId);
+      await flushPromises();
+      writeControl.holdDelete = true;
+      writeControl.rejectDelete = true;
+      detail.confirmDelete();
+      await flushPromises();
+      for (const id of moves) {
+        taskId.value = id;
+        await flushPromises();
+      }
+
+      writeControl.releaseDelete!();
+      await flushPromises();
+      expect(detail.deleteError.value).toBe(expected);
+    });
+
+    it('削除の応答を待つ間に移ると、移った先では deletePending にせず、戻れば削除中のまま', async () => {
+      const tenant = ref('acme');
+      const taskId = ref(TASK_SEQ_KEY);
+      mountHost(taskId, tenant);
+      await flushPromises();
+      writeControl.holdDelete = true;
+      detail.confirmDelete();
+      await flushPromises();
+      expect(detail.deletePending.value).toBe(true);
+
+      taskId.value = OTHER_TASK_SEQ_KEY;
+      await flushPromises();
+      expect(detail.deletePending.value).toBe(false);
+      taskId.value = TASK_SEQ_KEY;
+      tenant.value = 'other';
+      await flushPromises();
+      expect(detail.deletePending.value).toBe(false);
+
+      tenant.value = 'acme';
+      await flushPromises();
+      expect(detail.deletePending.value).toBe(true);
+      writeControl.releaseDelete!();
+      await flushPromises();
+      expect(detail.deletePending.value).toBe(false);
+    });
+
+    it('移る前の削除が後から成功しても、移った先の削除のエラーを消さない', async () => {
+      const taskId = ref(TASK_SEQ_KEY);
+      mountHost(taskId);
+      await flushPromises();
+      writeControl.holdDelete = true;
+      detail.confirmDelete();
+      await flushPromises();
+      const releaseFirst = writeControl.releaseDelete!;
+      taskId.value = OTHER_TASK_SEQ_KEY;
+      await flushPromises();
+      writeControl.holdDelete = false;
+      // 移った先の DELETE はモックが 404 で拒む
+      detail.confirmDelete();
+      await flushPromises();
+      expect(detail.deleteError.value).toBe('タスクの削除に失敗しました');
+
+      releaseFirst();
+      await flushPromises();
+      expect(detail.deleteError.value).toBe('タスクの削除に失敗しました');
     });
   });
 

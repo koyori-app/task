@@ -15,6 +15,7 @@ import {
 import { isTenantAdmin as isAdminOf } from '@/lib/tenant-permissions';
 import { clampProgressPct, localDateInputToIso, taskListHref } from '@/lib/task-display';
 import type { components } from '@/generated/api';
+import { useMutationPendingFor } from '@/composables/useMutationPendingFor';
 import { ACTIVITIES_PATH } from '@/composables/useTaskActivities';
 import { TASK_RELATIONS_PATH } from '@/composables/useTaskSubtasks';
 import { UNSCHEDULED_PATH } from '@/lib/gantt/unscheduled';
@@ -103,7 +104,7 @@ export interface UseTaskDetailParams {
   /** タスク識別子（URL と同じ seq key 形式。例: "ENG-42"）。空文字なら未取得 */
   taskId: MaybeRefOrGetter<string>;
   /**
-   * 削除成功後に呼ばれる。省略時は一覧へ遷移する。
+   * 削除成功後に呼ばれる（応答までに別のタスクへ移っていれば呼ばない）。省略時は一覧へ遷移する。
    * 分割ビューのペインでは「ペインを閉じる」を渡す。
    */
   onAfterDelete?: (listHref: string) => void;
@@ -194,15 +195,21 @@ export function useTaskDetail(params: UseTaskDetailParams) {
   // 移動時に消すと古い保存で巻き戻してしまい、共有すると別のタスクのリビジョンと比べてしまう
   const appliedFieldRevisions = new Map<string, number>();
   let nextMutationRevision = 0;
-  // 別のタスクへ移ったら前のタスクの通知・楽観更新・進行中フラグを残さない。
+  // 別のタスクへ移ったら前のタスクの通知・楽観更新・進行中フラグ・エラーを残さない。
   // 移る前の mutation はリビジョンが pendingFieldRevisions と一致しなくなり、移った先に作用しない。
   // この一致を保つため nextMutationRevision は戻さない
-  watch(taskId, () => {
+  // taskId は表示用の ID で、別のテナントに同じ値がありうるので 3 つで見る
+  watch([tenantDisplayId, projectKey, taskId], () => {
     clearSavedNotice();
     optimisticTask.value = {};
     pendingFieldRevisions.value = {};
+    statusError.value = null;
+    priorityError.value = null;
+    labelsError.value = null;
+    fieldErrors.value = {};
     parentError.value = null;
     taskTypeError.value = null;
+    deleteError.value = null;
   });
 
   const taskQueryKey = computed(
@@ -421,7 +428,8 @@ export function useTaskDetail(params: UseTaskDetailParams) {
     // mutation 開始時点の key。ペイン切替後の完了でも対象タスクのキャッシュに書くための固定値
     queryKey: typeof taskQueryKey.value,
   ) {
-    const appliedKey = `${queryKey[2].params.path.id}:${field}`;
+    const { project_id, id } = queryKey[2].params.path;
+    const appliedKey = `${project_id}/${id}:${field}`;
     if (revision > (appliedFieldRevisions.get(appliedKey) ?? 0)) {
       appliedFieldRevisions.set(appliedKey, revision);
       // 状態を変えると backend が completed_at も書き換える（完了へ移れば入り、出れば空になる）。
@@ -689,6 +697,11 @@ export function useTaskDetail(params: UseTaskDetailParams) {
     const scope = { tenantId: tenantId.value, projectId: projectId.value };
     const queryKey = taskQueryKey.value;
     const deletedPath = queryKey[2].params.path;
+    // 元のタスクへ戻っていれば同じとみなすため、キーの配列の同一性ではなく ID で比べる
+    const isCurrentTask = () =>
+      tenantId.value === deletedPath.tenant_id &&
+      projectId.value === deletedPath.project_id &&
+      taskId.value === deletedPath.id;
     // 消したタスク自身の詳細は合図で読み直さない（他のタスクの詳細は合図で取り直す）
     const tracked = trackMutation(
       scope.projectId,
@@ -706,17 +719,17 @@ export function useTaskDetail(params: UseTaskDetailParams) {
       .mutateAsync({ params: { path: { ...deletedPath } }, headers: tracked.next() })
       .then(
         async () => {
-          deleteError.value = null;
+          if (isCurrentTask()) deleteError.value = null;
           queryClient.removeQueries({ queryKey, exact: true });
           const refresh = invalidateAfterTaskDelete(scope);
           tracked.done();
           await refresh;
-          onAfterDelete(listHref.value);
+          if (isCurrentTask()) onAfterDelete(listHref.value);
         },
         (error: unknown) => {
           tracked.fail();
           if (!(error instanceof OpenApiVueQueryError)) void invalidateAfterTaskDelete(scope);
-          deleteError.value = 'タスクの削除に失敗しました';
+          if (isCurrentTask()) deleteError.value = 'タスクの削除に失敗しました';
         },
       );
   }
@@ -789,7 +802,10 @@ export function useTaskDetail(params: UseTaskDetailParams) {
     onChangeParent,
     // 削除
     deleteError,
-    deletePending: computed(() => deleteTaskMutation.isPending.value),
+    deletePending: useMutationPendingFor(
+      ['delete', GET_TASK_PATH],
+      () => taskQueryKey.value[2].params.path,
+    ),
     confirmDelete,
     // ナビゲーション
     listHref,
