@@ -154,7 +154,7 @@ NTFS と同じく、継承を止めるのは明示の操作である。プロジ
 | `expires_at` | `TIMESTAMPTZ` NOT NULL | 発行・再送から 7 日 |
 | `created_at` | `TIMESTAMPTZ` NOT NULL | |
 
-`UNIQUE (tenant_id, email)`。承諾・辞退・取り消しと掃除（下の「保持期間」）で行を消すので、行があること = 保留中である。宛先で絞り込んで作成日時と ID の降順で検索するため、`(email, created_at DESC, id DESC)` の索引 `idx_tenant_invitations_email` を置く。期限切れの招待の掃除のために、`expires_at` の索引 `idx_tenant_invitations_expires_at`（[m20261224010000_tenant_invitations_expires_at_index](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261224010000_tenant_invitations_expires_at_index.rs)）を置く。列の定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある。
+`UNIQUE (tenant_id, email)`。承諾・辞退・取り消しと掃除（下の「保持期間」）で行を消すので、行があること = 保留中である。宛先で絞り込んで作成日時と ID の降順で検索するため、`(email, created_at DESC, id DESC)` の索引 `idx_tenant_invitations_email` を置く。期限切れの招待の掃除のために、`expires_at` の索引 `idx_tenant_invitations_expires_at`（[m20261225010000_tenant_invitations_expires_at_index](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261225010000_tenant_invitations_expires_at_index.rs)）を置く。列の定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある。
 
 規則は次のとおりである。
 

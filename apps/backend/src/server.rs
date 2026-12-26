@@ -27,7 +27,7 @@ use handler::middlewares::logging::logging_middleware;
 use job::{
     JobState,
     already_registered_email::{self, QUEUE_NAME as ALREADY_REGISTERED_QUEUE},
-    deadline_soon,
+    apalis_job_retention, deadline_soon,
     failure_report::JobFailureReportLayer,
     forge_webhook_retention,
     github_issue_sync::{self, QUEUE_NAME as GITHUB_ISSUE_SYNC_QUEUE},
@@ -351,6 +351,13 @@ pub async fn run(
     // 期限切れから 30 日を過ぎた招待とメンバー宛ての招待の掃除（job::tenant_invitation_retention）。
     // 1 日 1 回、起動直後にも走る
     tokio::spawn(tenant_invitation_retention::run_sweeper(
+        job_state_for_sweeper.clone(),
+        shutdown_rx.clone(),
+    ));
+
+    // 保持期間（完了 7 日、打ち切りと失敗 30 日）を過ぎたジョブの行の掃除（job::apalis_job_retention）。
+    // 1 日 1 回、起動直後にも走る
+    tokio::spawn(apalis_job_retention::run_sweeper(
         job_state_for_sweeper.clone(),
         shutdown_rx.clone(),
     ));
