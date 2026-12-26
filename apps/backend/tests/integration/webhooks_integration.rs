@@ -609,7 +609,7 @@ async fn review_round_enqueues_one_delivery() {
     assert!(fx.deliveries(unsubscribed).await.is_empty());
 }
 
-/// 2xx で配信済みになり、署名ヘッダは HMAC-SHA256(secret, 本文) と一致する。
+/// 2xx で配信済みになり、旧い署名は本文に、V2 の署名は配信 ID・送信時刻・本文にかかる。
 #[tokio::test]
 async fn delivers_json_with_signature() {
     let fx = setup().await;
@@ -648,6 +648,17 @@ async fn delivers_json_with_signature() {
         service::webhooks::sign(SECRET, &request.body)
     );
     assert!(header("x-task-signature").starts_with("sha256="));
+    let timestamp: i64 = header("x-task-timestamp").parse().expect("UNIX 秒");
+    assert!((chrono::Utc::now().timestamp() - timestamp).abs() <= 60);
+    assert_eq!(
+        header("x-task-signature-v2"),
+        service::webhooks::sign_delivery(
+            SECRET,
+            &delivery.id.to_string(),
+            timestamp,
+            &request.body
+        )
+    );
     assert_eq!(header("x-task-event"), "task.created");
     assert_eq!(header("x-task-delivery"), delivery.id.to_string());
     let body: serde_json::Value = serde_json::from_slice(&request.body).expect("json body");
@@ -924,7 +935,13 @@ async fn discord_format_sends_content_and_embeds_without_signature() {
     assert_eq!(fx.deliveries(id).await[0].status_code, Some(204));
     let requests = server.received_requests().await.expect("recorded");
     assert_eq!(requests.len(), 1);
-    assert!(requests[0].headers.get("x-task-signature").is_none());
+    for name in [
+        "x-task-signature",
+        "x-task-signature-v2",
+        "x-task-timestamp",
+    ] {
+        assert!(requests[0].headers.get(name).is_none(), "{name}");
+    }
     let body: serde_json::Value = serde_json::from_slice(&requests[0].body).expect("json body");
     assert!(
         body["content"]

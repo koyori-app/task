@@ -133,12 +133,20 @@ pub fn validate_addresses(allow_loopback: bool, addresses: &[SocketAddr]) -> Res
                     || octets[0] >= 240
             }
             IpAddr::V6(ip) => {
+                let s = ip.segments();
                 ip.is_unspecified()
                     || ip.is_unique_local()
                     || ip.is_unicast_link_local()
                     || ip.is_multicast()
-                    || ip.segments()[..6] == [0x64, 0xff9b, 0, 0, 0, 0]
-                    || (ip.segments()[0] & 0xffc0) == 0xfec0
+                    // NAT64（64:ff9b::/96 と、ローカル用の 64:ff9b:1::/48）
+                    || (s[0] == 0x64 && s[1] == 0xff9b && (s[2] == 1 || s[2..6] == [0; 4]))
+                    // 6to4 と Teredo。どちらも内部の IPv4 を埋め込める
+                    || s[0] == 0x2002
+                    || (s[0] == 0x2001 && s[1] == 0)
+                    // IPv4 互換（::/96）と IPv4-translated（::ffff:0:0:0/96）
+                    || s[..6] == [0; 6]
+                    || s[..6] == [0, 0, 0, 0, 0xffff, 0]
+                    || (s[0] & 0xffc0) == 0xfec0
             }
         };
         if restricted {
@@ -190,9 +198,21 @@ pub fn decrypt_secret(settings: &Settings, secret_enc: &str) -> Result<String, A
 }
 
 /// `X-Task-Signature` の値（`sha256=<hex(HMAC-SHA256(secret, body))>`）。
+/// 再送を見分けられない旧い署名で、[`sign_delivery`] への移行期間のあいだ残す。
 pub fn sign(secret: &str, body: &[u8]) -> String {
     let mut mac =
         Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
+    mac.update(body);
+    format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
+}
+
+/// `X-Task-Signature-V2` の値
+/// （`sha256=<hex(HMAC-SHA256(secret, "{delivery_id}.{timestamp}.{body}"))>`）。
+/// `delivery_id` と `timestamp` には、ヘッダーで送る値をそのまま渡す。
+pub fn sign_delivery(secret: &str, delivery_id: &str, timestamp: i64, body: &[u8]) -> String {
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
+    mac.update(format!("{delivery_id}.{timestamp}.").as_bytes());
     mac.update(body);
     format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
 }
@@ -558,7 +578,14 @@ mod tests {
     fn every_resolved_address_must_be_allowed() {
         let public: SocketAddr = "93.184.216.34:443".parse().unwrap();
         assert!(validate_addresses(false, &[public]).is_ok());
-        for allowed in ["100.63.255.255:443", "100.128.0.0:443"] {
+        for allowed in [
+            "100.63.255.255:443",
+            "100.128.0.0:443",
+            "[64:ff9b:2::1]:443",
+            "[2001:db8::1]:443",
+            "[2001:4860:4860::8888]:443",
+            "[2003::1]:443",
+        ] {
             assert!(validate_addresses(false, &[allowed.parse().unwrap()]).is_ok());
         }
         assert!(validate_addresses(false, &[]).is_err());
@@ -574,6 +601,13 @@ mod tests {
             "[fc00::1]:443",
             "[fe80::1]:443",
             "[64:ff9b::10.0.0.1]:443",
+            "[64:ff9b:1::a9fe:a9fe]:443",
+            "[64:ff9b:1:ffff::1]:443",
+            "[2002:a00:1::]:443",
+            "[2002:a9fe:a9fe::1]:443",
+            "[2001:0:4136:e378:8000:63bf:3fff:fdd2]:443",
+            "[::a9fe:a9fe]:443",
+            "[::ffff:0:a9fe:a9fe]:443",
             "[fec0::1]:443",
             "[::]:443",
         ] {
@@ -594,6 +628,32 @@ mod tests {
     fn backoff_follows_spec() {
         let secs: Vec<u64> = (0..=5).map(|n| backoff(n).as_secs()).collect();
         assert_eq!(secs, vec![0, 30, 300, 1800, 7200, 7200]);
+    }
+
+    /// 期待値は `openssl dgst -sha256 -hmac` で計算した。
+    #[test]
+    fn sign_delivery_covers_id_timestamp_and_body() {
+        const ID: &str = "0190b6c0-0000-7000-8000-000000000001";
+        let (secret, body) = ("secret-key-0123456789", br#"{"event":"task.created"}"#);
+        let signature = sign_delivery(secret, ID, 1_700_000_000, body);
+        assert_eq!(
+            signature,
+            "sha256=bb8ecf5ca67e6713157057412c22aabcfd7ee9850f2b3fc6e9ffc2de79ab9d9e"
+        );
+        let other_id = "0190b6c0-0000-7000-8000-000000000002";
+        for changed in [
+            sign_delivery(secret, other_id, 1_700_000_000, body),
+            sign_delivery(secret, ID, 1_700_000_001, body),
+            sign_delivery(secret, ID, 1_700_000_000, b"{}"),
+            sign(secret, body),
+        ] {
+            assert_ne!(changed, signature);
+        }
+        // 時刻と本文の境は動かない
+        assert_ne!(
+            sign_delivery(secret, ID, 1, b"2.x"),
+            sign_delivery(secret, ID, 12, b"x")
+        );
     }
 
     /// RFC 4231 ではなく広く引かれる既知ベクタ（Wikipedia の HMAC 例）。

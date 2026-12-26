@@ -10,6 +10,7 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::forge::select_token;
 use crate::oauth::state::RedisStateStore;
 
 const KEY_PREFIX: &str = "github_oauth_state:";
@@ -106,116 +107,33 @@ pub async fn store_select_token(
     token: &str,
     payload: &RepoSelectPayload,
 ) -> Result<(), anyhow::Error> {
-    let value = serde_json::to_string(payload).context("serialize repo select payload")?;
-    RedisStateStore::new(redis)
-        .store(&format!("{SELECT_KEY_PREFIX}{token}"), &value, TTL_SECS)
-        .await
+    select_token::store(redis, SELECT_KEY_PREFIX, token, payload, TTL_SECS).await
 }
 
-/// 一覧取得用。削除せずに読む（選択を確定するまで何度でも開ける）。
+/// 一覧の取得用。消さずに読む（確定するまで何度でも開ける）。
 pub async fn peek_select_token(
     redis: &RedisConnection,
     token: &str,
 ) -> Result<Option<RepoSelectPayload>, anyhow::Error> {
-    let mut conn = redis
-        .conn
-        .acquire()
-        .await
-        .map_err(|e| anyhow::anyhow!("redis acquire: {e}"))?;
-    let raw: Option<String> = redis::cmd("GET")
-        .arg(format!("{SELECT_KEY_PREFIX}{token}"))
-        .query_async(&mut conn)
-        .await
-        .map_err(|e| anyhow::anyhow!("redis GET repo select: {e}"))?;
-    let Some(raw) = raw else { return Ok(None) };
-    Ok(Some(
-        serde_json::from_str(&raw).context("deserialize repo select payload")?,
-    ))
+    select_token::peek(redis, SELECT_KEY_PREFIX, token).await
 }
 
-/// 選択トークンを原子的に取り出して消す（GET + PTTL + DEL）。
-///
-/// 残り TTL も一緒に返すのは、この後の DB 更新に失敗したときに
-/// [`restore_select_token`] で有効期限を延ばさずに戻すため。
-static CLAIM_SELECT_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
-    redis::Script::new(
-        r#"
-        local value = redis.call('GET', KEYS[1])
-        if not value then
-            return nil
-        end
-        local pttl = redis.call('PTTL', KEYS[1])
-        redis.call('DEL', KEYS[1])
-        return { value, tostring(pttl) }
-        "#,
-    )
-});
-
-/// 連携を確定させる 1 リクエストだけを通す。
-///
-/// [`peek_select_token`] は消さずに読むので、同じトークンでの POST が同時に走ると
-/// どちらも検証を通り抜けて別々のリポジトリを書き込める。DB を触る直前にこれで
-/// 権利を取り、取れなかった側は弾く。
-///
-/// 戻り値は payload と、取り上げた時点の残り TTL（ミリ秒）。
-pub async fn claim_select_token(
+/// 連携を確定させる 1 リクエストだけを通す。戻り値は payload と失効時刻（Unix ミリ秒）。
+pub async fn take_select_token(
     redis: &RedisConnection,
     token: &str,
 ) -> Result<Option<(RepoSelectPayload, i64)>, anyhow::Error> {
-    let mut conn = redis
-        .conn
-        .acquire()
-        .await
-        .map_err(|e| anyhow::anyhow!("redis acquire: {e}"))?;
-    let claimed: Option<(String, String)> = CLAIM_SELECT_SCRIPT
-        .key(format!("{SELECT_KEY_PREFIX}{token}"))
-        .invoke_async(&mut conn)
-        .await
-        .map_err(|e| anyhow::anyhow!("redis claim repo select: {e}"))?;
-    let Some((raw, pttl)) = claimed else {
-        return Ok(None);
-    };
-    let payload: RepoSelectPayload =
-        serde_json::from_str(&raw).context("deserialize repo select payload")?;
-    let pttl = pttl.parse::<i64>().context("parse repo select pttl")?;
-    Ok(Some((payload, pttl)))
+    select_token::take(redis, SELECT_KEY_PREFIX, token).await
 }
 
-/// 取り上げたトークンを、残り TTL のまま戻す。
-///
-/// 権利を取った後の DB 更新が落ちたときに使う。ここで [`store_select_token`] を
-/// 呼ぶと有効期限が延びてしまうので、預かった残り TTL をそのまま書き戻す。
-/// TTL が残っていなければ何もしない（放っておいても切れる）。
+/// 取り上げたトークンを、元の失効時刻のまま戻す（有効期限は延ばさない）。
 pub async fn restore_select_token(
     redis: &RedisConnection,
     token: &str,
     payload: &RepoSelectPayload,
-    ttl_millis: i64,
+    expires_at_millis: i64,
 ) -> Result<(), anyhow::Error> {
-    if ttl_millis < 0 {
-        // PTTL が負を返すのは「キーはあるが期限が無い」ときで、この経路の書き方では起きない。
-        // 起きたら戻せていないので痕跡を残す（0 は普通に期限切れなので黙って返す）。
-        tracing::warn!(ttl_millis, "repo select token has no ttl; not restored");
-        return Ok(());
-    }
-    if ttl_millis == 0 {
-        return Ok(());
-    }
-    let value = serde_json::to_string(payload).context("serialize repo select payload")?;
-    let mut conn = redis
-        .conn
-        .acquire()
-        .await
-        .map_err(|e| anyhow::anyhow!("redis acquire: {e}"))?;
-    let _: () = redis::cmd("SET")
-        .arg(format!("{SELECT_KEY_PREFIX}{token}"))
-        .arg(value)
-        .arg("PX")
-        .arg(ttl_millis)
-        .query_async(&mut conn)
-        .await
-        .map_err(|e| anyhow::anyhow!("redis restore repo select: {e}"))?;
-    Ok(())
+    select_token::restore(redis, SELECT_KEY_PREFIX, token, payload, expires_at_millis).await
 }
 
 const AUTHORIZED_KEY_PREFIX: &str = "github_authorized_installations:";

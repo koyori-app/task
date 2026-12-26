@@ -2304,45 +2304,45 @@ async fn github_http_integration_suite() {
             .expect("store select token");
 
         let (a, b, c, d) = tokio::join!(
-            github_oauth_state::claim_select_token(&app.state.redis_client, &token),
-            github_oauth_state::claim_select_token(&app.state.redis_client, &token),
-            github_oauth_state::claim_select_token(&app.state.redis_client, &token),
-            github_oauth_state::claim_select_token(&app.state.redis_client, &token),
+            github_oauth_state::take_select_token(&app.state.redis_client, &token),
+            github_oauth_state::take_select_token(&app.state.redis_client, &token),
+            github_oauth_state::take_select_token(&app.state.redis_client, &token),
+            github_oauth_state::take_select_token(&app.state.redis_client, &token),
         );
         let claimed = [a, b, c, d]
             .into_iter()
             .filter_map(|r| r.expect("claim select token"))
             .collect::<Vec<_>>();
         assert_eq!(claimed.len(), 1, "権利を取れるのは 1 本だけ");
-        let (claimed_payload, remaining_ttl) = claimed.into_iter().next().expect("claimed");
+        let (claimed_payload, expires_at) = claimed.into_iter().next().expect("claimed");
         assert_eq!(claimed_payload.project_id, tp.project_id);
-        // 単位はミリ秒（PTTL）。秒（TTL）に取り違えると戻したトークンが即座に切れるので、
-        // 秒単位なら必ず落ちる値で押さえる（10 分 = 600_000 ミリ秒 / 600 秒）。
+        // 失効時刻の単位は Unix ミリ秒。秒に取り違えると過去になり、必ず落ちる。
+        let remaining = expires_at - chrono::Utc::now().timestamp_millis();
         assert!(
-            remaining_ttl > 500_000,
-            "残り TTL をミリ秒で返す: {remaining_ttl}"
+            (500_000..=600_000).contains(&remaining),
+            "失効時刻を Unix ミリ秒で返す: {expires_at}"
         );
 
         // 戻したトークンは有効期限が延びない（DB 更新に失敗して選び直させるとき用）。
-        // 渡す TTL は元の 10 分から充分離しておく。残り TTL ちょうどで比べると、
-        // 「引数を無視して store_select_token に戻す」退行を数ミリ秒差で見逃す。
-        const RESTORED_TTL_MILLIS: i64 = 5_000;
+        // 渡す失効時刻は元の 10 分後から充分離しておき、「引数を無視して
+        // store_select_token に戻す」退行も見分ける。
+        let shortened = chrono::Utc::now().timestamp_millis() + 5_000;
         github_oauth_state::restore_select_token(
             &app.state.redis_client,
             &token,
             &claimed_payload,
-            RESTORED_TTL_MILLIS,
+            shortened,
         )
         .await
         .expect("restore select token");
-        let (_, ttl_after_restore) =
-            github_oauth_state::claim_select_token(&app.state.redis_client, &token)
+        let (_, expires_after_restore) =
+            github_oauth_state::take_select_token(&app.state.redis_client, &token)
                 .await
                 .expect("claim restored token")
                 .expect("restored token is usable again");
-        assert!(
-            ttl_after_restore <= RESTORED_TTL_MILLIS,
-            "戻したトークンで TTL が延びない: {ttl_after_restore} <= {RESTORED_TTL_MILLIS}"
+        assert_eq!(
+            expires_after_restore, shortened,
+            "戻したトークンの失効時刻は変わらない"
         );
 
         // インストール控えは、控えている当人のときだけ消える。
@@ -2595,16 +2595,23 @@ async fn github_http_integration_suite() {
         );
 
         // 有効期限は 600 秒。期限の直前は使え、到達後は拒否される
-        // （600 秒待つ代わりに、取り上げた残り TTL を縮めて戻す）
-        let (payload, ttl) =
-            github_oauth_state::claim_select_token(&app.state.redis_client, &token)
+        // （600 秒待つ代わりに、失効時刻を早めて戻す）
+        let (payload, expires_at) =
+            github_oauth_state::take_select_token(&app.state.redis_client, &token)
                 .await
                 .expect("claim select token")
                 .expect("select token exists");
+        let now = chrono::Utc::now().timestamp_millis();
+        let ttl = expires_at - now;
         assert!((590_000..=600_000).contains(&ttl), "TTL は 600 秒: {ttl}");
-        github_oauth_state::restore_select_token(&app.state.redis_client, &token, &payload, 2_000)
-            .await
-            .expect("restore select token");
+        github_oauth_state::restore_select_token(
+            &app.state.redis_client,
+            &token,
+            &payload,
+            now + 2_000,
+        )
+        .await
+        .expect("restore select token");
         assert_eq!(
             get_repositories(&app, &b, &token).await.status(),
             StatusCode::OK

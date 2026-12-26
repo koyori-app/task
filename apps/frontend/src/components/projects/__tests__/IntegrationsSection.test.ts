@@ -74,6 +74,8 @@ type MockState = {
 
 type ForgejoMock = {
   connected: boolean;
+  /** 400 以上を設定すると GET /forgejo/integration が失敗する */
+  integrationStatus?: number;
   instances?: string[];
   canManage?: boolean;
   /** POST /forgejo/connect の失敗（status と本文の message） */
@@ -86,6 +88,8 @@ type ForgejoMock = {
 
 type GitlabMock = {
   connected: boolean;
+  /** 400 以上を設定すると GET /gitlab/integration が失敗する */
+  integrationStatus?: number;
   instances?: string[];
   canManage?: boolean;
   /** POST /gitlab/connect の失敗（status と本文の message） */
@@ -237,6 +241,8 @@ function stubFetch(state: MockState) {
     }
     const forgejo = state.forgejo;
     if (forgejo && method === 'GET' && pathname.endsWith('/forgejo/integration')) {
+      if (forgejo.integrationStatus)
+        return jsonResponse({ message: 'error' }, forgejo.integrationStatus);
       return jsonResponse({
         connected: forgejo.connected,
         host_url: forgejo.connected ? (forgejo.hostUrl ?? FORGEJO_URL) : null,
@@ -271,6 +277,8 @@ function stubFetch(state: MockState) {
     }
     const gitlab = state.gitlab;
     if (gitlab && method === 'GET' && pathname.endsWith('/gitlab/integration')) {
+      if (gitlab.integrationStatus)
+        return jsonResponse({ message: 'error' }, gitlab.integrationStatus);
       return jsonResponse({
         connected: gitlab.connected,
         host_url: gitlab.connected ? GITLAB_URL : null,
@@ -320,9 +328,6 @@ function stubFetch(state: MockState) {
 function mountSection(
   options: {
     selectToken?: string;
-    callbackError?: string;
-    /** GitLab の callback が付けた失敗の理由（`gitlab_error`） */
-    gitlabCallbackError?: string;
     /** GitLab の callback が Webhook を消して戻った印（`gitlab_webhook`） */
     gitlabWebhook?: string;
     stashedToken?: string;
@@ -333,9 +338,6 @@ function mountSection(
   // callback からの戻りは URL で表現される。選択トークンだけはフラグメント
   // （クエリだとアクセスログ・Referer に残るため）。
   const search = new URLSearchParams();
-  if (options.callbackError !== undefined) search.set('github_error', options.callbackError);
-  if (options.gitlabCallbackError !== undefined)
-    search.set('gitlab_error', options.gitlabCallbackError);
   if (options.gitlabWebhook !== undefined) search.set('gitlab_webhook', options.gitlabWebhook);
   const hash = new URLSearchParams();
   if (options.selectToken !== undefined) hash.set('github_select', options.selectToken);
@@ -1084,36 +1086,6 @@ describe('IntegrationsSection', () => {
     expect(document.body.textContent).not.toContain('選択の有効期限が切れました');
   });
 
-  it('GitHub 側で削除済みのインストールで戻されたら、別のアカウント・組織の追加を促す', async () => {
-    stubFetch({ connected: false });
-    mountSection({ callbackError: 'installation_gone' });
-    await flushPromises();
-
-    expect(document.body.textContent).toContain('GitHub 側で削除されています');
-    // 消えている相手にはできない「アンインストールしてから」を促さない
-    expect(document.body.textContent).not.toContain('一度アンインストール');
-    expect(bodyButton('連携する')).toBeTruthy();
-  });
-
-  it('別のホストと連携済みで戻されたら、先に解除するよう案内する', async () => {
-    stubFetch({ connected: false });
-    mountSection({ callbackError: 'integration_already_connected' });
-    await flushPromises();
-
-    expect(document.body.textContent).toContain('このプロジェクトはすでに連携しています');
-  });
-
-  it.each([
-    ['installation_missing', 'GitHub からインストールの情報が届きませんでした'],
-    ['internal_error', '連携の処理中にエラーが発生しました'],
-  ])('%s で戻されたら理由を出す', async (reason, message) => {
-    stubFetch({ connected: false });
-    mountSection({ callbackError: reason });
-    await flushPromises();
-
-    expect(document.body.textContent).toContain(message);
-  });
-
   describe('連携を変えられない人（can_manage: false）', () => {
     const REASON =
       '連携の設定を変えられるのは、テナントのオーナーと Admin、プロジェクトの Admin です。';
@@ -1463,27 +1435,6 @@ describe('IntegrationsSection', () => {
     expect(document.body.textContent).toContain('koyori-app/docs');
   });
 
-  it('所有者確認に落ちた場合は、アンインストールではなく入れ直しを促す', async () => {
-    stubFetch({ connected: false });
-    mountSection({ callbackError: 'installation_forbidden' });
-    await flushPromises();
-
-    expect(document.body.textContent).toContain('あなたのアカウントからは操作できません');
-    // 一時障害やアンインストール案内と取り違えない
-    expect(document.body.textContent).not.toContain('一度アンインストール');
-    expect(bodyButton('連携する')).toBeTruthy();
-  });
-
-  it('ユーザー認可が無効な App では、入れ直しではなく設定の確認を促す', async () => {
-    stubFetch({ connected: false });
-    mountSection({ callbackError: 'installation_authorization_required' });
-    await flushPromises();
-
-    expect(document.body.textContent).toContain('管理者に設定の確認を依頼してください');
-    // 所有者違い（入れ直しで直る）と取り違えない
-    expect(document.body.textContent).not.toContain('もう一度インストールしてください');
-  });
-
   it('リポジトリが多いときは入力欄で絞り込める', async () => {
     stubFetch({
       connected: false,
@@ -1514,15 +1465,6 @@ describe('IntegrationsSection', () => {
     await flushPromises();
     expect(document.body.textContent).toContain('一致するリポジトリはありません');
     expect(bodyButton('選択')).toBeUndefined();
-  });
-
-  it('リポジトリ 0 件で戻された場合は理由を表示する', async () => {
-    stubFetch({ connected: false });
-    mountSection({ callbackError: 'no_repositories' });
-    await flushPromises();
-
-    expect(document.body.textContent).toContain('リポジトリが 1 件も含まれていません');
-    expect(bodyButton('連携する')).toBeTruthy();
   });
 
   it('連携後にセクションを開き直しても、消費済みトークンで再取得しない（退避も消す）', async () => {
@@ -1885,18 +1827,6 @@ describe('IntegrationsSection', () => {
       expect(document.body.textContent).toContain('連携するリポジトリを選択');
       expect(document.body.textContent).not.toContain('選べませんでした');
     });
-
-    it.each([
-      ['authorization_denied', 'GitHub での確認を完了できませんでした'],
-      ['no_installations', 'あなたの GitHub アカウントから使えるインストールがありません'],
-    ])('callback の理由 %s を文言にする', async (reason, message) => {
-      stubFetch({ connected: false });
-      mountSection({ callbackError: reason });
-      await flushPromises();
-
-      expect(document.body.textContent).toContain(message);
-      expect(window.location.search).not.toContain('github_error');
-    });
   });
 });
 
@@ -2232,15 +2162,6 @@ describe('GitLab の連携カード', () => {
     expect(document.body.textContent).not.toContain('group/sub/app');
   });
 
-  it('callback の失敗の理由を出し、URL から落とす', async () => {
-    stubFetch({ connected: false, gitlab: { connected: false } });
-    mountSection({ gitlabCallbackError: 'gitlab_unavailable' });
-    await flushPromises();
-
-    expect(document.body.textContent).toContain('GitLab と通信できませんでした');
-    expect(window.location.search).not.toContain('gitlab_error');
-  });
-
   it('ほかのホストと連携中なら GitLab の「連携する」を押せず理由を出す', async () => {
     stubFetch({ connected: true, gitlab: { connected: false } });
     mountSection();
@@ -2401,15 +2322,6 @@ describe('GitLab の連携カード', () => {
     expect(document.body.textContent).toContain('GitLab の Webhook を消しました');
     expect(leftWebhookNotice()).toBeNull();
     expect(window.location.search).not.toContain('gitlab_webhook');
-  });
-
-  it('利用者の権限でも消せなかったら、理由と案内を出す', async () => {
-    stubFetch({ connected: false, gitlab: { connected: false, leftWebhook: LEFT_WEBHOOK } });
-    mountSection({ gitlabCallbackError: 'webhook_not_removed' });
-    await flushPromises();
-    expect(document.body.textContent).toContain('GitLab の Webhook を消せませんでした');
-    expect(leftWebhookNotice()).not.toBeNull();
-    expect(document.body.textContent).not.toContain('GitLab の Webhook を消しました');
   });
 
   it('消す道の URL を取れなければ、理由を出して遷移しない', async () => {

@@ -25,13 +25,6 @@ const GITLAB_IMPORT_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/gitlab
 /** 202 は「ジョブを積んだ」だけなので、成功後はしばらくボタンを塞ぐ（GitHub と同じ） */
 const IMPORT_COOLDOWN_MS = 60_000;
 
-const CALLBACK_ERRORS: Record<string, string> = {
-  authorization_denied: 'GitLab での確認を完了できませんでした。もう一度お試しください。',
-  gitlab_unavailable: 'GitLab と通信できませんでした。時間をおいて、もう一度お試しください。',
-  webhook_not_removed:
-    'GitLab の Webhook を消せませんでした。別の GitLab のアカウントでログインしていないか、そのプロジェクトで Maintainer 以上かを確かめるか、GitLab のプロジェクトの設定から消してください。',
-};
-
 const props = defineProps<{
   tenantId: string;
   projectId: string;
@@ -55,7 +48,6 @@ const instanceItems = computed(() => instances.value.map((url) => ({ value: url,
 
 const authorizePending = ref(false);
 const authorizeError = ref<string | null>(null);
-const callbackError = ref<string | null>(null);
 const selectToken = ref<string | null>(null);
 const projects = ref<{ id: number; owner: string; name: string }[]>([]);
 const projectFilter = ref('');
@@ -116,8 +108,7 @@ function forgetSelectToken() {
 /** callback が付けた結果を URL から落とす（リロードで結果が蘇らない） */
 function clearCallbackQuery() {
   const url = new URL(window.location.href);
-  if (!url.searchParams.has('gitlab_error') && !url.searchParams.has('gitlab_webhook')) return;
-  url.searchParams.delete('gitlab_error');
+  if (!url.searchParams.has('gitlab_webhook')) return;
   url.searchParams.delete('gitlab_webhook');
   window.history.replaceState(window.history.state, '', url);
 }
@@ -126,9 +117,8 @@ onMounted(() => {
   // 通常は client entry が退避済み。セクションだけが立ち上がる経路の保険
   stashSelectTokenFromUrl();
   selectToken.value = takeGitlabSelectToken(props.projectId);
-  const search = new URLSearchParams(window.location.search);
-  callbackError.value = CALLBACK_ERRORS[search.get('gitlab_error') ?? ''] ?? null;
-  webhookRemoved.value = search.get('gitlab_webhook') === 'removed';
+  webhookRemoved.value =
+    new URLSearchParams(window.location.search).get('gitlab_webhook') === 'removed';
   clearCallbackQuery();
   void loadProjects();
 });
@@ -396,7 +386,6 @@ async function confirmDisconnect() {
     <p v-if="authorizeError" role="alert" class="text-sm text-destructive">
       {{ authorizeError }}
     </p>
-    <p v-if="callbackError" role="alert" class="text-sm text-destructive">{{ callbackError }}</p>
     <p
       v-if="integration.connected && importStarted"
       role="status"

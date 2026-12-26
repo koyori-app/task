@@ -157,7 +157,13 @@ pub struct Settings {
     pub sentry_traces_sample_rate: Option<f32>,
     /// 実行環境の名前（`RUST_ENV`。例: `production`）。Sentry の environment に渡す。
     pub rust_env: Option<String>,
+    /// 公開の origin。[`load_settings`] が末尾の `/` を落とすので、CORS・CSRF・OAuth・MCP は
+    /// ブラウザーが `Origin` に送る形と同じ文字列を読む。
     #[serde(default = "default_allow_origin")]
+    #[validate(custom(
+        function = "validate_allow_origin",
+        message = "allow_origin must be an origin such as https://app.example.com (http or https, no path, query, credentials or default port)"
+    ))]
     pub allow_origin: String,
     /// HTTP サーバーの bind アドレス（例: `127.0.0.1:3400`）
     #[serde(default = "default_listen_addr")]
@@ -601,6 +607,8 @@ pub fn load_settings() -> Result<Settings, anyhow::Error> {
         .try_deserialize()
         .map_err(|e| anyhow::anyhow!("failed to deserialize settings: {e}"))?;
 
+    // GitLab・Forgejo の Webhook の既定 URL もこの値から作るので、先に揃える
+    settings.allow_origin = normalized_origin(&settings.allow_origin);
     settings.github_app = github_app;
     settings.forgejo = load_forgejo_settings(&settings)?;
     settings.gitlab = load_gitlab_settings(&settings)?;
@@ -789,6 +797,24 @@ fn load_forgejo_settings(settings: &Settings) -> Result<Option<ForgejoSettings>,
     }))
 }
 
+/// 前後の空白と末尾の `/` を落とす。
+fn normalized_origin(raw: &str) -> String {
+    raw.trim().trim_end_matches('/').to_string()
+}
+
+/// `scheme://host[:port]` だけを通す。直列化した origin と比べるので、パス・クエリ・
+/// 資格情報・既定のポート・大文字の host もここで落ちる。
+fn validate_allow_origin(raw: &str) -> Result<(), validator::ValidationError> {
+    let parsed = url::Url::parse(raw).map_err(|_| validator::ValidationError::new("url"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(validator::ValidationError::new("http_or_https"));
+    }
+    if parsed.origin().ascii_serialization() != raw {
+        return Err(validator::ValidationError::new("origin_only"));
+    }
+    Ok(())
+}
+
 /// 絶対 URL の http(s) ベースのみ許可（`http:/host` のような scheme 直後1スラッシュは拒否）。
 fn validate_email_verification_app_url(raw: &str) -> Result<(), validator::ValidationError> {
     let url = raw.trim();
@@ -836,7 +862,7 @@ mod tests {
             sentry_dsn: None,
             sentry_traces_sample_rate: None,
             rust_env: None,
-            allow_origin: String::new(),
+            allow_origin: "http://localhost:3000".into(),
             listen_addr: default_listen_addr(),
             smtp_host: String::new(),
             smtp_port: 0,
@@ -928,6 +954,41 @@ mod tests {
         assert_eq!(settings.public_origin(), "https://app.example.com");
         settings.allow_origin = "https://app.example.com".into();
         assert_eq!(settings.public_origin(), "https://app.example.com");
+    }
+
+    #[test]
+    fn allow_origin_must_be_a_bare_origin() {
+        let valid = |origin: &str| {
+            let mut settings = base_settings("http://localhost:3000");
+            settings.allow_origin = origin.into();
+            settings.validate().is_ok()
+        };
+        for origin in [
+            "https://app.example.com",
+            "http://localhost:3000",
+            "https://app.example.com:8443",
+        ] {
+            assert!(valid(origin), "{origin}");
+        }
+        for origin in [
+            "https://app.example.com/",
+            "https://app.example.com/app",
+            "https://app.example.com?x=1",
+            "https://app.example.com#x",
+            "https://user@app.example.com",
+            "https://app.example.com:443",
+            "HTTPS://APP.EXAMPLE.COM",
+            "ftp://app.example.com",
+            "app.example.com",
+            "",
+        ] {
+            assert!(!valid(origin), "{origin:?}");
+        }
+        for raw in ["https://app.example.com/", " https://app.example.com/ "] {
+            let origin = normalized_origin(raw);
+            assert_eq!(origin, "https://app.example.com");
+            assert!(valid(&origin));
+        }
     }
 
     fn test_github_app_settings() -> GithubAppSettings {

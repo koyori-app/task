@@ -39,6 +39,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::error::AppError;
 use crate::extractors::AuthUser;
+use crate::handlers::forge::token_from_headers;
 use crate::handlers::github::{
     enqueue_import, integration_already_connected, require_integration_manager,
     settings_redirect_url,
@@ -213,6 +214,36 @@ pub async fn gitlab_callback(
         payload.project_id,
     )
     .await?;
+    let (tenant_id, project_id) = (payload.tenant_id, payload.project_id);
+
+    // 理由を付けていない失敗（Redis・DB の障害など）も、JSON ではなく設定画面へ戻す。
+    // 障害を隠さないよう、ここで error として残す。
+    match finish_callback(&state, gitlab, &auth, payload, &query, &redirect_to).await {
+        Ok(response) => Ok(response),
+        Err(e) => {
+            tracing::error!(
+                error = ?e,
+                %tenant_id,
+                %project_id,
+                "gitlab callback: failed after the redirect target was resolved"
+            );
+            Ok(
+                Redirect::temporary(&format!("{redirect_to}&gitlab_error=internal_error"))
+                    .into_response(),
+            )
+        }
+    }
+}
+
+/// 戻り先が決まった後の callback。`Err` は呼び出し側が `internal_error` で設定画面へ戻す。
+async fn finish_callback(
+    state: &AppState,
+    gitlab: &GitlabIntegrationSettings,
+    auth: &AuthUser,
+    payload: GitlabOAuthState,
+    query: &GitlabCallbackQuery,
+    redirect_to: &str,
+) -> Result<Response, AppError> {
     let fail = |reason: &str| -> Result<Response, AppError> {
         Ok(Redirect::temporary(&format!("{redirect_to}&gitlab_error={reason}")).into_response())
     };
@@ -220,7 +251,9 @@ pub async fn gitlab_callback(
     if query.error.is_some() {
         return fail("authorization_denied");
     }
-    let code = query.code.as_deref().ok_or(AppError::BadRequest)?;
+    let Some(code) = query.code.as_deref() else {
+        return fail("authorization_denied");
+    };
     let Some(instance) = gitlab.instance(&payload.instance_url) else {
         // 運用者が許可の一覧から外した。外へは通信しない
         return fail("gitlab_unavailable");
@@ -233,14 +266,16 @@ pub async fn gitlab_callback(
             client_secret: instance.client_secret.clone(),
         },
         code,
-        &callback_url(&state),
+        &callback_url(state),
         &payload.code_verifier,
     )
     .await
     {
         Ok(token) => token,
         Err(error) => {
-            tracing::warn!(error = %error, instance_url = %instance.url, "gitlab token exchange failed");
+            // 応答の `error_description` と理由句は相手の自由記述なので、分類だけを残す
+            let error = service::http::failure_kind(&error);
+            tracing::warn!(error, instance_url = %instance.url, "gitlab token exchange failed");
             return fail("gitlab_unavailable");
         }
     };
@@ -248,16 +283,24 @@ pub async fn gitlab_callback(
     // 消せなかった Webhook を消すための認可なら、選択トークンを作らずに消して戻る
     if let Some(hook) = payload.remove_hook {
         // 認可の間に権限を外されていないか、もう一度確かめる
-        require_integration_manager(&state, &auth, payload.tenant_id, payload.project_id).await?;
-        return Ok(remove_left_hook(
-            &state,
+        match require_integration_manager(state, auth, payload.tenant_id, payload.project_id).await
+        {
+            Ok(_) => {}
+            // テナントから外れた人は NotFound、2FA の強制に満たない人は ForbiddenDetail になる
+            Err(AppError::Forbidden | AppError::ForbiddenDetail(_) | AppError::NotFound) => {
+                return fail("forbidden");
+            }
+            Err(e) => return Err(e),
+        }
+        return remove_left_hook(
+            state,
             gitlab,
             payload.project_id,
             &hook,
             &token.access_token,
-            &redirect_to,
+            redirect_to,
         )
-        .await);
+        .await;
     }
 
     let select_token = install_state::new_state_token();
@@ -289,7 +332,7 @@ async fn remove_left_hook(
     hook: &LeftHook,
     access_token: &str,
     redirect_to: &str,
-) -> Response {
+) -> Result<Response, AppError> {
     let removed = match user_client(gitlab, &hook.instance_url, access_token) {
         Ok(client) => match client
             .delete_hook(&ProjectRef::Id(hook.repo_id), hook.webhook_id)
@@ -318,23 +361,17 @@ async fn remove_left_hook(
         Err(_) => false,
     };
     if !removed {
-        return Redirect::temporary(&format!("{redirect_to}&gitlab_error=webhook_not_removed"))
-            .into_response();
+        return Ok(
+            Redirect::temporary(&format!("{redirect_to}&gitlab_error=webhook_not_removed"))
+                .into_response(),
+        );
     }
-    if let Err(error) = install_state::clear_left_hook(&state.redis_client, project_id, hook).await
-    {
-        // 消せたのに控えが残るだけ。次に開いたときの案内が古いままになる
-        tracing::warn!(error = %error, "gitlab left hook note could not be cleared");
-    }
-    Redirect::temporary(&format!("{redirect_to}&gitlab_webhook=removed")).into_response()
-}
-
-fn select_token_from_headers(headers: &HeaderMap) -> Result<&str, AppError> {
-    headers
-        .get(SELECT_TOKEN_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| !value.is_empty())
-        .ok_or(AppError::BadRequest)
+    // 控えが残ると画面は「Webhook が残っている」と出し続けるので、外せるまで removed と言わない。
+    // もう一度通せば、削除は 404（もう無い）になり、控えだけを外せる
+    install_state::clear_left_hook(&state.redis_client, project_id, hook)
+        .await
+        .map_err(AppError::Internal)?;
+    Ok(Redirect::temporary(&format!("{redirect_to}&gitlab_webhook=removed")).into_response())
 }
 
 /// 選択トークンを経路と本人に照らして確かめ、利用者のトークンを取り出す。
@@ -386,7 +423,7 @@ pub async fn list_gitlab_projects(
     let gitlab = state.settings.require_gitlab()?;
     require_integration_manager(&state, &auth, tenant_id, project_id).await?;
 
-    let select_token = select_token_from_headers(&headers)?;
+    let select_token = token_from_headers(&headers, SELECT_TOKEN_HEADER)?;
     // 一覧は何度でも開けるようトークンを消費しない（確定は POST /connect）
     let stored = install_state::peek_select_token(&state.redis_client, select_token)
         .await
@@ -515,21 +552,20 @@ pub async fn connect_gitlab_project(
     };
 
     // 同じトークンでの POST が同時に来ても、取れた 1 本だけが先へ進む
-    let Some((taken, ttl)) =
+    let Some((taken, expires_at)) =
         install_state::take_select_token(&state.redis_client, &body.select_token)
             .await
             .map_err(AppError::Internal)?
     else {
         return Err(AppError::BadRequest);
     };
-    let taken_at = std::time::Instant::now();
-    // 戻すときは、取り上げてからの経過時間を引いた残りにする（有効期限を延ばさない）
+    // 戻すときは、元の失効時刻のままにする（有効期限を延ばさない）
     let restore = || async {
         if let Err(error) = install_state::restore_select_token(
             &state.redis_client,
             &body.select_token,
             &taken,
-            ttl - taken_at.elapsed().as_millis() as i64,
+            expires_at,
         )
         .await
         {
