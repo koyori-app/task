@@ -1050,7 +1050,11 @@ export function useDocumentCollab(options: {
   return {
     state,
     hasUnsaved: () => session?.hasUnsaved() ?? false,
-    awaitingSave: () => session?.awaitingSave() ?? false,
+    awaitingSave: () => {
+      // state を読み、状態が替わるたびに computed（レイアウトの差し替えの抑止）が見直すようにする
+      void state.value;
+      return session?.awaitingSave() ?? false;
+    },
     flushNow: () => session?.flushNow(),
     dismissReset: () => session?.dismissReset(),
   };

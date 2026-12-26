@@ -1,6 +1,6 @@
 import { mount } from '@vue/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { defineComponent, ref } from 'vue';
+import { computed, defineComponent, ref } from 'vue';
 import * as Y from 'yjs';
 
 import { toInitialState, toMarkdown } from '@/lib/documents/editor/codec';
@@ -2441,6 +2441,25 @@ describe('useDocumentCollab', () => {
     expect(collab.state.value!.doc).toBe(doc);
     expect(collab.state.value!.status).toBe('synced');
     expect(server.body).toContain('x');
+    wrapper.unmount();
+  });
+
+  // レイアウトは computed で hold を見て、メール未確認の案内への差し替えを止める
+  it('別のアカウントを待つ間に送り直せない状態に入ったら、awaitingSave を読む computed が偽に替わる', async () => {
+    const { collab, wrapper } = await mountCollab();
+    const awaiting = computed(() => collab.awaitingSave());
+    server.cookie = 'user-b';
+    const paragraph = new Y.XmlElement('paragraph');
+    paragraph.insert(0, [new Y.XmlText('x')]);
+    collab.state.value!.doc.getXmlFragment('default').push([paragraph]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(collab.state.value!.status).toBe('other-account');
+    expect(awaiting.value).toBe(true);
+
+    server.overrides.set('updates', [404]);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(collab.state.value!.status).toBe('gone');
+    expect(awaiting.value).toBe(false);
     wrapper.unmount();
   });
 });
