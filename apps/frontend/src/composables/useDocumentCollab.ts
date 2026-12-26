@@ -496,7 +496,7 @@ export function createCollabSession(options: CollabSessionOptions) {
    * 別の利用者でサインインし直したかはサーバーが比べる（`collab-user-mismatch`）。送信待ちを残して
    * 送り直し、元の利用者に戻れば送り切る
    */
-  function unavailable<T extends { response: Response }>(result: T): T | null | Promise<T | null> {
+  function unavailable<T extends { response: Response }>(result: T): T | null {
     const status = result.response.status;
     if (status === 401) {
       blocked = 'signed-out';
@@ -510,19 +510,34 @@ export function createCollabSession(options: CollabSessionOptions) {
       sessionRestored();
       return null;
     }
-    // 2FA の途中（半認証）のセッションも 403 を返す。/me が通るときだけ、権限を失った 403 として扱う。
-    // /me も拒否なら 401 と同じく送り直しを続け、2FA が済んだ後に送り切る
-    if (status === 403) {
-      return fetchClient.GET('/v1/auth/me').then(
-        (me) => {
-          if (me.response.ok) return authenticated(result);
-          if (me.response.status === 401 || me.response.status === 403) blocked = 'signed-out';
-          return null;
-        },
-        () => null,
-      );
-    }
     return authenticated(result);
+  }
+
+  /**
+   * 共同編集の要求を送る。時間切れ・通信の失敗と、送り直す応答（unavailable）は null。
+   * 2FA の途中（半認証）のセッションも 403 を返すので、403（mismatch 以外）の後は /me を引く。
+   * /me も拒否なら 401 と同じく送り直しを続け、2FA が済んだ後に送り切る。/me が通っても、
+   * その 403 は /me より前の半認証のものかもしれない（別のタブで間に 2FA が済む）ので、すぐ 1 回
+   * 送り直し、/me が通った後に送った要求の 403 だけを権限の喪失とする
+   */
+  async function request<T extends { response: Response; error?: unknown }>(
+    run: (signal: AbortSignal) => Promise<T>,
+    verified = false,
+  ): Promise<T | null> {
+    const result = await withTimeout(run).catch(() => null);
+    if (!result) return null;
+    const message = (result.error as { message?: unknown } | undefined)?.message;
+    if (result.response.status !== 403 || message === 'collab-user-mismatch') {
+      return unavailable(result);
+    }
+    // /me も打ち切る。応答しないと、flush や取り直しの待ちが解けない
+    const me = await withTimeout((signal) => fetchClient.GET('/v1/auth/me', { signal })).catch(
+      () => null,
+    );
+    if (!me) return null;
+    if (me.response.ok) return verified ? authenticated(result) : request(run, true);
+    if (me.response.status === 401 || me.response.status === 403) blocked = 'signed-out';
+    return null;
   }
 
   function authenticated<T>(result: T): T {
@@ -541,9 +556,7 @@ export function createCollabSession(options: CollabSessionOptions) {
   }
 
   async function fetchCollab() {
-    return withTimeout((signal) => fetchClient.GET(DRIVE_FILE_COLLAB_PATH, { params, signal }))
-      .then(unavailable)
-      .catch(() => null);
+    return request((signal) => fetchClient.GET(DRIVE_FILE_COLLAB_PATH, { params, signal }));
   }
 
   /**
@@ -560,7 +573,7 @@ export function createCollabSession(options: CollabSessionOptions) {
       return null;
     }
     const state = codec.toInitialState(content.body);
-    const result = await withTimeout((signal) =>
+    const result = await request((signal) =>
       fetchClient.POST(DRIVE_FILE_COLLAB_PATH, {
         params,
         body: {
@@ -570,9 +583,7 @@ export function createCollabSession(options: CollabSessionOptions) {
         },
         signal,
       }),
-    )
-      .then(unavailable)
-      .catch(() => null);
+    );
     if (!result) {
       offline(runResync);
       return null;
@@ -673,15 +684,13 @@ export function createCollabSession(options: CollabSessionOptions) {
     const generation = snapshot.generation;
     const count = pending.length;
     const update = count === 1 ? pending[0]! : Y.mergeUpdates(pending.slice(0, count));
+    const body = { epoch, schema: options.schemaVersion, update: toBase64(update) };
     let result;
     try {
-      result = await fetchClient
-        .POST(DRIVE_FILE_COLLAB_UPDATES_PATH, {
-          params,
-          body: { epoch, schema: options.schemaVersion, update: toBase64(update) },
-        })
-        .then(unavailable)
-        .catch(() => null);
+      // 更新の通信は打ち切らない（signal を渡さない）。打ち切って送り直すと、届いていた分も seq を振り直される
+      result = await request(() =>
+        fetchClient.POST(DRIVE_FILE_COLLAB_UPDATES_PATH, { params, body }),
+      );
     } finally {
       if (snapshot.generation === generation) sending = false;
     }
@@ -719,15 +728,13 @@ export function createCollabSession(options: CollabSessionOptions) {
     const body = { epoch, schema: options.schemaVersion, seq, markdown };
     let result;
     try {
-      result = await withTimeout((signal) =>
+      result = await request((signal) =>
         fetchClient.POST(DRIVE_FILE_COLLAB_FLUSH_PATH, {
           params,
           body,
           signal,
         }),
-      )
-        .then(unavailable)
-        .catch(() => null);
+      );
     } finally {
       if (snapshot.generation === generation) flushing = 0;
     }

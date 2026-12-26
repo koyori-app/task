@@ -1,6 +1,6 @@
 import createFetchClient, { type Middleware } from 'openapi-fetch';
 import { createClient } from '@koyori-app/openapi-vue-query';
-import { computed, ref, toValue, type MaybeRefOrGetter } from 'vue';
+import { computed, ref, shallowReactive, toValue, type MaybeRefOrGetter } from 'vue';
 import { useInfiniteQuery, useQuery } from '@tanstack/vue-query';
 import type { paths } from '@/generated/api';
 import type { ProjectUuid, TenantUuid } from '@/lib/api-ids';
@@ -41,7 +41,8 @@ export const sessionRedirectOnHold = ref(false);
 /** 公開タスクの画面を表示中か。旧画面の遅れた 401 で転送を予約しないために見る。 */
 export const publicViewActive = ref(false);
 
-const sessionRedirectHolds = new Set<() => boolean>();
+// 登録と解除を computed が追えるように reactive にする（レイアウトが画面の差し替えを見直す）
+const sessionRedirectHolds = shallowReactive(new Set<() => boolean>());
 // 移動の予約はこの 1 つだけ。ミドルウェアも useAuthSession も redirectToSignIn を通す
 let sessionRedirectTimer: ReturnType<typeof setTimeout> | undefined;
 let sessionRedirectUrl: () => string = () => '/signin';
