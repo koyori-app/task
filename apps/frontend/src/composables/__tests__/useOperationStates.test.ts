@@ -45,6 +45,22 @@ describe('useOperationStates', () => {
     expect(states.state('a/')).toBeUndefined();
   });
 
+  it('failures は前方が一致する失敗だけを入った順で返し、処理中と別の宛先を含めない', async () => {
+    const states = use();
+    const first = new Error('1 つ目');
+    const second = new Error('2 つ目');
+    await states.run('task-1/save/title/2/', () => Promise.reject(first));
+    await states.run('task-1/save/priority/1/', () => Promise.reject(second));
+    await states.run('task-10/save/title/3/', () => Promise.reject(new Error('別の宛先')));
+    void states.run('task-1/save/labels/4/', never);
+
+    expect(states.failures('task-1/save/')).toEqual([
+      { key: 'task-1/save/title/2/', error: first },
+      { key: 'task-1/save/priority/1/', error: second },
+    ]);
+    expect(states.failures('task-2/')).toEqual([]);
+  });
+
   it('dismiss は前方が一致する失敗だけを消し、処理中は消さない', async () => {
     const states = use();
     const fail = () => Promise.reject(new Error('失敗'));

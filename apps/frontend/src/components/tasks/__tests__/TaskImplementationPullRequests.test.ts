@@ -482,6 +482,56 @@ describe('TaskImplementationPullRequests', () => {
       expect(confirmButton(wrapper).text()).toBe('リンクを外す');
     });
 
+    it('別のタスクにいる間に解除が失敗したら、戻ると 1 行で出し、確認を開き直すと消える', async () => {
+      stubForge(() => [pullRequest()]);
+      const writes = holdWrites();
+      const current = shallowReactive({ ...props });
+      const wrapper = await mountPills(undefined, undefined, current);
+      await unlink(wrapper, 0);
+      current.taskId = 'TASK-2';
+      await flushPromises();
+      await writes[0].respond(500);
+      // 移った先には出さない
+      expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+
+      current.taskId = 'TASK-1';
+      await flushPromises();
+      expect(wrapper.get('[role="alert"]').text()).toBe('PR のリンクを外せませんでした');
+
+      // 送る前の確認の中に、前回の失敗を出さない
+      await menuItem(wrapper, 'リンクを外す').trigger('click');
+      expect(wrapper.text()).toContain(dialogText);
+      expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+    });
+
+    it('別のタスクにいる間に役割の変更が失敗したら、戻ると出す', async () => {
+      stubForge(() => [pullRequest()]);
+      const writes = holdWrites();
+      const current = shallowReactive({ ...props });
+      const wrapper = await mountPills(undefined, undefined, current);
+      await menuItem(wrapper, '言及に戻す').trigger('click');
+      current.taskId = 'TASK-2';
+      await flushPromises();
+      await writes[0].respond(500);
+      expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+
+      current.taskId = 'TASK-1';
+      await flushPromises();
+      expect(wrapper.get('[role="alert"]').text()).toBe('PR の役割を変えられませんでした');
+    });
+
+    it('見ている間の解除の失敗は確認の中だけに出し、1 行は出さない', async () => {
+      stubForge(() => [pullRequest()]);
+      const writes = holdWrites();
+      const wrapper = await mountPills();
+      await unlink(wrapper, 0);
+      await writes[0].respond(500);
+
+      expect(wrapper.findAll('[role="alert"]').map((alert) => alert.text())).toEqual([
+        'リンクを外せませんでした',
+      ]);
+    });
+
     it('別のタスクにいる間に解除が成功したら、戻って取り直しを待つ間も外した PR を出さない', async () => {
       stubForge(() => [pullRequest()]);
       const writes = holdWrites();

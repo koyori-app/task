@@ -137,6 +137,70 @@ export const SubmitFailures: Story = {
   },
 };
 
+const operationFailure = {
+  updating: false,
+  deleting: false,
+  updateError: null,
+  deleteError: null,
+};
+
+export const EditDeleteFailures: Story = {
+  name: '編集と削除の失敗をコメントの中に出し、返信の分は入力欄の下にも出す',
+  args: {
+    threads: [
+      {
+        ...comment('c-1', '2026-06-20T02:00:00Z', 'コメントです'),
+        replies: [
+          {
+            id: 'r-1',
+            body: '返信です',
+            is_deleted: false,
+            created_at: '2026-06-20T03:00:00Z',
+            updated_at: '2026-06-20T03:00:00Z',
+            user: yupix,
+            reactions: [],
+          },
+        ],
+      },
+    ],
+    commentOperations: {
+      'c-1': {
+        ...operationFailure,
+        updateError: 'コメントを更新できませんでした（forbidden）',
+      },
+      'r-1': {
+        ...operationFailure,
+        deleteError: 'コメントを削除できるのは、投稿者とテナントのオーナー・Admin だけです。',
+      },
+    },
+    onClearUpdateError: () => {},
+    onClearDeleteError: () => {},
+  },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    // コメントの中の 1 件と、入力欄の下の返信の 1 件。既定の書体のまま測る
+    const alerts = await canvas.findAllByRole('alert');
+    await expect(alerts).toHaveLength(2);
+    await expect(
+      canvas.getByRole('button', { name: 'コメントの更新の失敗を閉じる' }),
+    ).toBeInTheDocument();
+    const feed = canvasElement.querySelector('[data-activity-feed]') as HTMLElement;
+    const form = canvasElement.querySelector('form') as HTMLElement;
+    // 304px の列からはみ出さず、文言も潰れない
+    await expect(feed.scrollWidth).toBeLessThanOrEqual(feed.clientWidth);
+    await expect(form.scrollWidth).toBeLessThanOrEqual(form.clientWidth);
+    for (const alert of alerts) await expect(alert.clientWidth).toBeGreaterThan(80);
+
+    await userEvent.click(canvas.getByRole('button', { name: 'スレッドを開く' }));
+    await expect(canvas.findByText('田中 のスレッド')).resolves.toBeInTheDocument();
+    // スレッドの中では、親と返信のそれぞれの中に出る
+    await expect(canvas.findAllByRole('alert')).resolves.toHaveLength(2);
+    await expect(
+      canvas.getByRole('button', { name: 'コメントの削除の失敗を閉じる' }),
+    ).toBeInTheDocument();
+  },
+};
+
 /**
  * コメントと履歴でアバターの大きさ（20px）と本文までの間をそろえ、本文の開始位置を 1 本にする。
  * 既定の書体のまま測る。

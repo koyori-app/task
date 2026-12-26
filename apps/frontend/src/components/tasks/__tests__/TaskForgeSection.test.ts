@@ -80,6 +80,14 @@ const issue = {
   pending_push: false,
 };
 
+const sectionProps = {
+  tenantId: 'tenant-1',
+  projectId: 'project-1',
+  taskId: 'TASK-1',
+  tenantDisplayId: 'acme',
+  projectKey: 'TASK',
+};
+
 type Wrapper = Awaited<ReturnType<typeof mountWith>>;
 const tabs = (wrapper: Wrapper) => wrapper.findAll('[role="tab"]');
 const selectedTab = (wrapper: Wrapper) =>
@@ -430,13 +438,24 @@ describe('TaskForgeSection', () => {
       const wrapper = mountSection(queryClient);
       await flushPromises();
       const scope = forgeOperationScope('tenant-1', 'project-1', 'TASK-1');
-      const kept = ['delete/', 'comment/new/', 'comment/reply/c-1/'];
-      for (const kind of ['role/pr-1/', ...kept]) {
+      // `branch-unlink/` は PR の `unlink/` と前方一致しない
+      const kept = [
+        'delete/',
+        'comment/new/',
+        'comment/reply/c-1/',
+        'comment/update/c-1/',
+        'comment/delete/c-1/',
+        'save/title/1/',
+        'branch-unlink/branch-1/',
+        'detach/attachment-1/',
+      ];
+      for (const kind of ['role/pr-1/', 'unlink/pr-1/', ...kept]) {
         await operations.run(`${scope}${kind}`, () => Promise.reject(new Error('失敗')));
       }
 
       await leave(wrapper);
       expect(operations.state(`${scope}role/pr-1/`)).toBeUndefined();
+      expect(operations.state(`${scope}unlink/pr-1/`)).toBeUndefined();
       for (const kind of kept) {
         expect(operations.state(`${scope}${kind}`)?.status).toBe('failed');
       }
@@ -552,6 +571,180 @@ describe('TaskForgeSection', () => {
       'DELETE /api/v1/tenants/tenant-1/projects/project-1/tasks/TASK-1/forge/branches/branch-1',
     );
     expect(wrapper.find('[data-forge-branch]').exists()).toBe(false);
+  });
+
+  it('別のタスクにいる間に PR の解除が失敗したら、戻ると一覧の下に出す', async () => {
+    let respond!: () => void;
+    const gate = new Promise<void>((resolve) => (respond = resolve));
+    vi.stubGlobal('fetch', async (request: Request) => {
+      if (request.method === 'DELETE') {
+        await gate;
+        return Response.json({ message: 'boom' }, { status: 500 });
+      }
+      if (request.url.endsWith('/forge')) {
+        return Response.json({ pull_requests: [pullRequest], commits: [], branches: [] });
+      }
+      return Response.json({ items: [] });
+    });
+    const wrapper = mount(TaskForgeSection, {
+      props: sectionProps,
+      global: { plugins: [[VueQueryPlugin, { queryClient: new QueryClient() }]] },
+    });
+    await flushPromises();
+    await menuItem(wrapper.get('[data-forge-pull-request]'), 'リンクを外す').trigger('click');
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === 'リンクを外す' && !button.attributes('role'))!
+      .trigger('click');
+    await flushPromises();
+
+    await wrapper.setProps({ taskId: 'TASK-2' });
+    await flushPromises();
+    respond();
+    await flushPromises();
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+
+    await wrapper.setProps({ taskId: 'TASK-1' });
+    await flushPromises();
+    expect(wrapper.get('[role="alert"]').text()).toBe('PR のリンクを外せませんでした');
+  });
+
+  describe('ブランチの解除の処理中と失敗を宛先（タスク）ごとに持つ', () => {
+    const branchOf = (taskId: string) => ({
+      ...branch,
+      id: `branch-${taskId}`,
+      branch: `feat/${taskId}`,
+    });
+    const unlinkButton = (wrapper: ReturnType<typeof mount>, taskId: string) =>
+      wrapper.get(`button[aria-label="feat/${taskId} のリンクを外す"]`);
+    /** タスクごとに 1 本のブランチを返し、DELETE は `respond` を呼ぶまで保留する */
+    function stubBranches() {
+      const deletes: { path: string; respond: (status: number) => Promise<void> }[] = [];
+      vi.stubGlobal('fetch', (request: Request) => {
+        const path = new URL(request.url).pathname;
+        if (request.method === 'DELETE') {
+          return new Promise<Response>((resolve) => {
+            deletes.push({
+              path,
+              respond: async (status) => {
+                resolve(
+                  status === 204 ? new Response(null, { status }) : Response.json({}, { status }),
+                );
+                await flushPromises();
+              },
+            });
+          });
+        }
+        const taskId = path.split('/tasks/')[1]?.split('/')[0] ?? '';
+        return Promise.resolve(
+          Response.json({ pull_requests: [], commits: [], branches: [branchOf(taskId)] }),
+        );
+      });
+      return deletes;
+    }
+    /**
+     * 先に TASK-2 を開いて `/forge` をキャッシュに入れておく。取得中はブランチが 0 本になって
+     * ブランチの欄が作り直され、同じ欄のままタスクが替わる経路を通らないため
+     */
+    async function mountSection(queryClient = new QueryClient()) {
+      const wrapper = mount(TaskForgeSection, {
+        props: sectionProps,
+        global: { plugins: [[VueQueryPlugin, { queryClient }]] },
+      });
+      for (const taskId of ['TASK-2', 'TASK-1']) {
+        await flushPromises();
+        await wrapper.setProps({ taskId });
+      }
+      await flushPromises();
+      return wrapper;
+    }
+
+    it('応答待ちの間に別のタスクへ移っても、移った先のブランチは解除できる', async () => {
+      const deletes = stubBranches();
+      const wrapper = await mountSection();
+      await flushPromises();
+      await unlinkButton(wrapper, 'TASK-1').trigger('click');
+      await flushPromises();
+
+      await wrapper.setProps({ taskId: 'TASK-2' });
+      await flushPromises();
+      expect(unlinkButton(wrapper, 'TASK-2').attributes('disabled')).toBeUndefined();
+      await unlinkButton(wrapper, 'TASK-2').trigger('click');
+      await flushPromises();
+
+      expect(deletes.map((entry) => entry.path.split('/tasks/')[1])).toEqual([
+        'TASK-1/forge/branches/branch-TASK-1',
+        'TASK-2/forge/branches/branch-TASK-2',
+      ]);
+    });
+
+    it('欄を作り直しても、応答待ちのブランチは解除を止めたままにする', async () => {
+      const deletes = stubBranches();
+      const queryClient = new QueryClient();
+      const before = await mountSection(queryClient);
+      await flushPromises();
+      await unlinkButton(before, 'TASK-1').trigger('click');
+      await flushPromises();
+      before.unmount();
+
+      const wrapper = await mountSection(queryClient);
+      await flushPromises();
+      expect(unlinkButton(wrapper, 'TASK-1').attributes('disabled')).toBeDefined();
+      await unlinkButton(wrapper, 'TASK-1').trigger('click');
+      await flushPromises();
+      expect(deletes).toHaveLength(1);
+    });
+
+    it('見ている間の失敗は文言を出し、表には残さない', async () => {
+      const deletes = stubBranches();
+      const queryClient = new QueryClient();
+      let operations!: ReturnType<typeof useOperationStates>;
+      mount(
+        {
+          setup() {
+            operations = useOperationStates();
+            return () => null;
+          },
+        },
+        { global: { plugins: [[VueQueryPlugin, { queryClient }]] } },
+      );
+      const wrapper = await mountSection(queryClient);
+      await flushPromises();
+      await unlinkButton(wrapper, 'TASK-1').trigger('click');
+      await flushPromises();
+      await deletes[0].respond(403);
+
+      expect(wrapper.get('[role="alert"]').text()).toBe('ブランチのリンクを外す権限がありません');
+      expect(
+        operations.state(
+          `${forgeOperationScope('tenant-1', 'project-1', 'TASK-1')}branch-unlink/branch-TASK-1/`,
+        ),
+      ).toBeUndefined();
+      expect(unlinkButton(wrapper, 'TASK-1').attributes('disabled')).toBeUndefined();
+
+      // 出ている失敗は、別のタスクへ移ると消える
+      await wrapper.setProps({ taskId: 'TASK-2' });
+      await flushPromises();
+      expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+    });
+
+    it.each([
+      ['移った先', ['TASK-2']],
+      ['戻った後', ['TASK-2', 'TASK-1']],
+    ])('移る前に送った解除の失敗を、%sに出さない', async (_, moves) => {
+      const deletes = stubBranches();
+      const wrapper = await mountSection();
+      await flushPromises();
+      await unlinkButton(wrapper, 'TASK-1').trigger('click');
+      await flushPromises();
+      for (const taskId of moves) {
+        await wrapper.setProps({ taskId });
+        await flushPromises();
+      }
+
+      await deletes[0].respond(500);
+      expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+    });
   });
 
   it('取り込み元はタブの行（タブの器の中）に置く', async () => {
