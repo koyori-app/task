@@ -9,7 +9,7 @@ import { GET_TASK_PATH, fetchTask } from '@/lib/task-query';
 import type { TenantUuid, ProjectUuid } from '@/lib/api-ids';
 import { taskSearchQueryOptions } from '@/lib/api-vue-query';
 import { taskSeqKey } from '@/lib/task-display';
-import { taskSearchLimitError } from '@/lib/task-search';
+import { taskSearchLimitError, trimTaskSearchQuery } from '@/lib/task-search';
 
 const SEARCH_DEBOUNCE_MS = 300;
 const SEARCH_LIMIT = 20;
@@ -36,7 +36,7 @@ const emit = defineEmits<{
 }>();
 
 const query = ref('');
-const trimmedQuery = computed(() => query.value.trim());
+const trimmedQuery = computed(() => trimTaskSearchQuery(query.value));
 const debouncedQuery = refDebounced(trimmedQuery, SEARCH_DEBOUNCE_MS);
 const limitError = computed(() => taskSearchLimitError(trimmedQuery.value));
 const canFetch = computed(

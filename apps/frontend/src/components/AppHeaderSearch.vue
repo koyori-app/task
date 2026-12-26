@@ -10,7 +10,7 @@ import type { components } from '@/generated/api';
 import type { TenantUuid } from '@/lib/api-ids';
 import { fetchClient, useProjectsQuery } from '@/lib/api-vue-query';
 import { taskDetailHref, taskSeqKey } from '@/lib/task-display';
-import { taskSearchLimitError } from '@/lib/task-search';
+import { taskSearchLimitError, trimTaskSearchQuery } from '@/lib/task-search';
 import { useTenantStore } from '@/stores/tenant';
 
 /**
@@ -35,7 +35,7 @@ const projectIds = computed(() => projects.value.map((project) => project.id));
 
 const text = ref('');
 const term = refDebounced(
-  computed(() => text.value.trim()),
+  computed(() => trimTaskSearchQuery(text.value)),
   200,
 );
 const limitError = computed(() => taskSearchLimitError(term.value));
