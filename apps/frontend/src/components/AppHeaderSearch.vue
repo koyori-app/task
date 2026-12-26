@@ -10,6 +10,7 @@ import type { components } from '@/generated/api';
 import type { TenantUuid } from '@/lib/api-ids';
 import { fetchClient, useProjectsQuery } from '@/lib/api-vue-query';
 import { taskDetailHref, taskSeqKey } from '@/lib/task-display';
+import { taskSearchLimitError, trimTaskSearchQuery } from '@/lib/task-search';
 import { useTenantStore } from '@/stores/tenant';
 
 /**
@@ -34,15 +35,18 @@ const projectIds = computed(() => projects.value.map((project) => project.id));
 
 const text = ref('');
 const term = refDebounced(
-  computed(() => text.value.trim()),
+  computed(() => trimTaskSearchQuery(text.value)),
   200,
 );
+const limitError = computed(() => taskSearchLimitError(term.value));
 
 // プロジェクトごとの検索を 1 つの問い合わせにまとめる。失敗したプロジェクトは飛ばして引けた分を出し、
 // 失敗は一覧の案内で知らせる（黙って 0 件と見せない）
 const search = useQuery({
   queryKey: computed(() => ['header-task-search', tenantId.value, projectIds.value, term.value]),
-  enabled: computed(() => !!tenant.value && term.value.length > 0 && projects.value.length > 0),
+  enabled: computed(
+    () => !!tenant.value && term.value.length > 0 && !limitError.value && projects.value.length > 0,
+  ),
   // 失敗を含む結果は古いものとして扱い、同じ語を打ち直せばすぐ再検索できるようにする
   staleTime: (query) => (query.state.data?.some((result) => result.failed) ? 0 : 30_000),
   retry: false,
@@ -65,6 +69,7 @@ const search = useQuery({
 });
 
 const failureNote = computed(() => {
+  if (limitError.value) return limitError.value;
   if (!term.value || !projects.value.length) return null;
   const results = search.data.value ?? [];
   if (search.isError.value || (results.length > 0 && results.every((result) => result.failed))) {

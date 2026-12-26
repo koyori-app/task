@@ -242,6 +242,40 @@ describe('CreateTenantDialog', () => {
     }
   });
 
+  it.each([
+    { id: 'name', label: '名前', max: 255, message: '名前は 255 文字以内で入力してください' },
+    {
+      id: 'description',
+      label: '説明（任意）',
+      max: 10_000,
+      message: '説明は 10,000 文字以内で入力してください',
+    },
+  ])('accepts $id up to $max characters', async ({ id, label, max, message }) => {
+    vi.mocked(apiClient.POST).mockResolvedValue({
+      data: createdTenant,
+      response: new Response(null, { status: 201 }),
+    });
+    vi.spyOn(window.location, 'assign').mockImplementation(() => undefined);
+    mountDialog();
+    await flushPromises();
+    updateInput('名前', 'New Tenant');
+    updateInput('表示ID', 'new-tenant');
+
+    updateInput(label, '😀'.repeat(max + 1));
+    submit();
+    await flushPromises();
+    expect(document.body.textContent).toContain(message);
+    expect(apiClient.POST).not.toHaveBeenCalled();
+
+    // Counts the trimmed value by code point, like the backend
+    updateInput(label, ` ${'😀'.repeat(max)} `);
+    submit();
+    await flushPromises();
+    expect(apiClient.POST).toHaveBeenCalledWith('/v1/tenants', {
+      body: expect.objectContaining({ [id]: '😀'.repeat(max) }),
+    });
+  });
+
   it('auto-generates a slug until the display id is manually edited', async () => {
     mountDialog();
     await flushPromises();

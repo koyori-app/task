@@ -572,3 +572,36 @@ async fn deleting_a_milestone_clears_only_its_tasks() {
     assert_eq!(milestone_of(&app, deleted).await, None);
     assert_eq!(milestone_of(&app, other).await, Some(kept));
 }
+
+/// 説明は 10,000 文字まで（バイト数ではなく文字数）。修正前は上限が無く、超えても通る。
+#[tokio::test]
+async fn milestone_description_is_limited() {
+    let mut app = TestApp::new().await;
+    let user = app.insert_user(true, false).await;
+    app.login_session_no_content(&user.email, &user.password)
+        .await;
+    let tp = app.insert_tenant_project(user.id).await;
+    let base = milestones_base(&tp);
+    let id = create_milestone(&app, &tp, "v0").await;
+
+    for (length, create, update) in [
+        (10_001, StatusCode::BAD_REQUEST, StatusCode::BAD_REQUEST),
+        (10_000, StatusCode::CREATED, StatusCode::OK),
+    ] {
+        let description = "あ".repeat(length);
+        let created = app
+            .post_json_with_session(
+                &base,
+                json!({ "name": "v1", "description": description, "due_date": "2026-07-01" }),
+            )
+            .await;
+        assert_eq!(created.status(), create, "作成 {length}");
+        let updated = app
+            .put_json_with_session(
+                &format!("{base}/{id}"),
+                json!({ "description": description }),
+            )
+            .await;
+        assert_eq!(updated.status(), update, "更新 {length}");
+    }
+}

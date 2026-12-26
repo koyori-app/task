@@ -22,7 +22,34 @@ fn use_pg_bigm_search() -> bool {
     )
 }
 
-/// 検索語（trim 済み・非空）でプロジェクト内のタスクを全文検索する。
+/// 検索語の文字数の上限（タスクの title と同じ）。
+pub const MAX_QUERY_CHARS: usize = 255;
+/// 空白で分けた語の数の上限。抜粋づくりは語ごとに本文の全体を走査する。
+pub const MAX_QUERY_TERMS: usize = 30;
+/// `@名` の語の数の上限。SQL の条件は `@名` の語ごとに増える。
+pub const MAX_MENTION_TERMS: usize = 10;
+
+/// 検索語を trim し、[`search`] に渡せる形かを確かめる。
+pub fn normalize_query(raw: &str) -> Result<&str, AppError> {
+    let query = raw.trim();
+    // NUL は Postgres の text に束縛できず、DB のエラー（500）になる
+    if query.is_empty() || query.chars().count() > MAX_QUERY_CHARS || query.contains('\0') {
+        return Err(AppError::BadRequest);
+    }
+    if query.split_whitespace().count() > MAX_QUERY_TERMS {
+        return Err(AppError::BadRequestDetail(format!(
+            "検索語は {MAX_QUERY_TERMS} 語以内で入力してください"
+        )));
+    }
+    if mention_names(query).len() > MAX_MENTION_TERMS {
+        return Err(AppError::BadRequestDetail(format!(
+            "検索語の @名 は {MAX_MENTION_TERMS} 語以内で入力してください"
+        )));
+    }
+    Ok(query)
+}
+
+/// 検索語（[`normalize_query`] を通した物）でプロジェクト内のタスクを全文検索する。
 pub async fn search<C: DbConn>(
     db: &C,
     project_id: Uuid,
@@ -31,6 +58,8 @@ pub async fn search<C: DbConn>(
     offset: u64,
 ) -> Result<SearchTasksResponse, AppError> {
     let db = db.conn();
+    // i64 を超えると負の OFFSET になり、DB のエラー（500）になる
+    let offset = offset.min(i64::MAX as u64);
     let mentions = mention_search_terms(db, project_id, query).await?;
 
     // pg_bigm は LIKE + gin_bigm_ops で使う拡張であり tsvector 設定名ではない。
@@ -449,6 +478,43 @@ mod tests {
             vec!["alice".to_string(), "Bob".to_string()]
         );
         assert!(mention_names("@ 仕様").is_empty());
+    }
+
+    #[test]
+    fn normalize_query_trims_and_rejects_over_limits() {
+        let words = |prefix: &str, count: usize| {
+            (1..=count)
+                .map(|n| format!("{prefix}{n}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        assert!(matches!(normalize_query("  仕様  "), Ok("仕様")));
+        // 上限はバイト数ではなく文字数
+        for ok in [
+            "あ".repeat(MAX_QUERY_CHARS),
+            words("w", MAX_QUERY_TERMS),
+            words("@u", MAX_MENTION_TERMS),
+            // `@` だけの語は `@名` に数えない
+            format!("{} @ @", words("@u", MAX_MENTION_TERMS)),
+        ] {
+            assert!(matches!(normalize_query(&ok), Ok(q) if q == ok), "{ok}");
+        }
+        for ng in [
+            " \t\n　".to_string(),
+            "a\0b".to_string(),
+            "あ".repeat(MAX_QUERY_CHARS + 1),
+        ] {
+            assert!(matches!(normalize_query(&ng), Err(AppError::BadRequest)));
+        }
+        for (ng, limit) in [
+            (words("w", MAX_QUERY_TERMS + 1), "30 語"),
+            (words("@u", MAX_MENTION_TERMS + 1), "10 語"),
+        ] {
+            assert!(
+                matches!(normalize_query(&ng), Err(AppError::BadRequestDetail(m)) if m.contains(limit)),
+                "{ng}"
+            );
+        }
     }
 
     #[test]

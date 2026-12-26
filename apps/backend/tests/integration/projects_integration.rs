@@ -1045,3 +1045,71 @@ async fn deleting_a_project_is_refused_and_keeps_rows() {
         app.cleanup_user(u.id).await;
     }
 }
+
+/// 名前は 255 文字、説明は 10,000 文字まで。修正前は上限が無く、超えても通る。
+#[tokio::test]
+async fn project_name_and_description_are_limited() {
+    let mut app = TestApp::new().await;
+    let owner = app.insert_user_default().await;
+    login(&mut app, &owner).await;
+    let tenant_id = insert_tenant(&app.state.db, owner.id).await;
+    let base = format!("/v1/tenants/{tenant_id}/projects");
+    let project = app
+        .post_json_with_session(
+            &base,
+            serde_json::json!({ "name": "base", "key": unique_key("L") }),
+        )
+        .await;
+    assert_eq!(project.status(), StatusCode::CREATED);
+    let project: serde_json::Value = project.json().await.unwrap();
+    let id: Uuid = project["id"].as_str().unwrap().parse().unwrap();
+    let path = format!("{base}/{id}");
+
+    for (name, description, accepted) in [
+        (256, 0, false),
+        (1, 10_001, false),
+        (255, 0, true),
+        (1, 10_000, true),
+    ] {
+        let mut body = serde_json::json!({
+            "name": "あ".repeat(name),
+            "description": "あ".repeat(description),
+        });
+        let updated = app.put_json_with_session(&path, body.clone()).await;
+        body["key"] = unique_key("L").into();
+        let created = app.post_json_with_session(&base, body).await;
+        let (create, update) = if accepted {
+            (StatusCode::CREATED, StatusCode::OK)
+        } else {
+            (StatusCode::BAD_REQUEST, StatusCode::BAD_REQUEST)
+        };
+        assert_eq!(created.status(), create, "作成 {name}/{description}");
+        assert_eq!(updated.status(), update, "更新 {name}/{description}");
+    }
+
+    // 上限を付ける前に入った長い説明は、読めるし、説明を送らない更新も通る
+    app.state
+        .db
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE projects SET description = repeat('あ', 10001) WHERE id = $1",
+            [id.into()],
+        ))
+        .await
+        .unwrap();
+    let renamed = app
+        .put_json_with_session(&path, serde_json::json!({ "name": "renamed" }))
+        .await;
+    assert_eq!(renamed.status(), StatusCode::OK);
+    let renamed: serde_json::Value = renamed.json().await.unwrap();
+    assert_eq!(
+        renamed["description"].as_str().unwrap().chars().count(),
+        10_001
+    );
+
+    // 設定画面は変えた欄だけを送るので、何も変えない保存は空の更新になる
+    let unchanged = app
+        .put_json_with_session(&path, serde_json::json!({}))
+        .await;
+    assert_eq!(unchanged.status(), StatusCode::OK);
+}

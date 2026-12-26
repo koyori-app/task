@@ -497,6 +497,24 @@ describe('TaskSubtaskPanel', () => {
       expect(wrapper.text()).not.toContain('一致する候補がありません');
     });
 
+    it('上限を超えた検索語は送らずに理由を出す', async () => {
+      const fetchMock = stubApi((url) =>
+        url.includes('/tasks/search') ? jsonResponse({ tasks: [], total: 0 }) : undefined,
+      );
+      const wrapper = mountPanel();
+      await openAndType(wrapper, 'あ'.repeat(256));
+      expect(wrapper.get('[data-task-parent-picker] [role="alert"]').text()).toBe(
+        '検索語は 255 文字以内で入力してください',
+      );
+
+      // 上限ちょうどは送る。先に打った 256 文字は送らない
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      expect(fetchMock).not.toHaveBeenCalled();
+      await wrapper.get(searchInput).setValue('あ'.repeat(255));
+      await vi.waitFor(() => expect(wrapper.text()).toContain('一致する候補がありません'));
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
     it('キーの取得に失敗したら、該当なしではなくエラーを出す', async () => {
       stubApi((url) => {
         if (url.includes('/tasks/search')) return jsonResponse({ tasks: [], total: 0 });

@@ -35,10 +35,18 @@ const Button = defineComponent({
   props: { label: String, disabled: Boolean },
   template: '<button :disabled="disabled">{{ label }}</button>',
 });
-const Field = defineComponent({ template: '<div><slot /></div>' });
+const Field = defineComponent({
+  props: { error: String },
+  template: '<div><slot />{{ error }}</div>',
+});
 const Input = defineComponent({
   props: { onValueChange: Function },
   template: '<input @input="onValueChange?.($event.target.value)" />',
+});
+
+const Textarea = defineComponent({
+  props: { onValueChange: Function },
+  template: '<textarea @input="onValueChange?.($event.target.value)" />',
 });
 
 const upload = vi.fn();
@@ -51,7 +59,7 @@ function mountGeneral(role: Partial<components['schemas']['TenantListItemRespons
     props: { tenant: { ...tenant, ...role } },
     global: {
       plugins: [[VueQueryPlugin, { queryClient: new QueryClient() }]],
-      stubs: { Button, Field, Input },
+      stubs: { Button, Field, Input, Textarea },
     },
   });
 }
@@ -191,6 +199,40 @@ describe('TenantSettingsGeneral', () => {
     expect(update).toHaveBeenCalledWith({
       params: { path: { id: tenant.id } },
       body: { name: 'New name' },
+    });
+  });
+
+  it.each([
+    { id: 'name', selector: 'input', max: 255, message: 'テナント名は 255 文字以内で' },
+    { id: 'description', selector: 'textarea', max: 10_000, message: '説明は 10,000 文字以内で' },
+  ])('accepts $id up to $max characters', async ({ id, selector, max, message }) => {
+    await wrapper!.get(selector).setValue('😀'.repeat(max + 1));
+    expect(wrapper!.text()).toContain(message);
+    expect(button('変更を保存')!.attributes('disabled')).toBeDefined();
+
+    await wrapper!.get(selector).setValue('😀'.repeat(max));
+    expect(wrapper!.text()).not.toContain(message);
+    await save();
+    expect(update).toHaveBeenCalledWith({
+      params: { path: { id: tenant.id } },
+      body: { [id]: '😀'.repeat(max) },
+    });
+  });
+
+  it('counts the description as sent, without trimming it', async () => {
+    await wrapper!.get('textarea').setValue(`${'a'.repeat(10_000)} `);
+    expect(button('変更を保存')!.attributes('disabled')).toBeDefined();
+  });
+
+  it('saves other fields while the stored description is over the limit', async () => {
+    wrapper!.unmount();
+    wrapper = mountGeneral({ description: 'あ'.repeat(10_001) });
+    picker().props('onImageRemove')();
+    await flushPromises();
+    await save();
+    expect(update).toHaveBeenCalledWith({
+      params: { path: { id: tenant.id } },
+      body: { icon_url: '' },
     });
   });
 

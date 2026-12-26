@@ -114,6 +114,29 @@ describe('ProjectCreateForm', () => {
     });
   });
 
+  it.each([
+    { id: 'name', max: 255, message: '名前は 255 文字以内で入力してください' },
+    { id: 'description', max: 10_000, message: '説明は 10,000 文字以内で入力してください' },
+  ])('$id は $max 文字まで送信できる', async ({ id, max, message }) => {
+    createMutateAsync.mockResolvedValue(createdProject);
+    mountForm();
+    await flushPromises();
+    await input('name').setValue('New Proj');
+
+    await input(id).setValue('😀'.repeat(max + 1));
+    await input('key').setValue('NEWPROJ');
+    await formEl().trigger('submit');
+    await flushPromises();
+    expect(createMutateAsync).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain(message);
+
+    // 送る値（trim 後）で数え、絵文字は 1 字を 1 文字と数える
+    await input(id).setValue(` ${'😀'.repeat(max)} `);
+    await formEl().trigger('submit');
+    await flushPromises();
+    expect(createMutateAsync.mock.calls[0]![0].body[id]).toBe('😀'.repeat(max));
+  });
+
   it('既定ステータスのプレビュー（seed セットと同一）を表示する', async () => {
     mountForm();
     await flushPromises();

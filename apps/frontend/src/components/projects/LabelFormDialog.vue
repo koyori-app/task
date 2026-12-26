@@ -49,16 +49,27 @@ const submitError = ref<string | null>(null);
 
 // backend の CreateLabelRequest / UpdateLabelRequest（length(min=1, max=100)）と同じ制約。
 // validator crate は chars().count()（コードポイント単位）で数えるため、UTF-16 単位の
-// String.length / maxlength ではなく Array.from で数える（絵文字を 2 と数えない）
+// String.length / maxlength ではなく Array.from で数える（絵文字を 2 と数えない）。
+// 編集では変えた欄だけを検証して送る（上限を超えた既存の値があっても、ほかの欄は保存できる）
 const nonBlankName = type('string').narrow((name) => {
   const length = Array.from(name.trim()).length;
-  return length >= 1 && length <= 100;
+  return name === props.label?.name || (length >= 1 && length <= 100);
 });
+
+// 説明の上限も同じ DTO（length(max=1000)）に合わせる
+const limitedDescription = type('string').narrow(
+  (description) =>
+    description === props.label?.description || Array.from(description.trim()).length <= 1_000,
+);
+
+const validColor = type('string').narrow(
+  (color) => color === props.label?.color || COLOR_PATTERN.test(color),
+);
 
 const schema = type({
   name: nonBlankName,
-  color: COLOR_PATTERN,
-  description: 'string',
+  color: validColor,
+  description: limitedDescription,
   icon_emoji: 'string | null',
 });
 
@@ -96,7 +107,14 @@ const form = useForm({
           params: {
             path: { tenant_id: props.tenantId, project_id: props.projectId, id: props.label.id },
           },
-          body: { ...body, ...emojiChange },
+          body: {
+            ...(value.name !== props.label.name ? { name: body.name } : {}),
+            ...(value.color !== props.label.color ? { color: body.color } : {}),
+            ...(value.description !== props.label.description
+              ? { description: body.description }
+              : {}),
+            ...emojiChange,
+          },
         });
       } else {
         await createMutation.mutateAsync({
@@ -112,7 +130,7 @@ const form = useForm({
   },
 });
 
-// 絵文字があるあいだは色がどこにも出ないので、色の欄を隠す（値は保ったまま送る）
+// 絵文字があるあいだは色がどこにも出ないので、色の欄を隠す（値は保つ）
 const iconEmoji = form.useStore((state) => state.values.icon_emoji);
 
 // 不正な色のまま色の欄を隠すと、送信時の検証で止まっても理由がどこにも出ない。
@@ -252,7 +270,11 @@ function onClose() {
 
       <form.Field name="description">
         <template #default="{ field }">
-          <Field id="label-description" label="説明">
+          <Field
+            id="label-description"
+            label="説明"
+            :error="field.state.meta.errors.length ? '説明は 1,000 文字以内で入力してください' : ''"
+          >
             <Textarea
               :rows="2"
               placeholder="このラベルの用途（任意）"
