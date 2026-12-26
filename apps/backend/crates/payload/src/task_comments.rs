@@ -193,7 +193,7 @@ pub struct ActivityListResponse {
 }
 
 /// コメント本文の上限（文字数）。フロントエンドの `CommentBody.vue` の `MAX_RENDER_LENGTH` と
-/// 同じ値に手で合わせる
+/// `lib/comment-body.ts` の `COMMENT_MAX_LENGTH` と同じ値に手で合わせる
 pub const MAX_COMMENT_LEN: u64 = 65_536;
 
 fn validate_not_blank(body: &str) -> Result<(), ValidationError> {

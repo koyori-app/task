@@ -87,7 +87,7 @@ impl From<&project_custom_fields::Model> for CustomFieldDefinitionSummary {
     }
 }
 
-/// カスタムフィールドの値の上限（文字数）。全型に共通で、`select` 型の選択肢の `value` にも使う
+/// カスタムフィールドの値の上限（文字数）。全型に共通
 pub const MAX_CUSTOM_FIELD_VALUE_LEN: u64 = 10_000;
 /// `url` 型の値の上限（文字数）。型は項目の定義を引くまで分からないので service が見る
 pub const MAX_CUSTOM_FIELD_URL_LEN: usize = 2_048;
