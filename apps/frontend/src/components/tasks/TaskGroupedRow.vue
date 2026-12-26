@@ -31,6 +31,7 @@ import { statusFill } from '@/lib/task-status-icon';
 import UserAvatar from '@/components/UserAvatar.vue';
 import { countChecklist } from '@/lib/task-checklist';
 import { DEADLINE_ORDER_MESSAGE, softNotBeforeHard } from '@/lib/task-date';
+import { commentBodyError, trimCommentBody } from '@/lib/comment-body';
 
 type TaskResponse = components['schemas']['TaskResponse'];
 type LabelResponse = components['schemas']['LabelResponse'];
@@ -167,6 +168,9 @@ function commitDeadline() {
 const commentOpen = ref(false);
 const commentDraft = ref('');
 const commentInputRef = ref<InstanceType<typeof Textarea> | null>(null);
+/** 送る本文。「空白だけ」の判定と上限は API と同じ規則で見る */
+const commentBody = computed(() => trimCommentBody(commentDraft.value));
+const commentLengthError = computed(() => commentBodyError(commentBody.value));
 
 async function toggleComment() {
   commentOpen.value = !commentOpen.value;
@@ -176,8 +180,8 @@ async function toggleComment() {
 }
 
 async function submitComment() {
-  const body = commentDraft.value.trim();
-  if (!body || props.commentPending) return;
+  const body = commentBody.value;
+  if (!body || commentLengthError.value || props.commentPending) return;
   // 失敗したら下書きを残したまま欄を開けておく。閉じてから失敗を知らせても
   // 本文が戻らず、投稿できたと誤解させる
   if (!(await props.onComment(body))) return;
@@ -617,13 +621,20 @@ function selectFromKeyboard(event: KeyboardEvent) {
       <div class="flex flex-col gap-1">
         <Button
           type="button"
-          :disabled="commentPending || !commentDraft.trim()"
+          :disabled="commentPending || !commentBody || !!commentLengthError"
           label="送信"
           @click="submitComment"
         />
         <Button type="button" variant="ghost" label="閉じる" @click="commentOpen = false" />
       </div>
     </div>
+    <p
+      v-if="commentLengthError"
+      role="alert"
+      class="border-t bg-muted/20 px-3 pb-1.5 text-xs text-destructive"
+    >
+      {{ commentLengthError }}
+    </p>
 
     <!-- 期限の入力欄（広い幅の列）と同じ条件で出す。一覧が狭くなったら入力欄と一緒に隠れる -->
     <p

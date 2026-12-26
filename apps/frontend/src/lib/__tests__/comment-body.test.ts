@@ -17,6 +17,16 @@ describe('trimCommentBody', () => {
     expect(trimCommentBody(' \u3000\t\n本文 \u3000\r\n')).toBe('本文');
     expect(trimCommentBody('前 \u3000 後')).toBe('前 \u3000 後');
   });
+
+  it('長く続く空白でも両端から一字ずつ見て切り出す（二乗の手間にならない）', () => {
+    const body = 'a' + ' '.repeat(200_000) + 'b';
+    const started = performance.now();
+    expect(trimCommentBody(body)).toBe(body);
+    expect(trimCommentBody(' \u3000'.repeat(100_000) + '本文' + '\u0085'.repeat(100_000))).toBe(
+      '本文',
+    );
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
 });
 
 describe('commentBodyError', () => {

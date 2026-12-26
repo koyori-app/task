@@ -79,7 +79,7 @@ flowchart TD
 
 - メールとユーザー名を `deleted+{id}@invalid.local` / `deleted-{id}` に置き換え、パスワードを消し、`is_suspended = true`・`is_admin = false`・`email_verified = false` にする
 - 作成したタスクをソフト削除し、担当者の割り当てとテナント所属を消す
-- PAT を失効させ、セッションを無効化し、2FA・パスキー・OAuth 連携を消し、`avatar_url` と `avatar_storage_key` を `NULL` にする。外したキーは削除待ちの表（`retired_storage_keys`）に残す
+- PAT を失効させ、セッションを無効化し、2FA・パスキー・OAuth 連携を消し、`avatar_url` と `avatar_storage_key` を `NULL` にする。外したキーは削除待ちの表（`retired_storage_keys`）に `table_name = 'users_deleted'` で残す（移行が `table_name = 'users'` で退避したキーと混ざらないようにし、強制削除は移行のキーを消さない）
 - ここまでを 1 つのトランザクションで行い、途中で失敗したら何も変えない。アバターの実体はコミットの後に消し、消せたら（元から無ければ）削除待ちの表から外す。消せなければ `500` を返してキーを表に残すので、強制削除をやり直せば消し直せる。配信（`GET /v1/avatars/{key}`）は行を引かずにキーで返すので、実体が残る間は画像が公開されたままになる
 - `project_members` の行は消さない
 - 強制削除した利用者は、他の人が名指ししてもテナントのメンバー（`404`）と担当者（`403`）に足せない。削除の前に送ったメールのトークンによるパスワードの再設定とメールの確認も拒否する。通常の停止中の利用者には、どれもできる

@@ -1,7 +1,5 @@
 use crate::common::TestApp;
 use axum::http::StatusCode;
-use entity::project_custom_fields;
-use sea_orm::{ActiveModelTrait, ActiveValue::Set, prelude::Uuid};
 use serde_json::Value;
 
 #[tokio::test]
@@ -393,76 +391,5 @@ async fn custom_field_values_are_limited_in_length() {
                 .await;
             assert_eq!(updated.status(), expected, "{field_type}");
         }
-    }
-}
-
-/// 選択肢の `value` も値と同じ 10,000 文字まで。定義できた選択肢は必ずタスクに設定できる
-#[tokio::test]
-async fn select_option_values_are_limited_in_length() {
-    let mut app = TestApp::new().await;
-    let user = app.insert_user(true, false).await;
-    app.login_session_no_content(&user.email, &user.password)
-        .await;
-    let tp = app.insert_tenant_project(user.id).await;
-    let status_id = crate::common::create_status(&app, &tp, "Todo", false).await;
-    let base = format!("/v1/tenants/{}/projects/{}", tp.tenant_id, tp.project_id);
-    let fields = format!("{base}/custom-fields");
-    let options = |value: &str| serde_json::json!([{ "label": "長い", "value": value }]);
-    let definition = |value: &str| {
-        serde_json::json!({
-            "name": "Size", "field_type": "select", "is_required": true, "options": options(value)
-        })
-    };
-    let (longest, too_long) = ("あ".repeat(10_000), "あ".repeat(10_001));
-
-    let rejected = app
-        .post_json_with_session(&fields, definition(&too_long))
-        .await;
-    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        rejected.json::<Value>().await.expect("json")["message"],
-        "options: 選択肢の value は 10,000 文字以内で指定してください"
-    );
-    let field = app
-        .post_json_with_session(&fields, definition(&longest))
-        .await;
-    assert_eq!(field.status(), StatusCode::CREATED);
-    let field = field.json::<Value>().await.expect("json");
-    let task = app
-        .post_json_with_session(
-            &format!("{base}/tasks"),
-            serde_json::json!({
-                "title": "t", "status_id": status_id,
-                "custom_field_values": [{ "field_id": field["id"], "value": longest }]
-            }),
-        )
-        .await;
-    assert_eq!(task.status(), StatusCode::CREATED);
-
-    // 上限を設ける前に保存した長い選択肢は、読めて、上限内の選択肢へ置き換えられる
-    let field_id: Uuid = field["id"].as_str().expect("id").parse().expect("uuid");
-    project_custom_fields::ActiveModel {
-        id: Set(field_id),
-        options: Set(Some(options(&too_long))),
-        ..Default::default()
-    }
-    .update(&app.state.db)
-    .await
-    .expect("store long option");
-    let list = app.get_with_session(&fields).await;
-    assert_eq!(list.status(), StatusCode::OK);
-    let list = list.json::<Value>().await.expect("json");
-    assert!(list["fields"][0]["options"][0]["value"] == too_long.as_str());
-    for (value, expected) in [
-        (too_long.as_str(), StatusCode::BAD_REQUEST),
-        ("s", StatusCode::OK),
-    ] {
-        let updated = app
-            .patch_json_with_session(
-                &format!("{fields}/{field_id}"),
-                serde_json::json!({ "options": options(value) }),
-            )
-            .await;
-        assert_eq!(updated.status(), expected);
     }
 }

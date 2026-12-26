@@ -36,8 +36,8 @@ use entity::{
     tasks, tenant_members, webhook_deliveries,
 };
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
-    prelude::Uuid,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait,
+    QueryFilter, Statement, TransactionTrait, prelude::Uuid,
 };
 
 // レビュー指摘管理（#623 の仕様）の統合テスト。
@@ -515,6 +515,87 @@ async fn invalid_transitions_are_rejected() {
 
     fx.app.cleanup_user(fx.reviewer.id).await;
     fx.app.cleanup_user(fx.developer.id).await;
+}
+
+/// 対象が自分の作った繰り延べ先タスクの指摘を戻し、タスクの行を取った後に対象の強制削除を投げる。
+/// 指摘の遷移も操作者の行を指摘・タスクの行より先に取るので、デッドロックしない。
+#[tokio::test]
+async fn creator_closing_own_deferred_task_does_not_deadlock_with_deletion() {
+    let mut fx = setup().await;
+    fx.login(&fx.reviewer.clone()).await;
+    let (_, finding_id) = submit_round(&fx, 733, "nit", "繰り延べの指摘").await;
+    let body = json(transition(&fx, &finding_id, "deferred").await).await;
+    let task_id: Uuid = body["deferred_task_id"]
+        .as_str()
+        .expect("deferred task id")
+        .parse()
+        .expect("uuid");
+    let admin = fx.app.insert_user(true, false).await;
+    // 繰り延べ先タスクの作成者を対象にする
+    let mut active: tasks::ActiveModel = tasks::Entity::find_by_id(task_id)
+        .one(&fx.app.state.db)
+        .await
+        .expect("query task")
+        .expect("task row")
+        .into();
+    active.created_by = Set(fx.developer.id);
+    active.update(&fx.app.state.db).await.expect("set creator");
+
+    // 活動の記録で、タスクの行を取った後の遷移を止める
+    let name = format!("hold_activity_{}", task_id.simple());
+    fx.app
+        .state
+        .db
+        .execute_unprepared(&format!(
+            "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN PERFORM pg_advisory_xact_lock_shared(hashtext('{task_id}')); RETURN NEW; END $$;
+             CREATE TRIGGER {name} BEFORE INSERT ON task_activities FOR EACH ROW
+             WHEN (NEW.task_id = '{task_id}'::uuid) EXECUTE FUNCTION {name}();"
+        ))
+        .await
+        .expect("create trigger");
+    let blocker = fx.app.state.db.begin().await.expect("begin blocker");
+    let row = blocker
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT pg_backend_pid() AS pid FROM (SELECT pg_advisory_xact_lock(hashtext($1::text))) l",
+            [task_id.to_string().into()],
+        ))
+        .await
+        .expect("lock blocker")
+        .expect("blocker row");
+    let pid: i32 = row.try_get("", "pid").expect("pid");
+    let finding: Uuid = finding_id.parse().expect("finding uuid");
+    let db = &fx.app.state.db;
+    let (transitioned, deleted, ()) = tokio::join!(
+        service::review_rounds::transition_finding(
+            db,
+            fx.project_id,
+            finding,
+            fx.developer.id,
+            entity::review_findings::FindingState::Open,
+            None,
+        ),
+        async {
+            crate::task_update_concurrency_integration::wait_blocked(&fx.app, pid, 1).await;
+            service::admin_users::delete_user(db, admin.id, fx.developer.id).await
+        },
+        async {
+            crate::task_update_concurrency_integration::wait_blocked(&fx.app, pid, 2).await;
+            blocker.commit().await.expect("release blocker");
+        },
+    );
+    fx.app
+        .state
+        .db
+        .execute_unprepared(&format!(
+            "DROP TRIGGER {name} ON task_activities; DROP FUNCTION {name}();"
+        ))
+        .await
+        .expect("drop trigger");
+    transitioned.expect("transition finding");
+    deleted.expect("delete user");
+    fx.app.cleanup_user(admin.id).await;
 }
 
 /// 繰り延べで通常タスクが起票されリンクされ、取り消すとそのタスクが完了する。
