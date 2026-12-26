@@ -4,6 +4,9 @@ use chrono::{DateTime, Duration, Utc};
 use forge_core::Repository;
 use forge_forgejo::{ForgejoClient, ForgejoError, RepositoryInfo};
 
+use crate::forge::events::ForgeRepo;
+use crate::forge::pull_requests::HostUnavailable;
+
 /// 一覧の 1 ページの件数（Forgejo の既定の上限）。
 const PAGE_LIMIT: u32 = 50;
 /// 辿るページの上限。これを超える一覧は打ち切る。
@@ -54,6 +57,50 @@ pub async fn verify_bot_repo_access(
         Ok(info) => Ok(info.permissions.is_some_and(|p| p.push)),
         Err(e) if matches!(e.status(), Some(401 | 403 | 404)) => Ok(false),
         Err(e) => Err(e),
+    }
+}
+
+/// PR の作者がリポジトリへ write 以上か。権限が無い・聞けない設定なら `Ok(false)`、一時の失敗なら `Err`。
+///
+/// この API は Bot がリポジトリの admin でなければ `403` を返す。
+pub async fn author_can_write(
+    client: &ForgejoClient,
+    repo: &ForgeRepo,
+    login: &str,
+) -> Result<bool, HostUnavailable> {
+    // 消えた利用者の PR は作者が分からない
+    if login.is_empty() {
+        return Ok(false);
+    }
+    let target = Repository::new(&repo.repo_owner, &repo.repo_name);
+    match client.collaborator_permission(&target, login).await {
+        Ok(got) => Ok(matches!(
+            got.permission.as_str(),
+            "write" | "admin" | "owner"
+        )),
+        Err(e) if e.status() == Some(403) => {
+            tracing::warn!(
+                repo_owner = %repo.repo_owner,
+                repo_name = %repo.repo_name,
+                login,
+                "forgejo pull request author permission is not readable: the bot is not an admin of the repository"
+            );
+            Ok(false)
+        }
+        Err(e) if e.status() == Some(404) => {
+            tracing::warn!(
+                repo_owner = %repo.repo_owner,
+                repo_name = %repo.repo_name,
+                login,
+                "forgejo pull request author was not found"
+            );
+            Ok(false)
+        }
+        // Forgejo のクライアントは応答のヘッダーを渡さないので、待つ時間は分からない
+        Err(e) => Err(HostUnavailable {
+            reason: e.to_string(),
+            retry_after: None,
+        }),
     }
 }
 

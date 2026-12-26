@@ -113,7 +113,7 @@ impl Fx {
             "GET",
             self.mr_path(""),
             ResponseTemplate::new(200).set_body_json(json!({
-                "id": 9001, "iid": MR, "project_id": REPO_ID, "title": "feat: 要約",
+                "id": 9001, "iid": MR, "project_id": REPO_ID, "source_project_id": REPO_ID, "target_project_id": REPO_ID, "title": "feat: 要約",
                 "description": null, "state": state, "draft": false, "sha": sha,
                 "source_branch": "feat", "target_branch": "main",
                 "web_url": "https://gitlab.example.org/x",

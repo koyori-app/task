@@ -960,6 +960,7 @@ pub async fn gitlab_webhook(
             payload: serde_json::Value::Null,
             forge_event: Some(forge_event),
             backfill_page: None,
+            host_retry: 0,
         })
         .collect();
     // 重複は `webhook-id` を鍵に捨てる（再送。二度目も 200）

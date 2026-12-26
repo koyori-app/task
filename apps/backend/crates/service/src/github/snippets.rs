@@ -410,7 +410,7 @@ fn rate_limit_reset_secs(headers: &reqwest::header::HeaderMap, now_unix: u64) ->
 ///
 /// 秒数は `Retry-After`、無ければ一次制限を使い切っているときの reset までの秒数。
 /// 残りが 0 で reset が読めない応答（中継が片方を落とした場合）も止め、秒数は既定にする。
-fn pause_for_status(
+pub(super) fn pause_for_status(
     status: StatusCode,
     headers: &reqwest::header::HeaderMap,
     now_unix: u64,
@@ -440,7 +440,7 @@ const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
 /// 返ることがある（本文の `message` は `You have exceeded a secondary rate limit…`）。
 /// これを「その要求に固有の拒否」と読むと、実在する抜粋を「無い」と覚え、制限中も
 /// 取りに行き続ける。
-fn is_rate_limit_body(body: &[u8]) -> bool {
+pub(super) fn is_rate_limit_body(body: &[u8]) -> bool {
     serde_json::from_slice::<serde_json::Value>(body)
         .ok()
         .and_then(|json| {

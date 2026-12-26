@@ -84,6 +84,18 @@ async fn setup() -> Fx {
     ));
     let row = active.update(&app.state.db).await.expect("set secret");
     mount_no_commits(&gitlab).await;
+    // 配信の作者（id 1）は Developer。役を変える試験は優先度の高い口で上書きする
+    Mock::given(method("GET"))
+        .and(path(
+            gitlab.api(&format!("/projects/{REPO_ID}/members/all/1")),
+        ))
+        .and(header("private-token", GITLAB_BOT_TOKEN))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "id": 1, "access_level": 30 })),
+        )
+        .with_priority(200)
+        .mount(&gitlab.server)
+        .await;
     Fx {
         app,
         gitlab,
@@ -305,7 +317,7 @@ async fn deliveries_with_the_same_update_time_are_resolved_by_fetching_the_merge
         ))
         .and(header("private-token", GITLAB_BOT_TOKEN))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "id": 9001, "iid": 12, "project_id": REPO_ID, "title": "API の題",
+            "id": 9001, "iid": 12, "project_id": REPO_ID, "source_project_id": REPO_ID, "target_project_id": REPO_ID, "title": "API の題",
             "description": null, "state": "opened", "draft": false, "sha": SHA,
             "source_branch": "feat/login", "target_branch": "main",
             "web_url": "https://gitlab.example.org/x", "author": { "id": 1, "username": "alice", "name": "A" },
@@ -690,4 +702,211 @@ impl TapPath for Value {
         self["project"]["path_with_namespace"] = json!(path_with_namespace);
         self
     }
+}
+
+impl Fx {
+    /// bot が取り直す MR。作者は id 1 で、送り先と同じプロジェクトの MR
+    async fn mount_merge_request_api(&self, iid: i64) {
+        Mock::given(method("GET"))
+            .and(path(
+                self.gitlab
+                    .api(&format!("/projects/{REPO_ID}/merge_requests/{iid}")),
+            ))
+            .and(header("private-token", GITLAB_BOT_TOKEN))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": 9000 + iid, "iid": iid, "project_id": REPO_ID,
+                "source_project_id": REPO_ID, "target_project_id": REPO_ID,
+                "title": format!("feat: ログイン ({}-1)", self.key),
+                "description": null, "state": "opened", "draft": false, "sha": SHA,
+                "source_branch": "feat/login", "target_branch": "main",
+                "web_url": "https://gitlab.example.org/x",
+                "author": { "id": 1, "username": "alice", "name": "A" },
+                "updated_at": "2026-01-16T05:56:25.000Z", "merged_at": null,
+            })))
+            .mount(&self.gitlab.server)
+            .await;
+    }
+
+    /// 作者（id 1）の役の口を、既定の Developer より優先して張る
+    async fn mount_author_member(&self, response: ResponseTemplate, times: Option<u64>) {
+        let mut mock = Mock::given(method("GET"))
+            .and(path(
+                self.gitlab
+                    .api(&format!("/projects/{REPO_ID}/members/all/1")),
+            ))
+            .respond_with(response)
+            .with_priority(1);
+        if let Some(times) = times {
+            mock = mock.up_to_n_times(times);
+        }
+        mock.mount(&self.gitlab.server).await;
+    }
+
+    async fn task_status(&self) -> Uuid {
+        entity::tasks::Entity::find_by_id(self.task_id)
+            .one(&self.app.state.db)
+            .await
+            .expect("query task")
+            .expect("task")
+            .status_id
+    }
+
+    async fn review_status(&self) -> Uuid {
+        crate::forgejo_webhook_integration::insert_state_status(&self.app, self.tp.project_id, true)
+            .await
+    }
+}
+
+/// 同じ更新時刻の配信では、取り直した応答のプロジェクトの ID で head のリポジトリを決める（TASK-875）。
+#[tokio::test]
+async fn a_refetched_merge_request_moves_the_task_only_for_the_same_project() {
+    for (source_project_id, moves) in [
+        (json!(REPO_ID), true),
+        (json!(99), false),
+        (json!(null), false),
+    ] {
+        let fx = setup().await;
+        let review = fx.review_status().await;
+        let todo = fx.task_status().await;
+        // 配信からは head のリポジトリが分からない
+        let mut draft = fx.mr("open");
+        draft["object_attributes"]["draft"] = json!(true);
+        draft["object_attributes"]["source_project_id"] = json!(null);
+        fx.deliver_and_run(&draft).await;
+        assert_eq!(fx.task_status().await, todo);
+        Mock::given(method("GET"))
+            .and(path(
+                fx.gitlab
+                    .api(&format!("/projects/{REPO_ID}/merge_requests/12")),
+            ))
+            .and(header("private-token", GITLAB_BOT_TOKEN))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": 9001, "iid": 12, "project_id": REPO_ID,
+                "source_project_id": source_project_id, "target_project_id": REPO_ID,
+                "title": format!("feat: ログイン ({}-1)", fx.key),
+                "description": null, "state": "opened", "draft": false, "sha": SHA,
+                "source_branch": "feat/login", "target_branch": "main",
+                "web_url": "https://gitlab.example.org/x",
+                "author": { "id": 1, "username": "alice", "name": "A" },
+                "updated_at": "2026-01-16T05:56:25.000Z", "merged_at": null,
+            })))
+            // 取り直しに加え、動かす場面では作者を知るためにもう一度取る
+            .expect(if moves { 2 } else { 1 })
+            .mount(&fx.gitlab.server)
+            .await;
+        let mut ready = draft.clone();
+        ready["object_attributes"]["action"] = json!("update");
+        ready["object_attributes"]["draft"] = json!(false);
+        ready["changes"] = json!({ "draft": { "previous": true, "current": false } });
+        fx.deliver_and_run(&ready).await;
+        assert_eq!(
+            fx.task_status().await,
+            if moves { review } else { todo },
+            "source_project_id {source_project_id}"
+        );
+    }
+}
+
+/// パスが送り先と同じでも、プロジェクトの ID が違う配信では動かさない（TASK-875）。
+/// 対照の同じプロジェクトの MR は、作者でない人の操作（作者の login が分からない）でも動く。
+#[tokio::test]
+async fn a_merge_request_moves_the_task_by_project_id_and_not_by_path() {
+    let fx = setup().await;
+    let review = fx.review_status().await;
+    let todo = fx.task_status().await;
+    let mut other = fx.mr("open");
+    other["object_attributes"]["source_project_id"] = json!(99);
+    other["object_attributes"]["source"] = json!({ "path_with_namespace": "group/sub/app" });
+    fx.deliver_and_run(&other).await;
+    assert_eq!(fx.pull_requests().await[0].head_repo_owner, None);
+    assert_eq!(fx.task_status().await, todo);
+
+    let mut same = fx.mr("open");
+    same["user"] = json!({ "id": 2, "username": "bob" });
+    same["object_attributes"]["iid"] = json!(13);
+    fx.mount_merge_request_api(13).await;
+    Mock::given(method("GET"))
+        .and(path(fx.gitlab.api(&format!(
+            "/projects/{REPO_ID}/merge_requests/13/commits"
+        ))))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&fx.gitlab.server)
+        .await;
+    fx.deliver_and_run(&same).await;
+    assert_eq!(fx.task_status().await, review);
+}
+
+/// 同じプロジェクトの MR でも、作者が今 Developer 以上でなければ動かさない（TASK-875）。
+/// 作者の役は MR を作った時点ではなく、イベントのたびに GitLab に聞く。
+#[tokio::test]
+async fn a_merge_request_moves_the_task_only_while_the_author_is_a_developer() {
+    for (response, moves) in [
+        (
+            ResponseTemplate::new(200).set_body_json(json!({ "id": 1, "access_level": 40 })),
+            true,
+        ),
+        (
+            ResponseTemplate::new(200).set_body_json(json!({ "id": 1, "access_level": 20 })),
+            false,
+        ),
+        // member から外された
+        (ResponseTemplate::new(404), false),
+    ] {
+        let fx = setup().await;
+        let review = fx.review_status().await;
+        let todo = fx.task_status().await;
+        fx.mount_merge_request_api(12).await;
+        fx.mount_author_member(response, None).await;
+        fx.deliver_and_run(&fx.mr("open")).await;
+        assert_eq!(fx.pull_requests().await.len(), 1);
+        assert_eq!(
+            fx.task_status().await,
+            if moves { review } else { todo },
+            "moves {moves}"
+        );
+    }
+}
+
+/// 作者の役を一時的に聞けないときは、何も書かずに積み直し、答えが戻れば動かす（TASK-875）。
+#[tokio::test]
+async fn a_temporary_member_failure_defers_the_merge_request_job() {
+    let fx = setup().await;
+    let review = fx.review_status().await;
+    let todo = fx.task_status().await;
+    fx.mount_merge_request_api(12).await;
+    fx.mount_author_member(ResponseTemplate::new(503), Some(1))
+        .await;
+    fx.deliver(&fx.mr("open")).await;
+    let job = fx.jobs().await.remove(0);
+    job::github_webhook::process(job, Data::new(job_state(&fx.app)))
+        .await
+        .expect("the job is deferred");
+    assert!(fx.pull_requests().await.is_empty());
+    assert_eq!(fx.task_status().await, todo);
+
+    let rows = fx
+        .app
+        .state
+        .db
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT convert_from(job, 'UTF8') AS job FROM apalis.jobs \
+             WHERE convert_from(job, 'UTF8') LIKE $1 AND run_at > now()",
+            [format!("%{}%", fx.tp.project_id).into()],
+        ))
+        .await
+        .expect("query jobs");
+    assert_eq!(rows.len(), 1);
+    let deferred: String = rows[0].try_get("", "job").expect("job");
+    let deferred: Value = serde_json::from_str(&deferred).expect("decode job");
+    assert_eq!(deferred["host_retry"], 1);
+
+    job::github_webhook::process(
+        serde_json::from_value(deferred).expect("job"),
+        Data::new(job_state(&fx.app)),
+    )
+    .await
+    .expect("process deferred job");
+    assert_eq!(fx.pull_requests().await.len(), 1);
+    assert_eq!(fx.task_status().await, review);
 }

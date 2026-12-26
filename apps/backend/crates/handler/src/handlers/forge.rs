@@ -17,7 +17,11 @@ use payload::forge::{
     LinkTaskPullRequestRequest, SetTaskPullRequestRoleRequest, TaskForgePullRequest,
     TaskForgeResponse,
 };
-use service::forge::task_forge;
+use service::forge::{
+    events::ForgeRepo,
+    pull_requests::{HostUnavailable, PullRequestSnapshot},
+    task_forge,
+};
 
 #[axum::debug_handler]
 #[utoipa::path(
@@ -93,47 +97,41 @@ pub async fn link_task_pull_request(
 
     // 取れなくても（App 未設定・404・通信断）リンクは作る。中身は次の webhook で埋まる
     let fetched = if repo.host == service::forge::integration::FORGEJO_HOST {
-        match state.settings.require_forgejo() {
-            Ok(forgejo) => match service::forgejo::client::bot_client(forgejo, &repo.host_url) {
-                Ok(client) => {
-                    service::forgejo::commits::fetch_pull_request(&client, &repo, body.number).await
-                }
-                Err(e) => Err(e),
-            },
-            Err(e) => Err(anyhow::anyhow!("forgejo settings are required: {e}")),
-        }
+        fetch_forgejo_pull_request(&state, &repo, body.number).await
     } else if repo.host == service::forge::integration::GITLAB_HOST {
         fetch_gitlab_merge_request(&state, project_id, &repo, body.number).await
     } else {
-        match state.settings.require_github_app() {
-            Ok(github) => {
-                service::github::client::fetch_pull_request(
-                    &state.db,
-                    &state.http_client,
-                    github,
-                    project_id,
-                    &repo,
-                    body.number,
-                )
-                .await
-            }
-            Err(e) => Err(anyhow::anyhow!("github app settings are required: {e}")),
-        }
+        fetch_github_pull_request(&state, project_id, &repo, body.number).await
     };
     match fetched {
         // webhook と同じ共通処理を通し、PR 行と title / body / branch 由来のリンクを同じ世代に揃える
         Ok(snapshot) => {
-            service::forge::pull_requests::apply_pull_request(
+            let (state, repo) = (&state, &repo);
+            let applied = service::forge::pull_requests::apply_pull_request(
                 &state.db,
                 project_id,
-                &repo,
+                repo,
                 body.number,
                 snapshot.clone(),
                 false,
                 None,
                 || async { Ok(snapshot) },
+                |login| async move {
+                    author_can_write(state, project_id, repo, body.number, &login).await
+                },
             )
-            .await?;
+            .await;
+            match applied {
+                Ok(_) => {}
+                // 権限を一時的に聞けないときは、PR を取れなかったときと同じく手動リンクだけを作る
+                Err(e) if e.is::<HostUnavailable>() => tracing::warn!(
+                    error = %e,
+                    %project_id,
+                    number = body.number,
+                    "check pull request author permission for manual link failed"
+                ),
+                Err(e) => return Err(e.into()),
+            }
         }
         Err(e) => tracing::warn!(
             error = %e,
@@ -181,14 +179,100 @@ pub async fn link_task_pull_request(
     Ok((StatusCode::CREATED, Json(pull_request)))
 }
 
+/// PR の作者がリポジトリへ write 以上かをホストに聞く。
+async fn author_can_write(
+    state: &AppState,
+    project_id: Uuid,
+    repo: &ForgeRepo,
+    number: i32,
+    login: &str,
+) -> Result<bool, anyhow::Error> {
+    if repo.host == service::forge::integration::FORGEJO_HOST {
+        let client = forgejo_client(state, repo)?;
+        return Ok(service::forgejo::repositories::author_can_write(&client, repo, login).await?);
+    }
+    if repo.host == service::forge::integration::GITLAB_HOST {
+        let gitlab = state
+            .settings
+            .require_gitlab()
+            .map_err(|e| anyhow::anyhow!("gitlab settings are required: {e}"))?;
+        let integration =
+            service::forge::integration::find_gitlab_for_project(&state.db, project_id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("project {project_id} has no gitlab integration"))?;
+        return service::gitlab::projects::merge_request_author_can_write(
+            gitlab,
+            &repo.host_url,
+            integration.repo_id,
+            i64::from(number),
+        )
+        .await;
+    }
+    service::github::client::author_can_write(
+        &state.db,
+        &state.http_client,
+        github_settings(state)?,
+        project_id,
+        repo,
+        login,
+    )
+    .await
+}
+
+fn github_settings(
+    state: &AppState,
+) -> Result<&common::settings::GithubAppSettings, anyhow::Error> {
+    state
+        .settings
+        .require_github_app()
+        .map_err(|e| anyhow::anyhow!("github app settings are required: {e}"))
+}
+
+fn forgejo_client(
+    state: &AppState,
+    repo: &ForgeRepo,
+) -> Result<service::forgejo::client::ForgejoClient, anyhow::Error> {
+    let forgejo = state
+        .settings
+        .require_forgejo()
+        .map_err(|e| anyhow::anyhow!("forgejo settings are required: {e}"))?;
+    service::forgejo::client::bot_client(forgejo, &repo.host_url)
+}
+
+async fn fetch_github_pull_request(
+    state: &AppState,
+    project_id: Uuid,
+    repo: &ForgeRepo,
+    number: i32,
+) -> Result<PullRequestSnapshot, anyhow::Error> {
+    service::github::client::fetch_pull_request(
+        &state.db,
+        &state.http_client,
+        github_settings(state)?,
+        project_id,
+        repo,
+        number,
+    )
+    .await
+}
+
+async fn fetch_forgejo_pull_request(
+    state: &AppState,
+    repo: &ForgeRepo,
+    number: i32,
+) -> Result<PullRequestSnapshot, anyhow::Error> {
+    let client = forgejo_client(state, repo)?;
+    service::forgejo::commits::fetch_pull_request(&client, repo, number).await
+}
+
 /// GitLab の MR を bot で取る。API の応答は head のリポジトリの path を持たないので、
-/// 配信で控えた値があれば引き継ぐ（引き継がないと、取り直しで消える）。
+/// フォークの名前は配信で控えた値があれば引き継ぐ（引き継がないと、取り直しで消える）。
 async fn fetch_gitlab_merge_request(
     state: &AppState,
     project_id: Uuid,
-    repo: &service::forge::events::ForgeRepo,
+    repo: &ForgeRepo,
     number: i32,
-) -> Result<service::forge::pull_requests::PullRequestSnapshot, anyhow::Error> {
+) -> Result<PullRequestSnapshot, anyhow::Error> {
     let gitlab = state
         .settings
         .require_gitlab()
@@ -203,10 +287,9 @@ async fn fetch_gitlab_merge_request(
             i64::from(number),
         )
         .await?;
-    let head_repo =
-        service::forge::pull_requests::stored_head_repo(&state.db, project_id, repo, number)
-            .await?;
-    service::gitlab::webhook_events::snapshot(merge_request, head_repo)
+    let fork = service::forge::pull_requests::stored_head_repo(&state.db, project_id, repo, number)
+        .await?;
+    service::gitlab::webhook_events::snapshot(merge_request, repo, integration.repo_id, fork)
         .ok_or_else(|| anyhow::anyhow!("gitlab merge request {number} has an unreadable shape"))
 }
 

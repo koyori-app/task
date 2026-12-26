@@ -84,16 +84,48 @@ pub struct HeadRepo {
     pub name: String,
 }
 
+/// head のブランチが送り先のリポジトリにあることだけを見る。フォークの PR と、head のリポジトリが
+/// 分からない PR は偽になる。開いた人が push できるとは限らない（既存のブランチ同士の PR は、GitHub の
+/// 組織メンバーや Forgejo の読める利用者も開ける）。コミットをタスクへ結ぶにはこれで足りるが、
+/// ステータスを動かすには作者の write 権限も要る。
+pub(crate) fn head_is_in_repo(head: Option<&HeadRepo>, repo: &ForgeRepo) -> bool {
+    head.is_some_and(|head| {
+        head.owner.eq_ignore_ascii_case(&repo.repo_owner)
+            && head.name.eq_ignore_ascii_case(&repo.repo_name)
+    })
+}
+
+/// 作者の権限をホストに聞く価値のある PR か（open で、head が送り先のリポジトリにある）。
+fn needs_author_permission(snapshot: &PullRequestSnapshot, repo: &ForgeRepo) -> bool {
+    snapshot.merged_at.is_none()
+        && PullRequestState::from_host(&snapshot.state) == PullRequestState::Open
+        && head_is_in_repo(snapshot.head_repo.as_ref(), repo)
+}
+
+/// 作者の権限を聞いたが、ホストが一時的に答えなかった。DB や設定の失敗はこの型にしない。
+#[derive(Debug, thiserror::Error)]
+#[error("{reason}")]
+pub struct HostUnavailable {
+    pub reason: String,
+    /// ホストが示した、次に聞いてよくなるまでの時間
+    pub retry_after: Option<std::time::Duration>,
+}
+
 /// PR イベントを現在状態へ反映する。適用したら `true`、古いイベントで何もしなかったら `false`。
 ///
 /// `project_id` は webhook を受けた連携のプロジェクト（PR 行の持ち主）。`KEY-N` はそのテナント内で解決する。
 /// イベントの更新時刻が既存行と同じときは、どちらが後か決められないので `fetch_current`
 /// （ホストの PR 取得 API）で取り直したスナップショットを使う。取り直せなければ何も変えずに失敗する。
 ///
+/// `author_can_write` は、作者（login を渡す）がリポジトリへ write 以上かをホストに聞く。タスクの
+/// ステータスを動かす場面でだけ呼ぶ。`Ok(false)` は権限が無い・聞けない設定で、動かさずに確定する。
+/// `Err` なら、最初の観測を使い切らないよう何も書かずに失敗する。ホストが一時的に答えないときは
+/// [`HostUnavailable`] を返し、DB や設定の失敗と見分けられるようにする。
+///
 /// `generation` は接続の世代（`integration::hold_generation`）。その連携行がもう無ければ何も書かずに
-/// `false` を返す。世代を持たない経路（GitHub・手動リンク）は `None`。
+/// `false` を返す。世代を照合しない経路（手動リンク）は `None`。
 #[allow(clippy::too_many_arguments)]
-pub async fn apply_pull_request<F, Fut>(
+pub async fn apply_pull_request<F, Fut, G, GFut>(
     db: &impl DbConn<Conn = DatabaseConnection>,
     project_id: Uuid,
     repo: &ForgeRepo,
@@ -102,10 +134,13 @@ pub async fn apply_pull_request<F, Fut>(
     requests_review: bool,
     generation: Option<Uuid>,
     fetch_current: F,
+    author_can_write: G,
 ) -> Result<bool, anyhow::Error>
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<PullRequestSnapshot, anyhow::Error>>,
+    G: FnOnce(String) -> GFut,
+    GFut: Future<Output = Result<bool, anyhow::Error>>,
 {
     let db = db.conn();
     // 連携ごとプロジェクトが消えていれば、キーを解決するテナントも決まらない
@@ -140,6 +175,21 @@ where
         Some(known) if event.updated_at == known => fetch_current().await?,
         _ => event,
     };
+
+    // requests_review は Opened / ReadyForReview の明示的な初回イベントでも真になる。
+    let first_observed = is_new || (previous_draft.is_none() && requests_review);
+    let target_status = match snapshot.draft {
+        Some(false) if first_observed || previous_draft == Some(true) => {
+            Some(entity::project_statuses::StatusCategory::Review)
+        }
+        Some(true) if first_observed => Some(entity::project_statuses::StatusCategory::InProgress),
+        _ => None,
+    };
+    // PR 行を書く前に聞く。失敗したらここで戻り、再試行でも同じ場面として扱える
+    let trusted = target_status.is_some()
+        && !was_merged
+        && needs_author_permission(&snapshot, repo)
+        && author_can_write(snapshot.author_handle.clone()).await?;
 
     let state = if snapshot.merged_at.is_some() {
         PullRequestState::Merged
@@ -207,8 +257,16 @@ where
         (LinkSource::Body, &snapshot.body),
         (LinkSource::Branch, &snapshot.head_branch),
     ] {
-        let targets =
-            task_refs::resolve(&txn, project.tenant_id, &task_refs::extract(text)).await?;
+        let refs = task_refs::extract_from_host(
+            text,
+            &format_args!(
+                "{}/{}#{number} {}",
+                repo.repo_owner,
+                repo.repo_name,
+                source.to_value()
+            ),
+        );
+        let targets = task_refs::resolve(&txn, project.tenant_id, &refs).await?;
         forge_pull_request_links::Entity::delete_many()
             .filter(forge_pull_request_links::Column::PullRequestId.eq(pull_request_id))
             .filter(forge_pull_request_links::Column::Source.eq(source))
@@ -291,26 +349,32 @@ where
     }
 
     // PR の世代判定・リンク更新・レビュー遷移をまとめて確定する。
-    // requests_review は Opened / ReadyForReview の明示的な初回イベントでも真になる。
-    let first_observed = is_new || (previous_draft.is_none() && requests_review);
-    let target_status = match snapshot.draft {
-        Some(false) if first_observed || previous_draft == Some(true) => {
-            Some(entity::project_statuses::StatusCategory::Review)
-        }
-        Some(true) if first_observed => Some(entity::project_statuses::StatusCategory::InProgress),
-        _ => None,
-    };
     if state == PullRequestState::Open
         && let Some(target_status) = target_status
     {
-        super::review_effects::advance_implementation_tasks(
-            &txn,
-            pull_request_id,
-            project.tenant_id,
-            &snapshot.title,
-            target_status,
-        )
-        .await?;
+        if trusted {
+            super::review_effects::advance_implementation_tasks(
+                &txn,
+                pull_request_id,
+                project.tenant_id,
+                &snapshot.title,
+                target_status,
+            )
+            .await?;
+        } else {
+            tracing::info!(
+                %project_id,
+                repo_owner = %repo.repo_owner,
+                repo_name = %repo.repo_name,
+                number,
+                reason = if head_is_in_repo(snapshot.head_repo.as_ref(), repo) {
+                    "the author has no confirmed write permission"
+                } else {
+                    "the pull request head is outside the repository"
+                },
+                "task statuses were not advanced"
+            );
+        }
     }
     txn.commit().await?;
     Ok(true)
@@ -353,12 +417,14 @@ pub async fn stored_head_repo<C: DbConn>(
         .filter(forge_pull_requests::Column::Number.eq(number))
         .one(db)
         .await?;
-    Ok(row.and_then(|row| {
-        Some(HeadRepo {
-            owner: row.head_repo_owner?,
-            name: row.head_repo_name?,
-        })
-    }))
+    Ok(row.as_ref().and_then(row_head_repo))
+}
+
+pub(super) fn row_head_repo(row: &forge_pull_requests::Model) -> Option<HeadRepo> {
+    Some(HeadRepo {
+        owner: row.head_repo_owner.clone()?,
+        name: row.head_repo_name.clone()?,
+    })
 }
 
 /// 手で PR をタスクにリンクする（§8）。PR 行が無ければ `state = unknown` で作り、`source = manual` の行を
@@ -542,6 +608,25 @@ pub async fn set_role(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn head_is_in_repo_only_for_the_same_owner_and_name() {
+        let repo = ForgeRepo {
+            host: "github".into(),
+            host_url: "https://github.com".into(),
+            repo_owner: "acme".into(),
+            repo_name: "backend".into(),
+        };
+        let head = |owner: &str, name: &str| HeadRepo {
+            owner: owner.into(),
+            name: name.into(),
+        };
+        assert!(head_is_in_repo(Some(&head("acme", "backend")), &repo));
+        assert!(head_is_in_repo(Some(&head("Acme", "Backend")), &repo));
+        assert!(!head_is_in_repo(Some(&head("outsider", "backend")), &repo));
+        assert!(!head_is_in_repo(Some(&head("acme", "backend-fork")), &repo));
+        assert!(!head_is_in_repo(None, &repo));
+    }
 
     #[test]
     fn pull_request_role_prefers_the_override_then_closes_then_the_title_tail() {

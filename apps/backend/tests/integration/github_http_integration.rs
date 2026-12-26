@@ -3057,15 +3057,86 @@ async fn forgejo_project_scenarios(app: &mut TestApp) {
     );
     let first = find_integration(app, &empty).await.expect("connected");
 
-    // リポジトリを変える再接続は行を更新し、id（接続の世代）は変えない
+    // 同じリポジトリの選び直しは行を書き換え、id（接続の世代）は変えない
+    let token = reuse_token(app, &empty, source_row.id).await;
+    assert_eq!(
+        connect(app, &empty, &token, "repo-3").await.status(),
+        StatusCode::NO_CONTENT
+    );
+    let same = find_integration(app, &empty).await.expect("reselected");
+    assert_eq!(same.id, first.id);
+
+    // 別のリポジトリへの切り替えは行を作り直す。作成者と作成日時は前の行から引き継ぎ、
+    // 前のリポジトリの行は残し、Issue のリンクは消す
+    crate::common::insert_status(
+        &app.state.db,
+        Uuid::new_v4(),
+        empty.project_id,
+        "Todo",
+        "#111111",
+        0,
+        entity::project_statuses::StatusCategory::Todo,
+        true,
+        false,
+    )
+    .await
+    .expect("insert status");
+    let creator = app.insert_user(false, false).await;
+    let created_at: sea_orm::prelude::DateTimeWithTimeZone =
+        "2026-01-02T03:04:05Z".parse().expect("created_at");
+    forge_integrations::ActiveModel {
+        id: Set(first.id),
+        created_by: Set(creator.id),
+        created_at: Set(created_at),
+        ..Default::default()
+    }
+    .update(&app.state.db)
+    .await
+    .expect("rewrite creator");
+    let old = service::forge::integration::Integration::Github(first.clone());
+    let import = async |number: i32| {
+        service::github::sync::apply_issue(
+            &app.state.db,
+            &old,
+            &service::github::sync::IssueUpdate {
+                number,
+                content: service::github::sync::SyncedContent {
+                    title: format!("issue {number}"),
+                    body: String::new(),
+                    closed: false,
+                },
+                updated_at: chrono::Utc::now(),
+            },
+        )
+        .await
+        .expect("apply issue");
+        entity::github_issue_links::Entity::find()
+            .filter(entity::github_issue_links::Column::ProjectId.eq(empty.project_id))
+            .all(&app.state.db)
+            .await
+            .expect("query issue links")
+            .len()
+    };
+    assert_eq!(import(1).await, 1);
     let token = reuse_token(app, &empty, source_row.id).await;
     assert_eq!(
         connect(app, &empty, &token, "repo-2").await.status(),
         StatusCode::NO_CONTENT
     );
     let second = find_integration(app, &empty).await.expect("reconnected");
-    assert_eq!(second.id, first.id);
+    assert_ne!(second.id, first.id);
     assert_eq!(second.repo_name, "repo-2");
+    assert_eq!(second.created_by, creator.id);
+    assert_eq!(second.created_at, created_at);
+    // 切り替えの前に連携行を読んだ取り込みは、何も書かない（前のリンクも残っていない）
+    assert_eq!(import(2).await, 0);
+    let old_repository = entity::forge_repositories::Entity::find()
+        .filter(entity::forge_repositories::Column::ProjectId.eq(empty.project_id))
+        .filter(entity::forge_repositories::Column::Name.eq("repo-3"))
+        .one(&app.state.db)
+        .await
+        .expect("query repository");
+    assert!(old_repository.is_some());
 
     // インストールのトークンの書き戻しは GitHub の行だけに当たる
     let written = service::forge::integration::update_github(

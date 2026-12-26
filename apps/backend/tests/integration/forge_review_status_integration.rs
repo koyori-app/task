@@ -1,9 +1,16 @@
 //! TASK-611: レビュー可能な PR は実装対象のみを前方へ移す。古いイベント・再送・完了・言及は移さない。
 use crate::common::TestApp;
-use crate::forge_commit_links_integration::{insert_project, insert_status, insert_task, setup};
-use crate::forge_pull_request_links_integration::{deliver, github_mock, pr_payload, pr_row};
+use crate::forge_commit_links_integration::{
+    insert_project, insert_status, insert_task, job_state, setup,
+};
+use crate::forge_pull_request_links_integration::{
+    deliver, github_mock, links, pr_payload, pr_row,
+};
 use entity::{forge_pull_request_roles, project_statuses, task_activities, tasks};
-use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait,
+    PaginatorTrait, QueryFilter, Statement,
+};
 use uuid::Uuid;
 
 async fn review_status(
@@ -592,6 +599,737 @@ async fn ready_for_review_holding_task_rows_does_not_block_foreign_key_checks() 
     delivered.unwrap();
     assert_eq!(status(&app, low).await, review);
     assert_eq!(status(&app, high).await, review);
+    clear_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
+
+/// フォークの PR と head のリポジトリが分からない PR は、リンクだけを付けてステータスを動かさない（TASK-875）。
+#[tokio::test]
+#[serial_test::serial]
+async fn fork_pull_request_links_but_does_not_move_tasks() {
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let _mock = github_mock().await;
+    review_status(&app, fx.tp.project_id, "Progress", 1, false).await;
+    review_status(&app, fx.tp.project_id, "Review", 2, false).await;
+    let task = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
+    let body = format!("Closes {}-1", fx.key);
+    let fork = serde_json::json!({ "name": "backend", "owner": { "login": "outsider" } });
+    let mut linked = 0;
+    for (number, head_repo, draft) in [
+        (875, fork.clone(), false),
+        (876, fork, true),
+        // フォークが消えた PR
+        (877, serde_json::Value::Null, false),
+        (878, serde_json::Value::Null, true),
+    ] {
+        let mut event = pr_payload(
+            fx.installation_id,
+            "opened",
+            number,
+            "from a fork",
+            Some(&body),
+            "2026-12-01T10:00:00Z",
+        );
+        event["pull_request"]["head"]["repo"] = head_repo;
+        event["pull_request"]["draft"] = draft.into();
+        deliver(&app, &fx, &event).await.unwrap();
+        linked += 1;
+        assert_eq!(
+            links(&app, task).await,
+            vec![("body".to_owned(), true); linked],
+            "#{number} のリンクは付く"
+        );
+        assert_eq!(status(&app, task).await, fx.status_id, "#{number} opened");
+        event["action"] = "ready_for_review".into();
+        event["pull_request"]["draft"] = false.into();
+        event["pull_request"]["updated_at"] = "2026-12-01T10:00:01Z".into();
+        deliver(&app, &fx, &event).await.unwrap();
+        assert_eq!(
+            status(&app, task).await,
+            fx.status_id,
+            "#{number} ready_for_review"
+        );
+    }
+    clear_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
+
+/// 作者の権限の API の応答を差し替える（既定の `write` より優先する）。`login` は符号化した形で渡す
+async fn mount_permission(
+    server: &wiremock::MockServer,
+    login: &str,
+    response: wiremock::ResponseTemplate,
+) {
+    use wiremock::matchers::{method, path};
+    wiremock::Mock::given(method("GET"))
+        .and(path(format!(
+            "/repos/acme/backend/collaborators/{login}/permission"
+        )))
+        .respond_with(response)
+        .mount(server)
+        .await;
+}
+
+async fn permission_requests(server: &wiremock::MockServer) -> Vec<String> {
+    server
+        .received_requests()
+        .await
+        .expect("requests")
+        .iter()
+        .map(|request| request.url.path().to_owned())
+        .filter(|path| path.ends_with("/permission"))
+        .collect()
+}
+
+/// 同じリポジトリの PR でも、作者に write 権限が無い・聞けないときは、リンクだけを付けて動かさない（TASK-875）。
+#[tokio::test]
+#[serial_test::serial]
+async fn author_without_write_permission_links_but_does_not_move_tasks() {
+    use wiremock::ResponseTemplate;
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let mock = github_mock().await;
+    let progress = review_status(&app, fx.tp.project_id, "Progress", 1, false).await;
+    review_status(&app, fx.tp.project_id, "Review", 2, false).await;
+    let task = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
+    let body = format!("Closes {}-1", fx.key);
+    let read = ResponseTemplate::new(200)
+        .set_body_json(serde_json::json!({ "permission": "read", "role_name": "triage" }));
+    mount_permission(&mock, "reader", read).await;
+    mount_permission(&mock, "dependabot%5Bbot%5D", ResponseTemplate::new(404)).await;
+    mount_permission(&mock, "hidden", ResponseTemplate::new(403)).await;
+    let mut asked = Vec::new();
+    for (number, login, encoded) in [
+        (880, "reader", "reader"),
+        (881, "dependabot[bot]", "dependabot%5Bbot%5D"),
+        (882, "hidden", "hidden"),
+    ] {
+        let mut event = pr_payload(
+            fx.installation_id,
+            "opened",
+            number,
+            "existing branches",
+            Some(&body),
+            "2026-12-01T10:00:00Z",
+        );
+        event["pull_request"]["draft"] = false.into();
+        event["pull_request"]["user"]["login"] = login.into();
+        deliver(&app, &fx, &event).await.unwrap();
+        asked.push(format!(
+            "/repos/acme/backend/collaborators/{encoded}/permission"
+        ));
+        assert_eq!(links(&app, task).await.len(), asked.len(), "{login}");
+        assert_eq!(status(&app, task).await, fx.status_id, "{login}");
+        assert_eq!(permission_requests(&mock).await, asked, "{login}");
+    }
+    // 動かす場面でないイベントと、フォークの PR では権限を聞かない
+    let mut edited = pr_payload(
+        fx.installation_id,
+        "edited",
+        880,
+        "existing branches",
+        Some(&body),
+        "2026-12-01T10:00:01Z",
+    );
+    edited["pull_request"]["draft"] = false.into();
+    deliver(&app, &fx, &edited).await.unwrap();
+    let mut fork = pr_payload(
+        fx.installation_id,
+        "opened",
+        883,
+        "from a fork",
+        Some(&body),
+        "2026-12-01T10:00:00Z",
+    );
+    fork["pull_request"]["draft"] = false.into();
+    fork["pull_request"]["head"]["repo"]["owner"]["login"] = "outsider".into();
+    deliver(&app, &fx, &fork).await.unwrap();
+    assert_eq!(permission_requests(&mock).await, asked);
+    assert_eq!(status(&app, task).await, fx.status_id);
+    // 対照: write の作者の PR は動かす
+    let mut trusted = pr_payload(
+        fx.installation_id,
+        "opened",
+        884,
+        "trusted",
+        Some(&body),
+        "2026-12-01T10:00:00Z",
+    );
+    trusted["pull_request"]["draft"] = true.into();
+    deliver(&app, &fx, &trusted).await.unwrap();
+    assert_eq!(status(&app, task).await, progress);
+    clear_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
+
+/// この PR の webhook のジョブ（ペイロード, 実行までの秒数）。積み直した回数の昇順。
+/// 欄の有無も見るので、型にせず JSON のまま返す。
+async fn queued(app: &TestApp, project_id: Uuid, number: i32) -> Vec<(serde_json::Value, f64)> {
+    let mut jobs: Vec<(serde_json::Value, f64)> = app
+        .state
+        .db
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT convert_from(job, 'UTF8') AS job, \
+                    EXTRACT(EPOCH FROM run_at - now())::float8 AS wait \
+             FROM apalis.jobs WHERE job_type = $1 AND convert_from(job, 'UTF8') LIKE $2",
+            [
+                job::github_webhook::QUEUE_NAME.into(),
+                format!("%{project_id}%").into(),
+            ],
+        ))
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| {
+            let job: String = row.try_get("", "job").unwrap();
+            (
+                serde_json::from_str(&job).unwrap(),
+                row.try_get("", "wait").unwrap(),
+            )
+        })
+        .filter(|(job, _): &(serde_json::Value, f64)| job["forge_event"]["number"] == number)
+        .collect();
+    jobs.sort_by_key(|(job, _)| job["host_retry"].as_u64());
+    jobs
+}
+
+/// ジョブをワーカーと同じ関数で処理する。
+async fn process(
+    app: &TestApp,
+    job: &serde_json::Value,
+) -> Result<(), apalis::prelude::BoxDynError> {
+    job::github_webhook::process(
+        serde_json::from_value(job.clone()).unwrap(),
+        apalis::prelude::Data::new(job_state(app)),
+    )
+    .await
+}
+
+async fn pull_request_count(app: &TestApp, project_id: Uuid, number: i32) -> u64 {
+    entity::forge_pull_requests::Entity::find()
+        .filter(entity::forge_pull_requests::Column::ProjectId.eq(project_id))
+        .filter(entity::forge_pull_requests::Column::Number.eq(number))
+        .count(&app.state.db)
+        .await
+        .unwrap()
+}
+
+/// `KEY-1` をクローズする、ドラフトでない PR の `opened`
+fn ready_pull_request(
+    fx: &crate::forge_commit_links_integration::Fixture,
+    number: i32,
+) -> serde_json::Value {
+    let mut event = pr_payload(
+        fx.installation_id,
+        "opened",
+        number,
+        "feat",
+        Some(&format!("Closes {}-1", fx.key)),
+        "2026-12-01T10:00:00Z",
+    );
+    event["pull_request"]["draft"] = false.into();
+    event
+}
+
+/// 権限の API が一時的に答えないときは、何も書かずに同じジョブを遅らせて積み直し、
+/// 答えが取れたときに最初の観測として動かす（TASK-875）。
+#[tokio::test]
+#[serial_test::serial]
+async fn temporary_permission_failure_keeps_the_first_observation_for_the_retry() {
+    use wiremock::ResponseTemplate;
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let mock = github_mock().await;
+    let review = review_status(&app, fx.tp.project_id, "Review", 2, false).await;
+    let limited = ResponseTemplate::new(403).insert_header("x-ratelimit-remaining", "0");
+    // 二次レート制限は、ヘッダーに印を付けず本文だけで知らせることがある
+    let secondary = ResponseTemplate::new(403)
+        .insert_header("x-ratelimit-remaining", "4000")
+        .set_body_json(serde_json::json!({
+            "message": "You have exceeded a secondary rate limit. Please wait a few minutes before you try again."
+        }));
+    let retry_after = ResponseTemplate::new(403).insert_header("retry-after", "600");
+    for (seq, failure, wait) in [
+        (1, ResponseTemplate::new(503), 60.0),
+        (2, limited, 60.0),
+        (3, secondary, 60.0),
+        (4, retry_after, 600.0),
+    ] {
+        let number = 884 + seq;
+        let task = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, seq).await;
+        let mut event = ready_pull_request(&fx, number);
+        event["pull_request"]["body"] = format!("Closes {}-{seq}", fx.key).into();
+        mount_permission(&mock, "yupix", failure).await;
+        deliver(&app, &fx, &event)
+            .await
+            .unwrap_or_else(|e| panic!("#{number}: {e}"));
+        assert_eq!(
+            pull_request_count(&app, fx.tp.project_id, number).await,
+            0,
+            "#{number} は PR 行を残さない"
+        );
+        assert!(links(&app, task).await.is_empty());
+        assert_eq!(status(&app, task).await, fx.status_id);
+
+        // 積んだ後に落ちて同じ試行が 2 度走っても、続きは 1 つで、待つ時刻より早くホストに聞かない
+        let original = queued(&app, fx.tp.project_id, number).await[0].0.clone();
+        let asked = mock.received_requests().await.unwrap().len();
+        process(&app, &original).await.unwrap();
+        assert_eq!(
+            mock.received_requests().await.unwrap().len(),
+            asked,
+            "#{number}"
+        );
+        let jobs = queued(&app, fx.tp.project_id, number).await;
+        assert_eq!(jobs.len(), 2, "#{number}");
+        let (deferred, waits) = &jobs[1];
+        assert_eq!(deferred["host_retry"], 1);
+        assert!(
+            (wait - 30.0..wait + 5.0).contains(waits),
+            "#{number}: {waits}"
+        );
+
+        mock.reset().await;
+        crate::forge_pull_request_links_integration::mount_github_defaults(&mock).await;
+        process(&app, deferred).await.unwrap();
+        assert_eq!(status(&app, task).await, review, "#{number}");
+    }
+    clear_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
+
+/// 積み直しは 6 回まで。使い切ったら、PR 行とリンクを確定して動かさない。
+/// 配信 ID の無いジョブも積み直す（TASK-875）。
+#[tokio::test]
+#[serial_test::serial]
+async fn exhausted_permission_retries_link_without_moving_tasks() {
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let mock = github_mock().await;
+    review_status(&app, fx.tp.project_id, "Review", 2, false).await;
+    let task = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
+    mount_permission(&mock, "yupix", wiremock::ResponseTemplate::new(503)).await;
+    deliver(&app, &fx, &ready_pull_request(&fx, 890))
+        .await
+        .unwrap();
+    let mut job = queued(&app, fx.tp.project_id, 890).await[0].0.clone();
+    assert_eq!(queued(&app, fx.tp.project_id, 890).await.len(), 2);
+
+    job["host_retry"] = 5.into();
+    process(&app, &job).await.unwrap();
+    let jobs = queued(&app, fx.tp.project_id, 890).await;
+    assert_eq!(jobs.len(), 3);
+    assert_eq!(jobs[2].0["host_retry"], 6);
+    assert!((1890.0..1925.0).contains(&jobs[2].1), "{}", jobs[2].1);
+    assert_eq!(pull_request_count(&app, fx.tp.project_id, 890).await, 0);
+
+    process(&app, &jobs[2].0).await.unwrap();
+    assert_eq!(queued(&app, fx.tp.project_id, 890).await.len(), 3);
+    assert_eq!(pull_request_count(&app, fx.tp.project_id, 890).await, 1);
+    assert_eq!(links(&app, task).await, [("body".to_owned(), true)]);
+    assert_eq!(status(&app, task).await, fx.status_id);
+
+    job["host_retry"] = 0.into();
+    job["delivery_id"] = serde_json::Value::Null;
+    job["forge_event"]["number"] = 891.into();
+    process(&app, &job).await.unwrap();
+    let jobs = queued(&app, fx.tp.project_id, 891).await;
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].0["host_retry"], 1);
+    clear_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
+
+/// 権限を聞く前の設定の失敗はホストの失敗ではないので、積み直しも、使い切りの確定もしない（TASK-875）。
+#[tokio::test]
+#[serial_test::serial]
+async fn a_settings_failure_is_neither_deferred_nor_settled() {
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let mock = github_mock().await;
+    let review = review_status(&app, fx.tp.project_id, "Review", 2, false).await;
+    let task = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
+    mount_permission(&mock, "yupix", wiremock::ResponseTemplate::new(503)).await;
+    deliver(&app, &fx, &ready_pull_request(&fx, 894))
+        .await
+        .unwrap();
+    let mut job = queued(&app, fx.tp.project_id, 894).await[1].0.clone();
+    mock.reset().await;
+    crate::forge_pull_request_links_integration::mount_github_defaults(&mock).await;
+
+    for host_retry in [1, 6] {
+        job["host_retry"] = host_retry.into();
+        let mut state = job_state(&app);
+        state
+            .settings
+            .github_app
+            .as_mut()
+            .unwrap()
+            .github_app_private_key = "broken".into();
+        job::github_webhook::process(
+            serde_json::from_value(job.clone()).unwrap(),
+            apalis::prelude::Data::new(state),
+        )
+        .await
+        .expect_err("the queue retries the job");
+        assert_eq!(queued(&app, fx.tp.project_id, 894).await.len(), 2);
+        assert_eq!(pull_request_count(&app, fx.tp.project_id, 894).await, 0);
+    }
+    // 設定が直れば、最初の観測として動かす
+    process(&app, &job).await.unwrap();
+    assert_eq!(status(&app, task).await, review);
+    clear_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
+
+/// 待っている間に次のイベントが先に動かしたら、遅れて走る元のジョブは二度動かさない（TASK-875）。
+#[tokio::test]
+#[serial_test::serial]
+async fn a_later_event_moves_the_task_once_while_the_first_one_waits() {
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let mock = github_mock().await;
+    let review = review_status(&app, fx.tp.project_id, "Review", 2, false).await;
+    let task = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
+    mount_permission(&mock, "yupix", wiremock::ResponseTemplate::new(503)).await;
+    let mut event = ready_pull_request(&fx, 892);
+    deliver(&app, &fx, &event).await.unwrap();
+    let deferred = queued(&app, fx.tp.project_id, 892).await[1].0.clone();
+
+    mock.reset().await;
+    crate::forge_pull_request_links_integration::mount_github_defaults(&mock).await;
+    event["action"] = "synchronize".into();
+    event["pull_request"]["updated_at"] = "2026-12-01T10:00:30Z".into();
+    deliver(&app, &fx, &event).await.unwrap();
+    assert_eq!(status(&app, task).await, review);
+    process(&app, &deferred).await.unwrap();
+    assert_eq!(status(&app, task).await, review);
+    let moves = task_activities::Entity::find()
+        .filter(task_activities::Column::TaskId.eq(task))
+        .filter(task_activities::Column::EventType.eq("status_changed"))
+        .count(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(moves, 1);
+    clear_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
+
+/// 連携先を選び直す（設定画面の接続と同じ処理）。
+async fn connect_repository(
+    app: &TestApp,
+    fx: &crate::forge_commit_links_integration::Fixture,
+    repo_name: &str,
+) {
+    service::github::connection::upsert(
+        &app.state.db,
+        &app.state.http_client,
+        app.state.settings.github_app.as_ref().unwrap(),
+        fx.tp.project_id,
+        fx.owner_id,
+        fx.installation_id,
+        "acme",
+        repo_name,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+}
+
+/// 待っている間に連携先のリポジトリを切り替えたか、連携を解除して繋ぎ直したら、何も書かない。
+/// 切り替えて元のリポジトリへ戻しても同じ（TASK-875）。
+#[tokio::test]
+#[serial_test::serial]
+async fn a_deferred_job_of_a_replaced_github_integration_writes_nothing() {
+    use service::forge::integration::find_github_for_project;
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let mock = github_mock().await;
+    review_status(&app, fx.tp.project_id, "Review", 2, false).await;
+    let task = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
+    mount_permission(&mock, "yupix", wiremock::ResponseTemplate::new(503)).await;
+    deliver(&app, &fx, &ready_pull_request(&fx, 893))
+        .await
+        .unwrap();
+    let deferred = queued(&app, fx.tp.project_id, 893).await[1].0.clone();
+    mock.reset().await;
+    crate::forge_pull_request_links_integration::mount_github_defaults(&mock).await;
+
+    let writes_nothing = async |after: &str| {
+        process(&app, &deferred).await.unwrap();
+        assert_eq!(
+            pull_request_count(&app, fx.tp.project_id, 893).await,
+            0,
+            "{after}"
+        );
+        assert!(links(&app, task).await.is_empty(), "{after}");
+        assert_eq!(status(&app, task).await, fx.status_id, "{after}");
+    };
+    connect_repository(&app, &fx, "another").await;
+    writes_nothing("A→B").await;
+    connect_repository(&app, &fx, "backend").await;
+    writes_nothing("A→B→A").await;
+
+    let db = &app.state.db;
+    let row = find_github_for_project(db, fx.tp.project_id)
+        .await
+        .unwrap()
+        .unwrap();
+    service::forge::integration::delete(db, row.id)
+        .await
+        .unwrap();
+    writes_nothing("解除").await;
+    connect_repository(&app, &fx, "backend").await;
+    writes_nothing("繋ぎ直し").await;
+
+    // 対照: 今の連携行のジョブなら書く
+    let again = find_github_for_project(db, fx.tp.project_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut current = deferred.clone();
+    current["integration_id"] = again.id.to_string().into();
+    process(&app, &current).await.unwrap();
+    assert_eq!(pull_request_count(&app, fx.tp.project_id, 893).await, 1);
+    clear_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
+
+/// 積み直していない PR のジョブも、積まれた後に連携先が切り替わっていれば、元のリポジトリへ
+/// 戻した後でも何も書かない（TASK-875）。
+#[tokio::test]
+#[serial_test::serial]
+async fn a_queued_job_of_a_switched_github_integration_writes_nothing() {
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let _mock = github_mock().await;
+    review_status(&app, fx.tp.project_id, "Review", 2, false).await;
+    let task = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
+    // 受信口を通して積むだけで、まだ処理しない
+    let delivery = Uuid::new_v4().to_string();
+    let event = ready_pull_request(&fx, 895);
+    assert_eq!(
+        crate::forge_pull_request_links_integration::post_event(&app, &delivery, &event).await,
+        200
+    );
+    let job = queued(&app, fx.tp.project_id, 895).await[0].0.clone();
+    assert!(job["host_retry"].as_u64().unwrap_or(0) == 0);
+
+    connect_repository(&app, &fx, "another").await;
+    connect_repository(&app, &fx, "backend").await;
+    process(&app, &job).await.unwrap();
+    assert_eq!(pull_request_count(&app, fx.tp.project_id, 895).await, 0);
+    assert!(links(&app, task).await.is_empty());
+    assert_eq!(status(&app, task).await, fx.status_id);
+    clear_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
+
+/// 切り替えで行の `id` を変えなかった旧版で連携先が変わっていても、前のリポジトリの PR のジョブは
+/// 何も書かない。受信口が積む今のリポジトリのジョブは書く（TASK-875）。
+#[tokio::test]
+#[serial_test::serial]
+async fn a_queued_job_of_a_github_integration_rewritten_in_place_writes_nothing() {
+    use service::forge::integration::{find_github_for_project, update_github};
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let _mock = github_mock().await;
+    let review = review_status(&app, fx.tp.project_id, "Review", 2, false).await;
+    let task = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
+    let event = ready_pull_request(&fx, 897);
+    let post = async |event: &serde_json::Value| {
+        let delivery = Uuid::new_v4().to_string();
+        assert_eq!(
+            crate::forge_pull_request_links_integration::post_event(&app, &delivery, event).await,
+            200
+        );
+    };
+    post(&event).await;
+    let job = queued(&app, fx.tp.project_id, 897).await[0].0.clone();
+
+    // 旧版の切り替えと同じく、id を保ったまま行を書き換える
+    let row = find_github_for_project(&app.state.db, fx.tp.project_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let rewrite = async |owner: &str, name: &str| {
+        update_github(
+            &app.state.db,
+            row.id,
+            row.project_id,
+            row.installation_id,
+            owner,
+            name,
+            row.access_token_enc.clone(),
+            row.token_expires_at,
+        )
+        .await
+        .unwrap();
+    };
+    // name だけ・owner だけの違いも見分ける
+    for (owner, name) in [("acme", "another"), ("other", "backend")] {
+        rewrite(owner, name).await;
+        process(&app, &job).await.unwrap();
+        assert_eq!(pull_request_count(&app, fx.tp.project_id, 897).await, 0);
+        assert!(links(&app, task).await.is_empty());
+        assert_eq!(status(&app, task).await, fx.status_id);
+    }
+
+    // 対照: 受信口を通った今のリポジトリのジョブは落ちない
+    rewrite("acme", "backend").await;
+    post(&ready_pull_request(&fx, 898)).await;
+    let job = queued(&app, fx.tp.project_id, 898).await[0].0.clone();
+    assert_eq!(job["integration_id"], row.id.to_string());
+    process(&app, &job).await.unwrap();
+    assert_eq!(pull_request_count(&app, fx.tp.project_id, 898).await, 1);
+    assert_eq!(status(&app, task).await, review);
+    clear_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
+
+/// 対照: 待っている間に同じリポジトリを選び直しただけなら、続きのジョブは書いて動かす（TASK-875）。
+#[tokio::test]
+#[serial_test::serial]
+async fn a_deferred_job_survives_reselecting_the_same_repository() {
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let mock = github_mock().await;
+    let review = review_status(&app, fx.tp.project_id, "Review", 2, false).await;
+    let task = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
+    mount_permission(&mock, "yupix", wiremock::ResponseTemplate::new(503)).await;
+    deliver(&app, &fx, &ready_pull_request(&fx, 896))
+        .await
+        .unwrap();
+    let deferred = queued(&app, fx.tp.project_id, 896).await[1].0.clone();
+    mock.reset().await;
+    crate::forge_pull_request_links_integration::mount_github_defaults(&mock).await;
+
+    connect_repository(&app, &fx, "backend").await;
+    process(&app, &deferred).await.unwrap();
+    assert_eq!(pull_request_count(&app, fx.tp.project_id, 896).await, 1);
+    assert_eq!(status(&app, task).await, review);
+    clear_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
+
+/// インストールのトークンの取得の応答を差し替える（既定より優先する）。
+async fn mount_token_failure(server: &wiremock::MockServer, response: wiremock::ResponseTemplate) {
+    use wiremock::matchers::{method, path_regex};
+    wiremock::Mock::given(method("POST"))
+        .and(path_regex(r"^/app/installations/\d+/access_tokens$"))
+        .respond_with(response)
+        .with_priority(1)
+        .mount(server)
+        .await;
+}
+
+/// トークンの取得が一時的に答えないときも、GitHub が示した時間まで聞き直さない（TASK-875）。
+#[tokio::test]
+#[serial_test::serial]
+async fn a_token_failure_defers_the_job_for_the_wait_github_asked_for() {
+    use wiremock::ResponseTemplate;
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let mock = github_mock().await;
+    review_status(&app, fx.tp.project_id, "Review", 2, false).await;
+    let secondary = ResponseTemplate::new(403).set_body_json(serde_json::json!({
+        "message": "You have exceeded a secondary rate limit."
+    }));
+    let limited = |secs: &str| ResponseTemplate::new(429).insert_header("retry-after", secs);
+    for (number, failure, wait) in [
+        (900, limited("600"), 601.0),
+        // 表の 60 秒の方が長い
+        (901, limited("59"), 61.0),
+        (902, secondary, 61.0),
+        (903, ResponseTemplate::new(503), 61.0),
+    ] {
+        mock.reset().await;
+        crate::forge_pull_request_links_integration::mount_github_defaults(&mock).await;
+        mount_token_failure(&mock, failure).await;
+        deliver(&app, &fx, &ready_pull_request(&fx, number))
+            .await
+            .unwrap_or_else(|e| panic!("#{number}: {e}"));
+        let jobs = queued(&app, fx.tp.project_id, number).await;
+        assert_eq!(jobs.len(), 2, "#{number}");
+        assert!(
+            (wait - 30.0..wait + 5.0).contains(&jobs[1].1),
+            "#{number}: {}",
+            jobs[1].1
+        );
+        assert_eq!(
+            pull_request_count(&app, fx.tp.project_id, number).await,
+            0,
+            "#{number}"
+        );
+    }
+    clear_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
+
+/// インストールが無い・止められているなら、待たずにリンクだけを付けて確定する（TASK-875）。
+#[tokio::test]
+#[serial_test::serial]
+async fn a_missing_installation_links_without_waiting_or_moving_tasks() {
+    use wiremock::ResponseTemplate;
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let mock = github_mock().await;
+    review_status(&app, fx.tp.project_id, "Review", 2, false).await;
+    let task = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
+    for (seq, code) in [404, 410, 403].into_iter().enumerate() {
+        let number = 910 + seq as i32;
+        mock.reset().await;
+        mount_token_failure(&mock, ResponseTemplate::new(code)).await;
+        // `opened` は続けてコミット一覧を引き、そこでもトークンが要る。ここでは権限の扱いだけを見る
+        let mut event = ready_pull_request(&fx, number);
+        event["action"] = "ready_for_review".into();
+        deliver(&app, &fx, &event)
+            .await
+            .unwrap_or_else(|e| panic!("{code}: {e}"));
+        assert_eq!(
+            queued(&app, fx.tp.project_id, number).await.len(),
+            1,
+            "{code}"
+        );
+        assert_eq!(links(&app, task).await.len(), seq + 1, "{code}");
+        assert_eq!(status(&app, task).await, fx.status_id, "{code}");
+    }
+
+    // `opened` は PR 行とリンクを確定した後、コミット一覧のトークンも取れずに失敗する。
+    // キューが同じジョブをもう一度走らせても、結果は変わらない
+    mock.reset().await;
+    mount_token_failure(&mock, ResponseTemplate::new(404)).await;
+    deliver(&app, &fx, &ready_pull_request(&fx, 913))
+        .await
+        .expect_err("the commit list needs the token too");
+    let job = queued(&app, fx.tp.project_id, 913).await[0].0.clone();
+    process(&app, &job)
+        .await
+        .expect_err("the retry needs the token too");
+    assert_eq!(queued(&app, fx.tp.project_id, 913).await.len(), 1);
+    assert_eq!(pull_request_count(&app, fx.tp.project_id, 913).await, 1);
+    assert_eq!(links(&app, task).await.len(), 4);
+    assert_eq!(status(&app, task).await, fx.status_id);
+    clear_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
+
+/// App の ID や鍵の食い違い（401）は設定の失敗なので、積み直しも確定もしない（TASK-875）。
+#[tokio::test]
+#[serial_test::serial]
+async fn an_unauthorized_app_is_neither_deferred_nor_settled() {
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let mock = github_mock().await;
+    review_status(&app, fx.tp.project_id, "Review", 2, false).await;
+    mount_token_failure(&mock, wiremock::ResponseTemplate::new(401)).await;
+    deliver(&app, &fx, &ready_pull_request(&fx, 920))
+        .await
+        .expect_err("the queue retries the job");
+    assert_eq!(queued(&app, fx.tp.project_id, 920).await.len(), 1);
+    assert_eq!(pull_request_count(&app, fx.tp.project_id, 920).await, 0);
     clear_mock();
     app.cleanup_user(fx.owner_id).await;
 }

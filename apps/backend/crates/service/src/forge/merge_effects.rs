@@ -73,8 +73,11 @@ pub async fn apply_merge_effects(
 
     let mut targets = Vec::new();
     for text in [&event.title, &event.body, &event.head_branch] {
-        for target in task_refs::resolve(&txn, project.tenant_id, &task_refs::extract(text)).await?
-        {
+        let refs = task_refs::extract_from_host(
+            text,
+            &format_args!("{}/{}#{number} merge", repo.repo_owner, repo.repo_name),
+        );
+        for target in task_refs::resolve(&txn, project.tenant_id, &refs).await? {
             targets.push((target.task_id, target.closes));
         }
     }

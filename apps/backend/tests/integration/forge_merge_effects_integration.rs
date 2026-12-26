@@ -1085,3 +1085,46 @@ async fn merge_holding_task_rows_does_not_block_foreign_key_checks() {
     forget_github_mock();
     app.cleanup_user(fx.owner_id).await;
 }
+
+/// マージ時の完了にもリンクと同じ上限がかかり、51 件目の参照は完了しない（TASK-875）。
+// serial: GITHUB_API_BASE_URL を差し替えるため、他の GitHub テストと並列に走らせない。
+#[serial_test::serial]
+#[tokio::test]
+async fn merge_completion_stops_at_the_reference_limit() {
+    let _mock_server = github_mock().await;
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let (done, _) = insert_done_statuses(&app, fx.tp.project_id).await;
+    let mut tasks = Vec::new();
+    for seq in 1..=51 {
+        tasks.push(insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, seq).await);
+    }
+    let body: String = (1..=51)
+        .map(|seq| format!("Closes {}-{seq}\n", fx.key))
+        .collect();
+    let closed = merged(
+        pr_payload(
+            fx.installation_id,
+            "closed",
+            875,
+            "feat",
+            Some(&body),
+            "2026-10-01T00:10:00Z",
+        ),
+        "2026-10-01T00:10:00Z",
+    );
+    deliver(&app, &fx, &closed).await.expect("closed merged");
+
+    for (index, task) in tasks.iter().enumerate() {
+        let expected = if index < 50 { done } else { fx.status_id };
+        assert_eq!(
+            task_row(&app, *task).await.status_id,
+            expected,
+            "{} 件目",
+            index + 1
+        );
+    }
+
+    forget_github_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
