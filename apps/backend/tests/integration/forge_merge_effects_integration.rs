@@ -1059,8 +1059,9 @@ async fn merge_holding_task_rows_does_not_block_foreign_key_checks() {
     deliver_opened(&app, &fx, 84, &body).await;
 
     let (holder, pid) = hold(&app, "SELECT id FROM tasks WHERE id = $1 FOR UPDATE", high).await;
-    let (merged_ok, (key_share, no_key_update)) =
-        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+    let (merged_ok, (key_share, no_key_update)) = tokio::time::timeout(
+        crate::task_update_concurrency_integration::FINISH_TIMEOUT,
+        async {
             tokio::join!(deliver_merge(&app, &fx, 84, &body), async {
                 crate::task_update_concurrency_integration::wait_blocked(&app, pid, 1).await;
                 let probes = (
@@ -1070,9 +1071,10 @@ async fn merge_holding_task_rows_does_not_block_foreign_key_checks() {
                 holder.commit().await.expect("release");
                 probes
             })
-        })
-        .await
-        .expect("merge finishes");
+        },
+    )
+    .await
+    .expect("merge finishes");
     assert!(key_share, "外部キーの検査はマージが持つ行を待たない");
     assert!(!no_key_update, "書き込みどうしは直列のまま");
     assert!(merged_ok);
