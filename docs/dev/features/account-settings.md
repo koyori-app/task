@@ -87,7 +87,7 @@ sidebar:
 | `PATCH /v1/auth/me` で `clear_avatar_url: true`、または `avatar_url` を別の URL に変更 | 直前の `avatar_storage_key`。列は `NULL` に戻す |
 | 管理者による利用者の削除（`DELETE /v1/admin/users/{id}`） | 対象の利用者の `avatar_storage_key` |
 
-アバター以外の項目だけを変える `PATCH` では消さない。
+アバター以外の項目だけを変える `PATCH` では消さない。管理者による利用者の削除だけは、消すのに失敗したら `500` を返し、キーを削除待ちの表（`retired_storage_keys`）に残す（[利用者の強制削除](/dev/features/admin)）。削除した利用者の画像が公開されたまま残らないよう、やり直しで消し直せるようにするため。
 
 ### アクセストークン
 

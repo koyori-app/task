@@ -185,9 +185,6 @@ pub async fn delete_user(
     client_ip: ClientIp,
 ) -> Result<StatusCode, AppError> {
     let user = service::admin_users::delete_user(&state.db, admin.user_id, id).await?;
-    if let Some(key) = &user.avatar_storage_key {
-        service::avatar::delete_avatar_object(state.storage.as_ref(), key).await;
-    }
 
     record_audit(
         &state.db,
@@ -201,6 +198,8 @@ pub async fn delete_user(
         &client_ip,
     )
     .await?;
+    // 削除は確定済み。画像を消せなければ 500 を返し、強制削除をやり直せば削除待ちのキーを消し直す
+    service::admin_users::purge_deleted_avatars(&state.db, state.storage.as_ref(), id).await?;
 
     Ok(StatusCode::NO_CONTENT)
 }

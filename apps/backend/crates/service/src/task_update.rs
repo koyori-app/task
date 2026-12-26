@@ -22,7 +22,7 @@ use crate::custom_fields::{ensure_required_custom_fields, upsert_task_custom_fie
 use crate::events::task::{TaskEvent, TaskEventContext, dispatch, dispatch_label_diff};
 use crate::task_activities::{extract_mentions, priority_label, status_name, task_label_entries};
 use crate::task_types;
-use crate::user_guard::{lock_user_ref, lock_user_refs};
+use crate::user_guard::lock_user_refs;
 
 async fn record_task_field_activities<C: ConnectionTrait>(
     db: &C,
@@ -212,14 +212,23 @@ async fn update_task_once(
         notify: true,
     };
 
-    // 担当に書かれた利用者の行は、タスク行より先に取る（強制削除の「利用者の行 → タスク行」と同じ向き）
-    let assignee_ids: Vec<Uuid> = payload
+    // 担当に書かれた利用者と操作者の行は、タスク行より先に取る（強制削除の「利用者の行 → タスク行」と同じ向き）。
+    // 操作者は活動の記録の外部キーの検査でも取るので、後に回すと自分の作ったタスクの更新が強制削除と互いを待つ
+    let user_ids: Vec<Uuid> = payload
         .assignees
         .iter()
         .flatten()
         .map(|a| a.user_id)
+        .chain([actor_id])
         .collect();
-    let locked_users = lock_user_refs(&txn, &assignee_ids).await?;
+    let locked_users = lock_user_refs(&txn, &user_ids).await?;
+    // 認証の後に停止・強制削除された操作者には書かせない（作成の `ensure_active_actor` と同じ判定）
+    if locked_users
+        .get(&actor_id)
+        .is_none_or(|actor| actor.is_suspended)
+    {
+        return Err(AppError::Forbidden);
+    }
 
     // 付ける種別・マイルストーンの行はタスク行より先に `FOR KEY SHARE` で取る（削除の「消す行 → タスク行」と
     // 同じ向き。service::task_types の方針）。親を変える SERIALIZABLE の更新では、待った後に 40001 になり、
@@ -605,11 +614,22 @@ pub async fn bulk_update_one(
         // 一括更新は通知しない（docs/dev/features/tasks/7.extensions.md）
         notify: false,
     };
-    // 担当に足す利用者の行は、タスク行より先に取る（強制削除の「利用者の行 → タスク行」と同じ向き）
-    let assignee = match update.assignee_id {
-        Some(id) => lock_user_ref(&txn, id).await?,
-        None => None,
-    };
+    // 担当に足す利用者と操作者の行は、タスク行より先に取る（強制削除の「利用者の行 → タスク行」と同じ向き）
+    let mut locked_users = lock_user_refs(
+        &txn,
+        &[update.assignee_id, Some(user_id)]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>(),
+    )
+    .await?;
+    if locked_users
+        .get(&user_id)
+        .is_none_or(|actor| actor.is_suspended)
+    {
+        return Err(AppError::Forbidden);
+    }
+    let assignee = update.assignee_id.and_then(|id| locked_users.remove(&id));
     // スプリント行はタスク行より先に取る（スプリントの完了・割り当てと同じ向き）。外部キーの検査と同じ強さで、
     // 完了済みのスプリントへの割り当ても今と同じく通す
     if !update.clear_sprint_id

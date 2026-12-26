@@ -15,11 +15,16 @@
 //! ロックは、`users` を書くなら [`lock_user`]、参照する行を足すだけなら外部キーの検査と同じ強さの
 //! [`lock_user_ref`]・[`lock_user_refs`]。どれも、掃除する集合の表（`tasks`・`task_assignees` など）の
 //! 既存の行を取る前に呼ぶ。強制削除は利用者の行 → それらの行の順に取るので、外部キーの検査と同じ位置
-//! （タスクの行の後）で取ると互いを待つ。外部キーの検査そのものが取るロック（記録の操作者・通知の宛先）は、
-//! この決まりの対象ではない。
+//! （タスクの行の後）で取ると互いを待つ。
+//!
+//! 活動の記録が参照する操作者の行も、外部キーの検査が `KEY SHARE` で取る。対象の利用者が自分の作った
+//! タスクを更新すると、その検査はタスクの行の後に来て、強制削除と互いを待つ。そこで、タスクの行を取って
+//! 操作者を記録する経路は、最初に [`ensure_active_actor`]（または操作者を混ぜた [`lock_user_refs`]）で
+//! 操作者の行を取る。通知の宛先の行は、まだこの決まりの対象ではない。
 
 use std::collections::HashMap;
 
+use common::error::AppError;
 use entity::users;
 use sea_orm::prelude::Uuid;
 use sea_orm::sea_query::LockType;
@@ -65,4 +70,18 @@ pub(crate) async fn lock_user_refs<C: ConnectionTrait>(
         .all(txn)
         .await?;
     Ok(rows.into_iter().map(|user| (user.id, user)).collect())
+}
+
+/// 本人として認証した操作者の行を [`lock_user_ref`] で取り、停止中（強制削除した行も停止中）なら拒否する。
+pub(crate) async fn ensure_active_actor<C: ConnectionTrait>(
+    txn: &C,
+    actor_id: Uuid,
+) -> Result<(), AppError> {
+    let actor = lock_user_ref(txn, actor_id)
+        .await?
+        .ok_or(AppError::Forbidden)?;
+    if actor.is_suspended {
+        return Err(AppError::Forbidden);
+    }
+    Ok(())
 }

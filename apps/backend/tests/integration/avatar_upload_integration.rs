@@ -13,7 +13,7 @@ use axum::http::{StatusCode, header};
 use entity::scopes::Scope;
 use entity::{audit_logs, users};
 use reqwest::multipart::{Form, Part};
-use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, QueryFilter, Statement};
 
 const PNG_HEADER: &[u8] = b"\x89PNG\r\n\x1a\n";
 const MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -245,6 +245,69 @@ async fn admin_delete_user_removes_uploaded_object() {
         .expect("find user")
         .expect("tombstone row");
     assert_eq!((row.avatar_url, row.avatar_storage_key), (None, None));
+
+    app.cleanup_user(admin.id).await;
+}
+
+/// 削除待ちの表に残った、`user` のアバターのキー。
+async fn retired_avatar_keys(app: &TestApp, user: &TestUser) -> Vec<String> {
+    app.state
+        .db
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT storage_key FROM retired_storage_keys WHERE table_name = 'users' AND row_id = $1",
+            [user.id.into()],
+        ))
+        .await
+        .expect("retired keys")
+        .into_iter()
+        .map(|row| row.try_get("", "storage_key").expect("storage_key"))
+        .collect()
+}
+
+/// 画像を消せなかった強制削除は 500 を返してキーを削除待ちに残し、やり直すと画像を消して表から外す。
+#[tokio::test]
+async fn admin_delete_user_retries_removing_uploaded_object() {
+    let mut app = TestApp::new().await;
+    let user = login(&mut app).await;
+    let bytes = unique_png();
+    upload(&app, bytes.clone()).await;
+    let key = stored_key(&app, &user).await.expect("key");
+    let [path] = stored_objects(&bytes)
+        .try_into()
+        .expect("one stored object");
+
+    // 実体を、中身のあるディレクトリに置き換えて消せなくする（NotFound ではない失敗）
+    std::fs::remove_file(&path).expect("remove object");
+    std::fs::create_dir(&path).expect("create dir");
+    std::fs::write(path.join("keep"), b"x").expect("fill dir");
+
+    let admin = app.insert_user(true, false).await;
+    app.reset_session_client();
+    app.login_session_no_content(&admin.email, &admin.password)
+        .await;
+    let delete = format!("/v1/admin/users/{}", user.id);
+    let res = app.delete_with_session(&delete).await;
+    assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let row = users::Entity::find_by_id(user.id)
+        .one(&app.state.db)
+        .await
+        .expect("find user")
+        .expect("tombstone row");
+    assert!(row.is_tombstone());
+    assert_eq!((row.avatar_url, row.avatar_storage_key), (None, None));
+    assert_eq!(
+        retired_avatar_keys(&app, &user).await,
+        std::slice::from_ref(&key)
+    );
+
+    std::fs::remove_dir_all(&path).expect("remove dir");
+    std::fs::write(&path, &bytes).expect("restore object");
+    assert_eq!(get_public(&app, &key).await.status(), StatusCode::OK);
+    let res = app.delete_with_session(&delete).await;
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    assert_eq!(get_public(&app, &key).await.status(), StatusCode::NOT_FOUND);
+    assert!(retired_avatar_keys(&app, &user).await.is_empty());
 
     app.cleanup_user(admin.id).await;
 }
