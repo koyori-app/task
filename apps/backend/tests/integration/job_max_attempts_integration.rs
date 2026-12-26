@@ -116,6 +116,7 @@ fn webhook_job() -> GithubWebhookJob {
         forge_event: None,
         backfill_page: None,
         host_retry: 0,
+        resume_commit_sync: false,
     }
 }
 

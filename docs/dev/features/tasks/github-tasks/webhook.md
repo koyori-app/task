@@ -228,7 +228,7 @@ PR 行をロックし、`merge_effects_processed_at IS NULL` の場合だけ、�
 
 実装は `service::forge::pull_request_commits::sync_pull_request_commits`（GitHub の取得は `service::github::commits::fetch_pull_request_commits_page`）である。
 
-- 途中のページで失敗したときは、読めた分の UPSERT と `commits_complete = false` を確定させる。レート制限・5xx・ネットワーク断なら、[作者の権限の API](#レビュー待ちへの移動)と同じく 1・2・4・8・16・32 分遅らせて積み直し、続きのジョブが一覧を最初から読み直す。積み直しを使い切るか、直らない失敗なら、ジョブを失敗させてキューの再試行に任せる。それも使い切れば `commits_complete = false` のまま残り、次の `synchronize` で同期し直す
+- 途中のページで失敗したときは、読めた分の UPSERT と `commits_complete = false` を確定させる。レート制限・5xx・ネットワーク断なら、[作者の権限の API](#レビュー待ちへの移動)と同じく 1・2・4・8・16・32 分遅らせて積み直し、続きのジョブは PR 行を確定済みとして PR の処理（`=` のときの PR の取り直しを含む）を飛ばし、一覧を最初から読み直す。積み直しを使い切るか、直らない失敗なら、ジョブを失敗させてキューの再試行に任せる。それも使い切れば `commits_complete = false` のまま残り、次の `synchronize` で同期し直す
 - 手順 3 の中間表は PR 行と同じプロジェクト（webhook を受けた連携）の `forge_commits` 行に結ぶ
 - 手順 1〜2 のタスクへのリンクはリンク先タスクのプロジェクトの行に置くので、リンク先が別プロジェクトにあるコミットは実体が 2 行になる
 
