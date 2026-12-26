@@ -378,9 +378,11 @@ afterEach(() => {
 
 describe('createCollabSession', () => {
   it('GET /collab が 403 なら readonly で、SSE も POST /collab も呼ばない', async () => {
-    server.overrides.set('get', [403]);
+    // /me が通った後に送り直しても 403 なら、権限が無い
+    server.overrides.set('get', [403, 403]);
     const { session } = open();
     await session.start();
+    expect(server.routes('get')).toHaveLength(2);
     expect(session.snapshot.status).toBe('readonly');
     expect(server.sources).toHaveLength(0);
     expect(server.routes('init')).toHaveLength(0);
@@ -751,7 +753,8 @@ describe('createCollabSession', () => {
     const { session } = open();
     await session.start();
     await connectLast();
-    server.overrides.set('updates', [status]);
+    // 403 は /me が通った後に送り直しても 403 のとき
+    server.overrides.set('updates', [status, status]);
     type(session, 'x');
     await vi.advanceTimersByTimeAsync(0);
     expect(session.snapshot.status).toBe(expected);
@@ -849,6 +852,56 @@ describe('createCollabSession', () => {
         expect(server.body).toContain('x');
         expect(sessionExpired.value).toBe(false);
         expect(assignSpy).not.toHaveBeenCalled();
+      },
+    );
+
+    // 半認証の 403 を受けてから /me を引くまでの間に、別のタブで 2FA が済む
+    it.each(['updates', 'flush', 'get'] as const)(
+      '%s の 403 の後に /me が通ったら、すぐ送り直して、その応答で決める',
+      async (route) => {
+        const { session } = open();
+        hold(session);
+        await session.start();
+        await connectLast();
+        server.overrides.set(route, [403]);
+        type(session, 'x');
+        await vi.advanceTimersByTimeAsync(route === 'flush' ? 2000 : 0);
+        if (route === 'get') {
+          server.sources[0]!.drop();
+          server.sources[0]!.open();
+          await vi.advanceTimersByTimeAsync(0);
+        }
+        expect(server.routes('me')).toHaveLength(1);
+        expect(session.snapshot.status).toBe('synced');
+        await vi.advanceTimersByTimeAsync(5000);
+        expect(session.snapshot.status).toBe('synced');
+        expect(session.snapshot.saveState).toBe('saved');
+        expect(server.body).toContain('x');
+      },
+    );
+
+    it.each(['updates', 'flush', 'get'] as const)(
+      '%s の 403 の後の /me が応答しなくても、打ち切って送り直す',
+      async (route) => {
+        const { session } = open();
+        hold(session);
+        await session.start();
+        await connectLast();
+        server.overrides.set(route, [403]);
+        server.hold('me');
+        type(session, 'x');
+        await vi.advanceTimersByTimeAsync(route === 'flush' ? 2000 : 0);
+        if (route === 'get') {
+          server.sources[0]!.drop();
+          server.sources[0]!.open();
+          await vi.advanceTimersByTimeAsync(0);
+        }
+        expect(server.routes('me')).toHaveLength(1);
+        expect(server.body).not.toContain('x');
+        await vi.advanceTimersByTimeAsync(40_000);
+        expect(session.snapshot.status).toBe('synced');
+        expect(session.snapshot.saveState).toBe('saved');
+        expect(server.body).toContain('x');
       },
     );
 
@@ -1625,7 +1678,7 @@ describe('createCollabSession', () => {
     type(session, 'x');
     await vi.advanceTimersByTimeAsync(0);
     const flush = server.hold('flush');
-    server.overrides.set('flush', [403]);
+    server.overrides.set('flush', [403, 403]);
     await vi.advanceTimersByTimeAsync(2000);
     const updates = server.hold('updates');
     server.overrides.set('updates', [503]);

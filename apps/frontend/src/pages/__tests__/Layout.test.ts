@@ -267,6 +267,38 @@ describe('+Layout', () => {
     expect(wrapper.find('app-tenant-rail-stub').exists()).toBe(false);
   });
 
+  // 共同編集が未保存を残して元のアカウントを待つ間に、別のタブでメール未確認のアカウントへ替わった
+  it('移動を止める画面がある間は、/me がメール未確認に替わっても本文を差し替えない', async () => {
+    let user = mockUser;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify(user), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+      ),
+    );
+    const queryClient = newQueryClient();
+    const wrapper = mountLayout('/my-tasks', queryClient);
+    await flushPromises();
+    expect(wrapper.text()).toContain('ページ本体');
+
+    const release = holdSessionRedirect(() => true);
+    user = { ...mockUser, email: 'other@example.com', email_verified: false };
+    await queryClient.refetchQueries({ queryKey: ['get', '/v1/auth/me'] });
+    await flushPromises();
+    expect(wrapper.text()).toContain('ページ本体');
+    expect(wrapper.text()).not.toContain('other@example.com');
+
+    // 止める画面が無くなれば、メール未確認の案内に替える
+    release();
+    await flushPromises();
+    expect(wrapper.text()).not.toContain('ページ本体');
+    expect(wrapper.text()).toContain('other@example.com');
+  });
+
   it('セッション切れの帯は、移動を止めている間だけサインインを促す文言と新しいタブのリンクになる', async () => {
     stubSignedIn();
     const wrapper = mountLayout('/my-tasks');
