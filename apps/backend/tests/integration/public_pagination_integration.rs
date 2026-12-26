@@ -287,3 +287,30 @@ async fn search_limits_and_empty_query_are_rejected() {
         StatusCode::BAD_REQUEST
     );
 }
+
+#[tokio::test]
+async fn public_task_list_offset_is_capped_but_members_are_not() {
+    let mut app = TestApp::new().await;
+    let fx = setup(&mut app).await;
+    enable_public(&mut app, &fx).await;
+    let list = format!("{}/tasks", base(&fx));
+
+    // 匿名は search_tasks と同じく 10000 まで。深いページは cursor で読む
+    for (offset, expected) in [(10_000, StatusCode::OK), (10_001, StatusCode::BAD_REQUEST)] {
+        assert_eq!(
+            anon_get(&app, &format!("{list}?offset={offset}&q=abc"))
+                .await
+                .status(),
+            expected,
+            "anonymous offset={offset}"
+        );
+    }
+    // 所属者の表形式のページ送りは塞がない
+    app.reset_session_client();
+    app.login_session_no_content(&fx.owner.email, &fx.owner.password)
+        .await;
+    assert_eq!(
+        app.get(&format!("{list}?offset=10001")).await.status(),
+        StatusCode::OK
+    );
+}

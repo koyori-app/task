@@ -285,7 +285,7 @@ pub async fn delete_tenant(
     path = "/{id}/public-projects",
     tag = "Tenants",
     summary = "プロジェクトの公開読み取りを許可",
-    description = "テナントのオーナーだけが切り替えられる。false にすると配下の公開をすべて止める（プロジェクト側の設定は残す）。",
+    description = "テナントのオーナーだけがセッションで切り替えられる（PAT は 403）。false にすると配下の公開をすべて止める（プロジェクト側の設定は残す）。",
     params(("id" = Uuid, Path, description = "テナントID")),
     request_body = TenantPublicProjects,
     responses(
@@ -296,6 +296,8 @@ pub async fn delete_tenant(
 pub async fn set_tenant_public_projects(
     State(state): State<AppState>,
     auth: AuthUser,
+    headers: HeaderMap,
+    client_ip: ClientIp,
     Path(id): Path<Uuid>,
     Json(payload): Json<TenantPublicProjects>,
 ) -> Result<Json<TenantPublicProjects>, AppError> {
@@ -308,6 +310,7 @@ pub async fn set_tenant_public_projects(
             auth.access_subject(),
             id,
             payload.allow_public_projects,
+            audit_origin(&headers, &client_ip),
         )
         .await?,
     ))

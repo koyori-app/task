@@ -359,6 +359,81 @@ async fn policy_and_quota_changes_record_both_values() {
 }
 
 #[tokio::test]
+async fn public_access_changes_record_both_values_and_need_a_session() {
+    let mut f = fixture().await;
+    let owner = f.owner.clone();
+    f.login(&owner).await;
+    let project_id =
+        crate::forge_commit_links_integration::insert_project(&f.app, f.tenant_id, "PUB").await;
+
+    for (count, enabled) in [(1, true), (2, false)] {
+        // 2 回目は同じ値なので増えない
+        for _ in 0..2 {
+            let body = json!({ "allow_public_projects": enabled });
+            f.call(Method::PUT, "/public-projects", body, StatusCode::OK)
+                .await;
+        }
+        let metadata = json!({ "before": !enabled, "after": enabled });
+        f.assert_last(
+            count,
+            &owner,
+            "tenant.public_projects.update",
+            ("tenant", f.tenant_id),
+            metadata,
+        )
+        .await;
+    }
+
+    let path = format!("/projects/{project_id}/public-access");
+    let closed =
+        json!({ "is_public": false, "public_attachments": false, "public_reviews": false });
+    let opened = json!({ "is_public": true, "public_attachments": true, "public_reviews": false });
+    for _ in 0..2 {
+        f.call(Method::PUT, &path, opened.clone(), StatusCode::OK)
+            .await;
+    }
+    f.assert_last(
+        3,
+        &owner,
+        "tenant.project.public_access.update",
+        ("project", project_id),
+        json!({ "before": closed, "after": opened }),
+    )
+    .await;
+
+    // インターネットへ開く切り替えは、write:project・write:tenant を持つ PAT でも通らない
+    let token = f
+        .app
+        .insert_pat(
+            owner.id,
+            f.tenant_id,
+            vec![
+                entity::scopes::Scope::WriteProject,
+                entity::scopes::Scope::WriteTenant,
+            ],
+            None,
+        )
+        .await;
+    for (path, body) in [
+        (format!("/v1/tenants/{}{path}", f.tenant_id), closed),
+        (
+            format!("/v1/tenants/{}/public-projects", f.tenant_id),
+            json!({ "allow_public_projects": true }),
+        ),
+    ] {
+        let res = reqwest::Client::new()
+            .put(format!("{}{path}", f.app.base_url()))
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+            .await
+            .expect("put with pat");
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{path}");
+    }
+    assert_eq!(f.rows().await.len(), 3);
+}
+
+#[tokio::test]
 async fn revoking_all_tokens_records_the_counts() {
     let mut f = fixture().await;
     let owner = f.owner.clone();

@@ -9852,7 +9852,7 @@
       "put": {
         "tags": ["Tenants"],
         "summary": "プロジェクトの公開読み取りを許可",
-        "description": "テナントのオーナーだけが切り替えられる。false にすると配下の公開をすべて止める（プロジェクト側の設定は残す）。",
+        "description": "テナントのオーナーだけがセッションで切り替えられる（PAT は 403）。false にすると配下の公開をすべて止める（プロジェクト側の設定は残す）。",
         "operationId": "set_tenant_public_projects",
         "parameters": [
           {
@@ -16588,7 +16588,7 @@
       "put": {
         "tags": ["Projects"],
         "summary": "プロジェクトの公開設定を更新",
-        "description": "プロジェクトの Admin 以上が切り替えられる。テナントの公開許可が切れていても値を保存し、有効かどうかは応答の `allow_public_projects` で返す。個人プロジェクトを公開する要求は 400。",
+        "description": "プロジェクトの Admin 以上がセッションで切り替えられる（PAT は 403）。テナントの公開許可が切れていても値を保存し、有効かどうかは応答の `allow_public_projects` で返す。個人プロジェクトを公開する要求は 400。",
         "operationId": "set_project_public_access",
         "parameters": [
           {
@@ -24009,11 +24009,28 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "前のページの `X-Next-Cursor`。先頭ページでは付けない。",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
           "200": {
-            "description": "ラウンド一覧（新しい順）",
+            "description": "ラウンド一覧（新しい順）。続きがあれば X-Next-Cursor",
+            "headers": {
+              "X-Next-Cursor": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "次のページの `cursor`。最後のページでは付かない"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -28470,7 +28487,7 @@
           {
             "name": "offset",
             "in": "query",
-            "description": "ページ番号で飛ぶ一覧（表形式）が使う。続きを読み足す用途には `cursor` を使う",
+            "description": "ページ番号で飛ぶ一覧（表形式）が使う。続きを読み足す用途には `cursor` を使う。\n公開読み取り（非所属者・匿名）では 10,000 まで（超えたら 400）",
             "required": false,
             "schema": {
               "type": "integer",

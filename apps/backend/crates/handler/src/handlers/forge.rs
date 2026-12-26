@@ -50,8 +50,8 @@ pub async fn get_task_forge(
             ReadKind::Standard,
         )
         .await?;
-    // PR 行のプロジェクトはタスクのプロジェクトと限らない（KEY-N はテナント内で解決する）が、
-    // 返すのはこのタスクに結ばれたものだけなので、タスクの閲覧権限で足りる
+    // PR 行のプロジェクトはタスクのプロジェクトと限らない（KEY-N はテナント内で解決する）。
+    // 所属者にはこのタスクに結ばれたものを返し、公開読み取りではこのプロジェクトのリポジトリのものに絞る
     let task = service::tasks::resolve_read_task(&state.db, &read, &id).await?;
 
     let can_read_review = if read.is_public() {
@@ -71,7 +71,14 @@ pub async fn get_task_forge(
         }
     };
     Ok(Json(
-        task_forge::get(&state.db, &task, project_id, can_read_review).await?,
+        task_forge::get(
+            &state.db,
+            &task,
+            project_id,
+            can_read_review,
+            read.is_public(),
+        )
+        .await?,
     ))
 }
 

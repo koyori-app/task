@@ -8,6 +8,7 @@ use sea_orm::{
 };
 
 use crate::access::{AccessSubject, authorize_tenant, tenant_role};
+use crate::audit::{self, AuditOrigin};
 use crate::db_handle::DbConn;
 use crate::error::AppError;
 use crate::project_members::{
@@ -24,6 +25,7 @@ pub async fn set_tenant_public_projects(
     subject: AccessSubject,
     tenant_id: Uuid,
     enabled: bool,
+    origin: AuditOrigin,
 ) -> Result<TenantPublicProjects, AppError> {
     let db = db.conn();
     let txn = db.begin().await?;
@@ -33,9 +35,23 @@ pub async fn set_tenant_public_projects(
         return Err(AppError::Forbidden);
     }
     let tenant = crate::tenants::find(&txn, tenant_id).await?;
+    let before = tenant.allow_public_projects;
     let mut active: tenants::ActiveModel = tenant.into();
     active.allow_public_projects = Set(enabled);
     active.update(&txn).await?;
+    if before != enabled {
+        audit::record(
+            &txn,
+            subject.user_id,
+            "tenant.public_projects.update",
+            "tenant",
+            &tenant_id.to_string(),
+            Some(tenant_id),
+            Some(serde_json::json!({ "before": before, "after": enabled })),
+            origin,
+        )
+        .await?;
+    }
     txn.commit().await?;
     Ok(TenantPublicProjects {
         allow_public_projects: enabled,
@@ -73,6 +89,7 @@ pub async fn set_project_public_access(
     tenant_id: Uuid,
     project_id: Uuid,
     request: ProjectPublicAccessRequest,
+    origin: AuditOrigin,
 ) -> Result<ProjectPublicAccessResponse, AppError> {
     let db = db.conn();
     let txn = db.begin().await?;
@@ -85,11 +102,33 @@ pub async fn set_project_public_access(
         return Err(AppError::BadRequestDetail("personal-project-public".into()));
     }
     let tenant = crate::tenants::find(&txn, tenant_id).await?;
+    let flags = |p: &projects::Model| {
+        serde_json::json!({
+            "is_public": p.is_public,
+            "public_attachments": p.public_attachments,
+            "public_reviews": p.public_reviews,
+        })
+    };
+    let before = flags(&project);
     let mut active: projects::ActiveModel = project.into();
     active.is_public = Set(request.is_public);
     active.public_attachments = Set(request.public_attachments);
     active.public_reviews = Set(request.public_reviews);
     let updated = active.update(&txn).await?;
+    let after = flags(&updated);
+    if before != after {
+        audit::record(
+            &txn,
+            subject.user_id,
+            "tenant.project.public_access.update",
+            "project",
+            &project_id.to_string(),
+            Some(tenant_id),
+            Some(serde_json::json!({ "before": before, "after": after })),
+            origin,
+        )
+        .await?;
+    }
     txn.commit().await?;
     Ok(response(&updated, tenant.allow_public_projects))
 }

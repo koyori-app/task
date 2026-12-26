@@ -583,6 +583,11 @@ pub async fn list_tasks<C: DbConn>(
     if q.cursor.is_some() && q.offset != 0 {
         return Err(AppError::BadRequest);
     }
+    // 公開読み取りは匿名でも届くので、深い offset で重い走査を繰り返させない（search_tasks と同じ上限）。
+    // 深いページは cursor で読む
+    if public && q.offset > 10_000 {
+        return Err(AppError::BadRequest);
+    }
     if let Some(raw) = &q.cursor {
         query = query.filter(sort.keyset_after(decode_cursor(raw)?)?);
     }

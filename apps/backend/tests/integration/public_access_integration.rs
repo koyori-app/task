@@ -737,7 +737,25 @@ async fn non_members_are_not_blocked_by_2fa_when_reading_public_content() {
     .insert(&app.state.db)
     .await
     .expect("insert user share");
+    // テナントに居ないプロジェクトだけのゲスト（2FA 未設定）
+    let guest = app.insert_user(false, false).await;
+    entity::project_members::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        project_id: Set(fx.tp.project_id),
+        user_id: Set(guest.id),
+        role: Set(entity::project_members::ProjectRole::Viewer),
+    }
+    .insert(&app.state.db)
+    .await
+    .expect("insert project guest");
     set_public(&mut app, &fx.owner, &fx.tp, true, true, true, false).await;
+    // 2FA の強制の前に入ったゲストのセッション（強制の後のログインは設定の案内になる）
+    let owner_client = app.session_client();
+    app.reset_session_client();
+    app.login_session_no_content(&guest.email, &guest.password)
+        .await;
+    let guest_client = app.session_client();
+    app.use_session_client(owner_client);
     execute_sql(
         &app.state.db,
         "UPDATE tenants SET require_2fa = true WHERE id = $1",
@@ -763,12 +781,41 @@ async fn non_members_are_not_blocked_by_2fa_when_reading_public_content() {
     assert_eq!(stranger_ok.status(), StatusCode::OK);
     let stranger_file = app.get(&format!("/v1/drive/files/{file_id}/content")).await;
     assert_eq!(stranger_file.status(), StatusCode::OK);
+    // 公開添付として読ませた本体は、認証済みでも写しを残させない
+    assert_eq!(
+        stranger_file
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
     // フォルダ共有を受けた非所属者（共有だけで通る人）も公開添付なら読める
     app.reset_session_client();
     app.login_session_no_content(&recipient.email, &recipient.password)
         .await;
     let shared_file = app.get(&format!("/v1/drive/files/{file_id}/content")).await;
     assert_eq!(shared_file.status(), StatusCode::OK);
+    assert_eq!(
+        shared_file
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    // プロジェクトだけのゲストは所属者なので、2FA の拒否を公開で覆さない（添付の一覧と同じ）
+    app.use_session_client(guest_client);
+    for path in [
+        format!("{base}/tasks/{}/attachments", fx.task_id),
+        format!("/v1/drive/files/{file_id}/content"),
+    ] {
+        let denied = app.get(&path).await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN, "{path}");
+        let body: Value = denied.json().await.expect("body");
+        assert_eq!(body["message"], "2fa-setup-required", "{path}");
+    }
+    app.reset_session_client();
+    app.login_session_no_content(&recipient.email, &recipient.password)
+        .await;
     let lookup = app
         .get(&format!(
             "/v1/public/{}/tasks/{}-{}",
@@ -805,4 +852,44 @@ async fn non_members_are_not_blocked_by_2fa_when_reading_public_content() {
     assert_eq!(shared_denied.status(), StatusCode::FORBIDDEN);
     let shared_body: Value = shared_denied.json().await.expect("body");
     assert_eq!(shared_body["message"], "2fa-setup-required");
+}
+
+/// 別テナントに束縛した PAT でも、非公開と不在は同じ 404（束縛の 403 で有無を漏らさない）
+#[tokio::test]
+async fn a_token_bound_to_another_tenant_cannot_tell_private_from_missing() {
+    let mut app = TestApp::new().await;
+    let fx = setup(&mut app).await;
+    let own_tenant = insert_tenant(&app.state.db, fx.stranger.id).await;
+    let token = app
+        .insert_pat(
+            fx.stranger.id,
+            own_tenant,
+            vec![Scope::ReadTenant, Scope::ReadProject, Scope::ReadTask],
+            None,
+        )
+        .await;
+    let project = format!("/v1/public/{}/projects/{}", fx.display_id, fx.project_key);
+    let task = format!(
+        "/v1/public/{}/tasks/{}-{}",
+        fx.display_id, fx.project_key, fx.task_seq
+    );
+    let missing = format!("/v1/public/{}/projects/NOPE", fx.display_id);
+
+    // テナントの許可だけ・プロジェクトの公開だけ、のどちらも非公開として扱う
+    for (allow, is_public) in [(false, false), (true, false), (false, true)] {
+        set_public(&mut app, &fx.owner, &fx.tp, allow, is_public, false, false).await;
+        for path in [&project, &task, &missing] {
+            assert_eq!(
+                bearer_get(&app, path, &token).await.status(),
+                StatusCode::NOT_FOUND,
+                "allow={allow} public={is_public} {path}"
+            );
+        }
+    }
+    // 公開なら束縛の判定へ進み、従来どおり 403
+    set_public(&mut app, &fx.owner, &fx.tp, true, true, false, false).await;
+    assert_eq!(
+        bearer_get(&app, &project, &token).await.status(),
+        StatusCode::FORBIDDEN
+    );
 }

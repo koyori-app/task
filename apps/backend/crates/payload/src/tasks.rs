@@ -326,7 +326,8 @@ pub struct ListTasksQuery {
     pub sort: Option<String>,
     #[serde(default = "default_limit")]
     pub limit: u64,
-    /// ページ番号で飛ぶ一覧（表形式）が使う。続きを読み足す用途には `cursor` を使う
+    /// ページ番号で飛ぶ一覧（表形式）が使う。続きを読み足す用途には `cursor` を使う。
+    /// 公開読み取り（非所属者・匿名）では 10,000 まで（超えたら 400）
     #[serde(default)]
     pub offset: u64,
     /// 前のページの `next_cursor`。先頭ページでは付けない。

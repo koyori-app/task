@@ -45,11 +45,12 @@ pub(crate) async fn load_tenant_file(
     file_service::find_in_tenant(&state.db, tenant_id, file_id).await
 }
 
+/// 認証済みの要求に本体を読ませてよいか。公開添付として通したときは `true`（応答を残させない）
 async fn authorize_authenticated_file_content(
     state: &AppState,
     file: &drive_files::Model,
     auth_user: &AuthUser,
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     auth_user.require_scope(Scope::ReadDrive)?;
 
     // この経路は URL に tenant_id を含まず、ファイル ID だけで引く。テナントレベルファイル
@@ -58,44 +59,49 @@ async fn authorize_authenticated_file_content(
     let Some(project_id) = file.project_id else {
         return auth_user
             .ensure_tenant_access(state, file.tenant_id, None)
-            .await;
+            .await
+            .map(|()| false);
     };
 
     // PAT の束縛だけをファイル自身の tenant_id / project_id で突き合わせる。所属判定まで
     // 足すと、テナント外の受信者にも効くユーザー指定共有の経路が塞がる。
     auth_user.ensure_token_binding(file.tenant_id, Some(project_id))?;
 
+    // 2FA は所属の後で見る。プロジェクトだけのゲストも所属者として扱い、所属者の 2FA の拒否は
+    // 公開で覆さない（authorize_project_read と同じ）
+    let member = service::access::can_enter_project(
+        &state.db,
+        file.tenant_id,
+        project_id,
+        auth_user.user_id,
+    )
+    .await?;
+    if member {
+        auth_user.ensure_tenant_2fa(state, file.tenant_id).await?;
+    }
+
     // オーナー・プロジェクトに入れる人・フォルダ共有の受信者の順に見る。
     // 権限が無くても、公開添付として読めるなら許可する（元の 403 は保ったまま追加判定）
     match file_service::authorize_read(&state.db, file, auth_user.user_id).await {
+        Ok(()) if member => Ok(false),
         Ok(()) => {
             // プロジェクトファイルの枝は所属判定（ensure_tenant_access）を通らずに通すので、2FA 強制をここで見る。
             // 所属が無く共有だけで通った人には、公開添付なら 2FA 未設定でも読めるようにする（匿名と同じ範囲）
-            let member = service::access::can_access_project(
-                &state.db,
-                file.tenant_id,
-                project_id,
-                auth_user.user_id,
-            )
-            .await?;
-            if member {
-                auth_user.ensure_tenant_2fa(state, file.tenant_id).await
-            } else {
-                match auth_user.ensure_tenant_2fa(state, file.tenant_id).await {
-                    Err(AppError::ForbiddenDetail(detail)) if detail == "2fa-setup-required" => {
-                        if service::task_attachments::is_public_attachment(&state.db, file).await? {
-                            Ok(())
-                        } else {
-                            Err(AppError::ForbiddenDetail(detail))
-                        }
+            match auth_user.ensure_tenant_2fa(state, file.tenant_id).await {
+                Ok(()) => Ok(false),
+                Err(AppError::ForbiddenDetail(detail)) if detail == "2fa-setup-required" => {
+                    if service::task_attachments::is_public_attachment(&state.db, file).await? {
+                        Ok(true)
+                    } else {
+                        Err(AppError::ForbiddenDetail(detail))
                     }
-                    other => other,
                 }
+                Err(err) => Err(err),
             }
         }
         Err(AppError::Forbidden) => {
             if service::task_attachments::is_public_attachment(&state.db, file).await? {
-                Ok(())
+                Ok(true)
             } else {
                 Err(AppError::Forbidden)
             }
@@ -714,6 +720,8 @@ pub async fn get_file_content(
     headers: HeaderMap,
     client_ip: ClientIp,
 ) -> Result<Response, AppError> {
+    // 公開添付として読ませたか（匿名・非所属者）。読ませた本体はどこにも残させない
+    let mut public_read = false;
     let file = if let Some(token) = query.token.as_deref().filter(|t| !t.is_empty()) {
         // 共有トークンの枝は既存の共有専用の枠だけを数える
         try_acquire_public_share_request(&state.redis_client, &client_ip.rate_limit_key(), token)
@@ -738,6 +746,7 @@ pub async fn get_file_content(
                     .await?;
                 let file = file_service::find(&state.db, id).await?;
                 if service::task_attachments::is_public_attachment(&state.db, &file).await? {
+                    public_read = true;
                     file
                 } else {
                     return Err(AppError::NotFound);
@@ -745,7 +754,7 @@ pub async fn get_file_content(
             }
             ReadCredentials::Authenticated(auth) => {
                 let file = file_service::find(&state.db, id).await?;
-                authorize_authenticated_file_content(&state, &file, auth).await?;
+                public_read = authorize_authenticated_file_content(&state, &file, auth).await?;
                 file
             }
         }
@@ -761,10 +770,11 @@ pub async fn get_file_content(
     // 取り消した後に中継やブラウザのキャッシュから読めてはならない。
     // 権限で取った本体は、ブラウザにだけ保存させ（private）、使う前に必ず再検証させる（no-cache）。
     // 認可は ETag の判定より先に通るので、権限を外された後の再検証は 403 で止まる。
-    // 匿名の公開読み取りは、公開を解除した後に写しで復元させない（no_store_public_reads と同じ）
+    // 公開添付として読ませた本体（匿名・認証済みの非所属者）は、公開を解除した後に写しで復元させない
+    // （no_store_public_reads と同じ）
     let cache_control = if query.token.as_deref().is_some_and(|t| !t.is_empty()) {
         CACHE_CONTROL_SHARE_TOKEN
-    } else if matches!(credentials, ReadCredentials::Anonymous { .. }) {
+    } else if public_read {
         CACHE_CONTROL_PUBLIC_READ
     } else {
         CACHE_CONTROL_AUTHORIZED

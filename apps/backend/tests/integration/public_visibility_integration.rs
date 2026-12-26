@@ -861,3 +861,150 @@ async fn comment_visibility_permission_is_returned_per_comment() {
     assert!(!find(&anon, owner_comment));
     assert!(!find(&anon, member_comment));
 }
+
+/// `KEY-N` はテナントの中で解決するので、同じテナントの非公開プロジェクトのリポジトリの PR・コミット・
+/// ブランチも公開タスクに結び付く。公開読み取り（匿名・認証済みの非所属者）ではそれらを返さない。
+#[tokio::test]
+async fn public_task_forge_hides_links_from_private_project_repositories() {
+    use service::forge::events::{ForgeCommit, ForgeRepo};
+
+    let mut app = TestApp::new().await;
+    let fx = setup(&mut app).await;
+    let stranger = app.insert_user(false, false).await;
+    login(&mut app, &fx.owner).await;
+    let (task_id, seq) = create_task(
+        &mut app,
+        &fx,
+        json!({ "title": "公開タスク", "status_id": fx.status_id }),
+    )
+    .await;
+    enable_public(&mut app, &fx, false).await;
+    let key = format!("{}-{seq}", fx.project_key);
+
+    let private_project = crate::forge_commit_links_integration::insert_project(
+        &app,
+        fx.tp.tenant_id,
+        &format!(
+            "P{}",
+            &Uuid::new_v4().simple().to_string()[..6].to_uppercase()
+        ),
+    )
+    .await;
+    let repo = |name: &str| ForgeRepo {
+        host: "github".into(),
+        host_url: "https://github.com".into(),
+        repo_owner: "acme".into(),
+        repo_name: name.into(),
+    };
+    for (project_id, name) in [
+        (fx.tp.project_id, "public-repo"),
+        (private_project, "secret-repo"),
+    ] {
+        crate::common::insert_github_integration(
+            &app.state.db,
+            project_id,
+            crate::forge_commit_links_integration::unique_installation_id(),
+            "acme",
+            name,
+            fx.owner.id,
+        )
+        .await;
+        let sha = format!("{:x}", Uuid::new_v4().as_u128());
+        service::forge::commits::apply_push(
+            &app.state.db,
+            project_id,
+            &repo(name),
+            &[ForgeCommit {
+                html_url: format!("https://github.com/acme/{name}/commit/{sha}"),
+                sha,
+                message: format!("fix: commit-in-{name} {key}"),
+                author_handle: "yupix".into(),
+                author_name: "Yupix".into(),
+                committed_at: chrono::Utc::now(),
+            }],
+        )
+        .await
+        .expect("apply push");
+        let applied = service::forge::pull_requests::apply_pull_request(
+            &app.state.db,
+            project_id,
+            &repo(name),
+            7,
+            service::forge::pull_requests::PullRequestSnapshot {
+                title: format!("feat: pr-in-{name} ({key})"),
+                body: String::new(),
+                author_handle: "yupix".into(),
+                state: "open".into(),
+                draft: Some(false),
+                merged_at: None,
+                head_sha: format!("{:x}", Uuid::new_v4().as_u128()),
+                head_branch: format!("branch-in-{name}"),
+                head_repo: None,
+                html_url: format!("https://github.com/acme/{name}/pull/7"),
+                updated_at: chrono::Utc::now(),
+            },
+            false,
+            None,
+            || async { Err(anyhow::anyhow!("取り直さない")) },
+        )
+        .await
+        .expect("apply pull request");
+        assert!(applied);
+        service::forge::branches::apply_branch_created(
+            &app.state.db,
+            project_id,
+            &repo(name),
+            &format!("{key}-branch-in-{name}"),
+            &format!("https://github.com/acme/{name}/tree/x"),
+        )
+        .await
+        .expect("apply branch");
+    }
+
+    let forge_path = format!("{}/tasks/{task_id}/forge", base(&fx));
+    let activities_path = format!("{}/tasks/{task_id}/activities", base(&fx));
+
+    // 所属者には両方のリポジトリのものが見える（前提の確認）
+    login(&mut app, &fx.owner).await;
+    for path in [&forge_path, &activities_path] {
+        let res = app.get_with_session(path).await;
+        assert_eq!(res.status(), StatusCode::OK, "{path}");
+        let text = res.text().await.expect("body");
+        assert!(
+            text.contains("secret-repo"),
+            "所属者は {path} で非公開側も見える: {text}"
+        );
+        assert!(
+            text.contains("public-repo"),
+            "所属者は {path} で公開側も見える: {text}"
+        );
+    }
+
+    login(&mut app, &stranger).await;
+    let mut readers = Vec::new();
+    for path in [&forge_path, &activities_path] {
+        let res = anon_get(&app, path).await;
+        assert_eq!(res.status(), StatusCode::OK, "匿名 {path}");
+        readers.push(("匿名", path, res.text().await.expect("body")));
+        let res = app.get_with_session(path).await;
+        assert_eq!(res.status(), StatusCode::OK, "非所属者 {path}");
+        readers.push(("非所属者", path, res.text().await.expect("body")));
+    }
+    for (who, path, text) in readers {
+        assert!(
+            !text.contains("secret-repo"),
+            "{who} の {path} に非公開側が出た: {text}"
+        );
+        assert!(
+            text.contains("public-repo"),
+            "{who} の {path} に公開側が出ない: {text}"
+        );
+    }
+    let forge: Value = anon_json(&app, &forge_path).await;
+    assert_eq!(forge["pull_requests"].as_array().expect("prs").len(), 1);
+    assert_eq!(forge["commits"].as_array().expect("commits").len(), 1);
+    assert_eq!(forge["branches"].as_array().expect("branches").len(), 1);
+    assert_eq!(forge["commits"][0]["pull_requests"], json!([]));
+
+    app.cleanup_user(stranger.id).await;
+}

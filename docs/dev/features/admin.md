@@ -125,6 +125,8 @@ flowchart TD
 | `tenant.update` | `tenant` | テナントの名前・説明・アイコンの変更。アイコン画像のアップロードを含む |
 | `tenant.require_2fa.update` | `tenant` | 2FA の強制の切り替え |
 | `tenant.drive_quota.update` | `tenant` | Drive の容量の変更 |
+| `tenant.public_projects.update` | `tenant` | プロジェクトのインターネットへの公開の許可の切り替え |
+| `tenant.project.public_access.update` | `project` | プロジェクトの公開設定（公開・添付・レビュー）の変更 |
 | `tenant.pat.revoke_all` | `tenant` | PAT の一括失効。0 件でも記録する |
 | `tenant.member.add` | `user` | メンバーの追加と、招待の承諾。承諾の操作者は承諾した本人 |
 | `tenant.member.role.change` | `user` | メンバーのロールの変更 |
@@ -173,6 +175,13 @@ flowchart TD
 
 // tenant.drive_quota.update（単位は bytes。null は個別の設定なし）
 { "before": null, "after": 1073741824 }
+
+// tenant.public_projects.update
+{ "before": false, "after": true }
+
+// tenant.project.public_access.update
+{ "before": { "is_public": false, "public_attachments": false, "public_reviews": false },
+  "after": { "is_public": true, "public_attachments": true, "public_reviews": false } }
 
 // tenant.pat.revoke_all（unbound_count は、ほかのテナントにも結び付いていて結び付きだけを外した数）
 { "revoked_count": 3, "unbound_count": 1 }

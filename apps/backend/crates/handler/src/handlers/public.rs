@@ -63,7 +63,7 @@ pub async fn get_public_project(
         .check_read_preconditions(&state, &scopes)
         .await?;
     let (tenant_id, project_id) =
-        service::tasks::find_project_by_display_ids(&state.db, &display_id, &key).await?;
+        service::tasks::find_public_project_by_display_ids(&state.db, &display_id, &key).await?;
     let read = credentials
         .authorize_read_scopes_prechecked(&state, tenant_id, project_id, &scopes, ReadKind::Lookup)
         .await?;
@@ -102,7 +102,7 @@ pub async fn get_public_task(
         .await?;
     let (key, _) = split_display_task_ref(&task_ref)?;
     let (tenant_id, project_id) =
-        service::tasks::find_project_by_display_ids(&state.db, &display_id, key).await?;
+        service::tasks::find_public_project_by_display_ids(&state.db, &display_id, key).await?;
     let read = credentials
         .authorize_read_scopes_prechecked(&state, tenant_id, project_id, &scopes, ReadKind::Lookup)
         .await?;

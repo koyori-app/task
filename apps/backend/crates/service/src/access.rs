@@ -915,6 +915,21 @@ pub async fn can_access_project<C: DbConn>(
     }
 }
 
+/// プロジェクトに所属者として入れるか。[`can_access_project`] に、テナントに居ない
+/// プロジェクトだけのゲスト（[`is_shared_project_explicit_member`]）を足したもの
+pub async fn can_enter_project<C: DbConn>(
+    db: &C,
+    tenant_id: Uuid,
+    project_id: Uuid,
+    user_id: Uuid,
+) -> Result<bool, AppError> {
+    let db = db.conn();
+    Ok(
+        can_access_project(db, tenant_id, project_id, user_id).await?
+            || is_shared_project_explicit_member(db, project_id, user_id).await?,
+    )
+}
+
 /// [`can_access_project`] の、`tenant_id` でのロールを読み込み済みの呼び出し側向け。
 pub async fn role_can_access_project<C: ConnectionTrait>(
     db: &C,

@@ -46,8 +46,15 @@ pub struct ListReviewsQuery {
     /// 対象 PR 番号（1 以上）
     #[validate(range(min = 1))]
     pub pr: i32,
+    /// 見るリポジトリ（`owner/name`）。既定は現在の連携先
+    ///
+    /// 連携を差し替える前のラウンドや、連携を張る前に溜めたラウンド（空文字で指定）を
+    /// 読むために使う。無いと「履歴として残る」と言いながら読む手段が無い（仕様 §5）。
     pub repo: Option<String>,
+    /// 見るホスト（`github` / `forgejo` / `gitlab`）。`repo` と一緒に使う。省略すると現在の連携先、
+    /// 無ければ過去のラウンドから 1 つに決まるホスト（複数なら 409）
     pub host: Option<String>,
+    /// 見るホストの URL（`https://github.com` など）。`repo` と一緒に使う
     pub host_url: Option<String>,
     /// 前のページの `X-Next-Cursor`。先頭ページでは付けない。
     pub cursor: Option<String>,
@@ -266,10 +273,15 @@ pub async fn carry_over_review(
     params(
         ("tenant_id" = Uuid, Path, description = "テナントID"),
         ("project_id" = Uuid, Path, description = "プロジェクトID"),
-        PrQuery,
+        ListReviewsQuery,
     ),
     responses(
-        (status = 200, description = "ラウンド一覧（新しい順）", body = [ReviewResponse]),
+        (
+            status = 200,
+            description = "ラウンド一覧（新しい順）。続きがあれば X-Next-Cursor",
+            body = [ReviewResponse],
+            headers(("X-Next-Cursor" = String, description = "次のページの `cursor`。最後のページでは付かない"))
+        ),
         (status = 400, description = "クエリが不正です（pr が 1 未満、repo が owner/name の形でない、repo 無しで host / host_url を指定したなど）", body = ServerError),
         (status = 409, description = "repo に合うホストが複数あり決められない（`ambiguous-pull-request-host`）", body = ServerError),
         CrudErrors,

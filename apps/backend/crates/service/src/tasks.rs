@@ -322,6 +322,29 @@ pub async fn find_project_by_display_ids<C: DbConn>(
     Ok((tenant.id, project.id))
 }
 
+/// [`find_project_by_display_ids`] の、公開が効いているプロジェクトだけを引く版（`/v1/public` の逆引き）。
+/// 非公開と不在をどちらも `NotFound` にし、トークンの束縛の判定（403）より前で止めて有無を漏らさない
+pub async fn find_public_project_by_display_ids<C: DbConn>(
+    db: &C,
+    display_id: &str,
+    project_key: &str,
+) -> Result<(Uuid, Uuid), AppError> {
+    let db = db.conn();
+    let tenant = entity::tenants::Entity::find()
+        .filter(entity::tenants::Column::DisplayId.eq(display_id))
+        .filter(entity::tenants::Column::AllowPublicProjects.eq(true))
+        .one(db)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    let project = crate::access::listable_projects(tenant.id)
+        .filter(entity::projects::Column::Key.eq(project_key))
+        .filter(entity::projects::Column::IsPublic.eq(true))
+        .one(db)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    Ok((tenant.id, project.id))
+}
+
 /// パスの `id`（UUID か `KEY-N`）からタスクを引く。見つからなければ `NotFound`。
 pub async fn resolve_task<C: DbConn>(
     db: &C,

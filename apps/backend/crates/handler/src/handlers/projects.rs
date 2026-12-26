@@ -1,7 +1,7 @@
 use axum::{
     Json,
     extract::{Path, Request, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::Response,
 };
 use axum_valid::Valid;
@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth_helpers::{require_tenant_admin, require_tenant_owner};
+use crate::client_ip::ClientIp;
 use crate::error::{AppError, ServerError};
 use crate::extractors::{AuthUser, ReadCredentials};
 use crate::handlers::tenants::{icon_response, read_icon_file};
@@ -160,7 +161,7 @@ pub async fn get_project_public_access(
     path = "/{id}/public-access",
     tag = "Projects",
     summary = "プロジェクトの公開設定を更新",
-    description = "プロジェクトの Admin 以上が切り替えられる。テナントの公開許可が切れていても値を保存し、有効かどうかは応答の `allow_public_projects` で返す。個人プロジェクトを公開する要求は 400。",
+    description = "プロジェクトの Admin 以上がセッションで切り替えられる（PAT は 403）。テナントの公開許可が切れていても値を保存し、有効かどうかは応答の `allow_public_projects` で返す。個人プロジェクトを公開する要求は 400。",
     params(
         ("tenant_id" = Uuid, Path, description = "テナントID"),
         ("id" = Uuid, Path, description = "プロジェクトID"),
@@ -175,9 +176,13 @@ pub async fn get_project_public_access(
 pub async fn set_project_public_access(
     State(state): State<AppState>,
     auth: AuthUser,
+    headers: HeaderMap,
+    client_ip: ClientIp,
     Path((tenant_id, id)): Path<(Uuid, Uuid)>,
     Json(payload): Json<ProjectPublicAccessRequest>,
 ) -> Result<Json<ProjectPublicAccessResponse>, AppError> {
+    // インターネットへ開く操作なので、テナントの許可と同じくセッション専用（PAT・AI エージェントでは切り替えない）
+    auth.require_session()?;
     auth.require_scope(Scope::WriteProject)?;
     auth.ensure_tenant_access(&state, tenant_id, Some(id))
         .await?;
@@ -188,6 +193,7 @@ pub async fn set_project_public_access(
             tenant_id,
             id,
             payload,
+            crate::handlers::admin_audit::audit_origin(&headers, &client_ip),
         )
         .await?,
     ))

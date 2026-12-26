@@ -425,6 +425,18 @@ pub async fn list_activities<C: DbConn>(
             .filter(sea_orm::sea_query::Expr::cust_with_values(
                 "(NOT (payload ? 'target_seq_id') OR EXISTS (SELECT 1 FROM tasks t WHERE t.project_id = $1 AND t.seq_id::text = payload->>'target_seq_id' AND t.deleted_at IS NULL AND t.members_only = false))",
                 [project_id],
+            ))
+            // KEY-N はテナントの中で解決するので、Forge の履歴は他のプロジェクトのリポジトリのものも
+            // 指しうる。このプロジェクトのリポジトリの PR・コミットを指すものだけを残す
+            // （見分け方は forge::task_forge::get と同じ）
+            .filter(sea_orm::sea_query::Expr::cust_with_values(
+                "(NOT starts_with(event_type, 'forge_') OR (event_type = 'forge_commit_linked' AND EXISTS (SELECT 1 FROM forge_commits c WHERE c.repository_id = $1 AND c.sha = payload->>'sha')) OR (event_type <> 'forge_commit_linked' AND EXISTS (SELECT 1 FROM forge_pull_requests p WHERE p.project_id = $2 AND p.number::text = payload->>'number' AND p.html_url = payload->>'html_url')))",
+                [
+                    sea_orm::Value::from(
+                        crate::forge::task_forge::own_repository_id(db, project_id).await?,
+                    ),
+                    project_id.into(),
+                ],
             ));
     }
     let total = base.clone().count(db).await?;
