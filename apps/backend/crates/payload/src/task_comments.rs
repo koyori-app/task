@@ -352,6 +352,7 @@ mod tests {
             CreateCommentRequest {
                 body: body.into(),
                 parent_comment_id: None,
+                members_only: false,
             }
             .validate()
         };
