@@ -348,14 +348,14 @@ async fn logged_minutes_saturates_when_the_sum_exceeds_int4() {
     let alice = app.insert_user_default().await;
     let id = task(&app, tp.project_id, todo, owner.id, Some(d(13)), None, None).await;
     // 1 件は 1440 分までなので、int4 を超えるには ⌈2147483648 / 1440⌉ = 1,491,309 件要る。
-    // 一人 745,655 件（1,073,743,200 分）ずつにすると、一人ぶんは収まり、二人の合計だけが超える
-    const PER_USER: i64 = 745_655;
-    for user in [owner.id, alice.id] {
+    // owner に 1,491,308 件（2,147,483,520 分）、alice に 1 件入れると、一人ぶんは収まり、二人の合計だけが超える
+    const OWNER_LOGS: i64 = 1_491_308;
+    for (user, count) in [(owner.id, OWNER_LOGS), (alice.id, 1)] {
         execute_sql(
             &app.state.db,
             "INSERT INTO time_logs (id, task_id, user_id, logged_minutes, logged_at)
              SELECT gen_random_uuid(), $1, $2, 1440, $3 FROM generate_series(1, $4)",
-            vec![id.into(), user.into(), d(13).into(), PER_USER.into()],
+            vec![id.into(), user.into(), d(13).into(), count.into()],
         )
         .await;
     }
@@ -385,18 +385,18 @@ async fn logged_minutes_saturates_when_the_sum_exceeds_int4() {
         .collect();
     by_user.sort();
     let mut expected = vec![
-        (owner.id.to_string(), PER_USER * 1440),
-        (alice.id.to_string(), PER_USER * 1440),
+        (owner.id.to_string(), OWNER_LOGS * 1440),
+        (alice.id.to_string(), 1440),
     ];
     expected.sort();
     assert_eq!(by_user, expected);
     assert_eq!(summary["is_over"], false);
 
-    // 一人の合計が int4 を超えたら、by_user の値も頭打ちにする
+    // 一人の合計が int4 を超えたら、by_user の値も頭打ちにする（alice の 1 件だけを owner へ移す）
     execute_sql(
         &app.state.db,
-        "UPDATE time_logs SET user_id = $2 WHERE task_id = $1",
-        vec![id.into(), owner.id.into()],
+        "UPDATE time_logs SET user_id = $2 WHERE task_id = $1 AND user_id = $3",
+        vec![id.into(), owner.id.into(), alice.id.into()],
     )
     .await;
     let res = app
