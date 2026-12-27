@@ -72,6 +72,8 @@ mod tests {
             sessions_revoked_at: None,
             totp_enabled: false,
             developer_mode: false,
+            review_auto_approve: false,
+            review_auto_request_changes: false,
             account_kind: AccountKind::Human,
             bot_tenant_id: None,
         };
