@@ -403,6 +403,7 @@ async fn new_task_body(
         planned_start_on: task.planned_start_on,
         estimated_minutes: task.estimated_minutes,
         require_all_assignees_done: false,
+        members_only: false,
         assignees,
         label_ids,
         custom_field_values: Vec::new(),
@@ -780,6 +781,24 @@ impl TaskMcp {
         api.get(&path.segments(tail), &[]).await
     }
 
+    /// `X-Next-Cursor` で続く一覧を最後まで読む。
+    async fn run_task_get_paged(
+        &self,
+        parts: &Parts,
+        args: TaskArgs,
+        tail: &[&str],
+    ) -> Result<Value, ToolFailure> {
+        let api = self.inner(parts)?;
+        let path = TaskPath::resolve(
+            &api,
+            args.tenant.as_deref(),
+            &args.task,
+            args.project.as_deref(),
+        )
+        .await?;
+        api.get_all_pages(&path.segments(tail), &[]).await
+    }
+
     async fn run_create_task(
         &self,
         parts: &Parts,
@@ -1071,7 +1090,7 @@ impl TaskMcp {
         Parameters(args): Parameters<TaskArgs>,
         Extension(parts): Extension<Parts>,
     ) -> Result<CallToolResult, ErrorData> {
-        finish(self.run_task_get(&parts, args, &["comments"]).await)
+        finish(self.run_task_get_paged(&parts, args, &["comments"]).await)
     }
 
     #[tool(description = "Add a comment to a task. Needs the write:task scope.")]

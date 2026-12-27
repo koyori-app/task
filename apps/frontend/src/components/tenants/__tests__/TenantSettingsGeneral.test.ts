@@ -8,13 +8,15 @@ import DeleteTenantDialog from '../DeleteTenantDialog.vue';
 import TenantIconPicker from '../TenantIconPicker.vue';
 import TenantSettingsGeneral from '../TenantSettingsGeneral.vue';
 
-const { update, loadTenants } = vi.hoisted(() => ({
+const { update, loadTenants, putPublic } = vi.hoisted(() => ({
   update: vi.fn(),
   loadTenants: vi.fn(),
+  putPublic: vi.fn(),
 }));
 
 vi.mock('@/lib/api-vue-query', () => ({
   apiClient: { useMutation: () => ({ mutateAsync: update }) },
+  fetchClient: { PUT: putPublic },
 }));
 vi.mock('@/stores/tenant', () => ({ useTenantStore: () => ({ loadTenants }) }));
 vi.mock('vike/client/router', () => ({ navigate: vi.fn() }));
@@ -206,5 +208,40 @@ describe('TenantSettingsGeneral', () => {
     await flushPromises();
     expect(createPreview).not.toHaveBeenCalled();
     expect(button('変更を保存')).toBeUndefined();
+  });
+
+  describe('インターネットへの公開を許可', () => {
+    const PUBLIC_SWITCH = '[role="switch"][aria-label="インターネットへの公開を許可"]';
+
+    it('オーナーだけが切り替えられ、成功すると状態が変わる', async () => {
+      putPublic.mockResolvedValue({ data: { allow_public_projects: true } });
+      const toggle = wrapper!.get(PUBLIC_SWITCH);
+      expect(toggle.attributes('aria-checked')).toBe('false');
+      await toggle.trigger('click');
+      await flushPromises();
+      expect(putPublic).toHaveBeenCalledWith('/v1/tenants/{id}/public-projects', {
+        params: { path: { id: 'alpha' } },
+        body: { allow_public_projects: true },
+      });
+      expect(toggle.attributes('aria-checked')).toBe('true');
+      expect(loadTenants).toHaveBeenCalled();
+    });
+
+    it('保存に失敗したら元の値に戻してエラーを出す', async () => {
+      putPublic.mockResolvedValue({ error: { message: 'failed' } });
+      const toggle = wrapper!.get(PUBLIC_SWITCH);
+      await toggle.trigger('click');
+      await flushPromises();
+      expect(toggle.attributes('aria-checked')).toBe('false');
+      expect(wrapper!.text()).toContain('保存できませんでした。');
+      expect(loadTenants).not.toHaveBeenCalled();
+    });
+
+    it('オーナー以外には表示しない', () => {
+      wrapper!.unmount();
+      wrapper = mountGeneral({ membership: 'Member', member_role: 'Admin' });
+      expect(wrapper.find(PUBLIC_SWITCH).exists()).toBe(false);
+      expect(wrapper.text()).not.toContain('インターネットへの公開を許可');
+    });
   });
 });

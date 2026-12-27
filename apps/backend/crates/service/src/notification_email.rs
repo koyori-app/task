@@ -313,6 +313,7 @@ mod tests {
             deleted_at: None,
             sprint_id: None,
             completed_at: None,
+            members_only: false,
             search_vector: None,
         }
     }
@@ -331,6 +332,9 @@ mod tests {
             inherit_tenant_members: true,
             default_status_id: None,
             default_done_status_id: None,
+            is_public: false,
+            public_attachments: false,
+            public_reviews: false,
         }
     }
 
@@ -345,6 +349,7 @@ mod tests {
             icon_storage_key: None,
             drive_quota_bytes: None,
             require_2fa: false,
+            allow_public_projects: false,
         }
     }
 

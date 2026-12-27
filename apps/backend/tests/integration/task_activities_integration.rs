@@ -1,7 +1,7 @@
 use crate::common::{TestApp, json_body};
 use axum::http::StatusCode;
 use chrono::{DateTime, Duration, Utc};
-use entity::task_activities;
+use entity::{projects, scopes::Scope, task_activities, tasks};
 use sea_orm::{
     ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, PaginatorTrait,
     QueryFilter, Statement, TransactionTrait, prelude::Uuid,
@@ -644,4 +644,59 @@ async fn archiving_a_missing_or_deleted_task_is_not_found() {
         let (status, _) = post_status(&app, &format!("{task_path}/{action}")).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
+}
+
+/// 書き込みスコープの無い PAT はアーカイブも解除もできず、履歴も残らない。
+#[tokio::test]
+async fn archiving_requires_write_scope() {
+    let (app, task_path, task_id) = setup_archive_task().await;
+    let task = tasks::Entity::find_by_id(task_id)
+        .one(&app.state.db)
+        .await
+        .expect("load task")
+        .expect("task");
+    let project = projects::Entity::find_by_id(task.project_id)
+        .one(&app.state.db)
+        .await
+        .expect("load project")
+        .expect("project");
+    let reader = app
+        .insert_pat(
+            task.created_by,
+            project.tenant_id,
+            vec![Scope::ReadTask],
+            None,
+        )
+        .await;
+    for action in ["archive", "unarchive"] {
+        let res = app
+            .post_json_with_bearer(
+                &format!("{task_path}/{action}"),
+                serde_json::json!({}),
+                &reader,
+            )
+            .await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{action}");
+    }
+    assert_eq!(count_activities(&app, task_id, "archived").await, 0);
+    assert_eq!(count_activities(&app, task_id, "unarchived").await, 0);
+
+    // 対照: 書き込みスコープがあれば通る
+    let writer = app
+        .insert_pat(
+            task.created_by,
+            project.tenant_id,
+            vec![Scope::WriteTask],
+            None,
+        )
+        .await;
+    let res = app
+        .post_json_with_bearer(
+            &format!("{task_path}/archive"),
+            serde_json::json!({}),
+            &writer,
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(count_activities(&app, task_id, "archived").await, 1);
 }

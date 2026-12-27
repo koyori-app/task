@@ -35,6 +35,7 @@ pub mod personal_tokens;
 pub mod project_events;
 pub mod project_members;
 pub mod projects;
+pub mod public;
 pub mod reactions;
 pub mod reauth;
 pub mod reviews;

@@ -209,7 +209,37 @@ pub enum DriveFolderErrors {
 }
 
 #[derive(IntoResponses)]
+pub enum DriveFolderUpdateErrors {
+    #[response(status = 401, description = "ログインまたはセッションが必要です")]
+    Unauthorized(#[to_schema] ServerError),
+    #[response(status = 403, description = "この操作は許可されていません")]
+    Forbidden(#[to_schema] ServerError),
+    #[response(status = 404, description = "リソースが見つかりません")]
+    NotFound(#[to_schema] ServerError),
+    #[response(
+        status = 409,
+        description = "移動でプロジェクトが変わり、フォルダか配下に共有がある（本文の `kind` に種類、数と置き場。動かす側は `revoke_shares: true` で共有を消して移し、移し先は `accept_destination_shares: true` で共有を消さずに移せる）、またはプロジェクトルートの移動"
+    )]
+    Conflict(#[to_schema] payload::drive_folders::FolderMoveConflict),
+    #[response(
+        status = 422,
+        description = "リクエストは受理できません（例: editor 権限は Phase 2 以降）"
+    )]
+    UnprocessableEntity(#[to_schema] ServerError),
+    #[response(
+        status = 500,
+        description = "サーバー側で問題が発生しました。時間をおいて再度お試しください"
+    )]
+    Internal(#[to_schema] ServerError),
+}
+
+#[derive(IntoResponses)]
 pub enum PublicShareErrors {
+    #[response(
+        status = 403,
+        description = "共有の作成者が、そのフォルダのプロジェクトに入れなくなっています"
+    )]
+    Forbidden(#[to_schema] ServerError),
     #[response(status = 404, description = "共有リンクが見つかりません")]
     NotFound(#[to_schema] ServerError),
     #[response(status = 410, description = "共有リンクの有効期限が切れています")]
