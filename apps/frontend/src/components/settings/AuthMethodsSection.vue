@@ -54,7 +54,7 @@ const oauthFailed = ref(false);
 const confirmingKey = ref<string | null>(null);
 const rowError = ref<Record<string, string>>({});
 const reauthError = ref<string | null>(null);
-/** 本人確認の後に続ける連携の追加。プロバイダーの一覧が届くまで待つ。 */
+/** 本人確認の後に続ける連携の追加。プロバイダーの一覧と連携一覧が届くまで待つ。 */
 const resumeLink = ref<Extract<ReauthResume, { kind: 'link' }> | null>(null);
 /** 本人確認の後に、初回のパスワードの欄を開く。 */
 const resumeSetPassword = ref(false);
@@ -150,8 +150,6 @@ async function resumeAfterReauth(
     resumeSetPassword.value = true;
     return;
   }
-  if (!notice)
-    flash.value = `本人確認ができました。${providerLabel(resume.provider)} の連携へ進みます。`;
   resumeLink.value = resume;
 }
 
@@ -179,11 +177,26 @@ watch(
 
 const providers = computed(() => providersQuery.data.value?.providers ?? []);
 
+// 本人確認の間に、別のタブで連携されたり、許可の一覧から外れたりしうる。両方の一覧が届いてから判じる
 watch(
-  [resumeLink, providers],
+  [
+    resumeLink,
+    providersQuery.data,
+    connectionsQuery.data,
+    providersQuery.isError,
+    connectionsQuery.isError,
+  ],
   () => {
     const pending = resumeLink.value;
     if (!pending) return;
+    if (!providersQuery.data.value || !connectionsQuery.data.value) {
+      if (!providersQuery.isError.value && !connectionsQuery.isError.value) return;
+      resumeLink.value = null;
+      reauthError.value =
+        '連携の状態を確かめられなかったため、連携を始めませんでした。時間をおいて再度お試しください。';
+      return;
+    }
+    resumeLink.value = null;
     // 印は書き換えられるので、印の URL は一覧の入口を選ぶのにだけ使い、送るのは一覧の値にする
     const provider = providers.value.find(
       (candidate) =>
@@ -191,8 +204,15 @@ watch(
         normalizeInstance(candidate.instance_url ?? '') ===
           normalizeInstance(pending.instanceUrl ?? ''),
     );
-    if (!provider) return;
-    resumeLink.value = null;
+    if (!provider) {
+      reauthError.value = `${providerLabel(pending.provider)} の連携先が見つかりませんでした。追加できる連携から選び直してください。`;
+      return;
+    }
+    if (connections.value.some((connection) => isLinkedVia(connection, provider))) {
+      flash.value = `本人確認ができました。${providerItemLabel(provider)} は既に連携しています。`;
+      return;
+    }
+    flash.value = `本人確認ができました。${providerItemLabel(provider)} の連携へ進みます。`;
     void onLink(provider);
   },
   { immediate: true },
