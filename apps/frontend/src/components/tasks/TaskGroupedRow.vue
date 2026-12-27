@@ -629,7 +629,7 @@ function selectFromKeyboard(event: KeyboardEvent) {
       </div>
     </div>
     <p
-      v-if="commentLengthError"
+      v-if="commentOpen && commentLengthError"
       role="alert"
       class="border-t bg-muted/20 px-3 pb-1.5 text-xs text-destructive"
     >
