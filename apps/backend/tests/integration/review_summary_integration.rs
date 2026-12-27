@@ -1282,6 +1282,10 @@ struct Scenario {
     /// 1 本目のラウンドがレビューした commit（既定は今の head の `REVIEWED_HEAD`）。
     /// 前の head を見た人のラウンドを作るのに使う
     first_head: Option<&'static str>,
+    /// ラウンドを作った後、ジョブを回す前に本人のセッションで送る `PATCH /v1/auth/me` の本文
+    profile_patch: Option<serde_json::Value>,
+    /// `second_round` の別のレビュワーに送る `PATCH /v1/auth/me` の本文
+    other_profile_patch: Option<serde_json::Value>,
 }
 
 const OTHER_GITHUB_ID: i64 = 9002;
@@ -1439,6 +1443,20 @@ async fn scenario(
                 .await
                 .expect("insert second finding");
             }
+            if let Some(patch) = opts.other_profile_patch {
+                app.reset_session_client();
+                app.login_session_no_content(&other.email, &other.password)
+                    .await;
+                let res = app.patch_json_with_session("/v1/auth/me", patch).await;
+                assert_eq!(
+                    res.status(),
+                    StatusCode::OK,
+                    "別のレビュワーの設定を更新する"
+                );
+                app.reset_session_client();
+                app.login_session_no_content(&reviewer.email, &reviewer.password)
+                    .await;
+            }
             other_id = Some(other.id);
         } else {
             let res = app
@@ -1457,6 +1475,11 @@ async fn scenario(
                 .await;
             assert_eq!(res.status(), StatusCode::CREATED);
         }
+    }
+
+    if let Some(patch) = opts.profile_patch {
+        let res = app.patch_json_with_session("/v1/auth/me", patch).await;
+        assert_eq!(res.status(), StatusCode::OK, "本人の設定を更新する");
     }
 
     job::review_summary::process(
@@ -1509,6 +1532,250 @@ async fn a_merge_ready_pull_request_is_approved_by_the_reviewer() {
         )],
         "レビューした commit を、App ではなくレビュワーのトークンで 1 回だけ承認する"
     );
+}
+
+// ── 本人の自動レビュー設定（TASK-685）─────────────────────────────────────
+
+/// 自動の承認・変更要求の 2 つのスイッチを指定した PATCH 本文。
+fn review_settings(auto_approve: bool, auto_request_changes: bool) -> serde_json::Value {
+    serde_json::json!({
+        "review_auto_approve": auto_approve,
+        "review_auto_request_changes": auto_request_changes,
+    })
+}
+
+/// 自動承認を OFF にした本人は、マージ可の PR でも承認しない（対照は上の
+/// `a_merge_ready_pull_request_is_approved_by_the_reviewer` で 1 件承認する）。
+#[serial_test::serial]
+#[tokio::test]
+async fn turning_off_auto_approve_skips_the_approval() {
+    let mock_server = MockServer::start().await;
+    scenario(
+        &mock_server,
+        serde_json::json!([{ "severity": "low", "title": "命名", "body": "本文" }]),
+        LINKED,
+        Scenario {
+            profile_patch: Some(serde_json::json!({ "review_auto_approve": false })),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    assert!(
+        approvals(&mock_server).await.is_empty(),
+        "承認を OFF にした本人の名義で承認しない"
+    );
+}
+
+/// 自動承認を OFF にしても、自動の変更要求は ON のままなら変更要求を出す。
+#[serial_test::serial]
+#[tokio::test]
+async fn turning_off_auto_approve_does_not_stop_change_requests() {
+    let mock_server = MockServer::start().await;
+    scenario(
+        &mock_server,
+        high(),
+        LINKED,
+        Scenario {
+            profile_patch: Some(serde_json::json!({ "review_auto_approve": false })),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let posted = approvals(&mock_server).await;
+    assert_eq!(posted.len(), 1);
+    assert_eq!(posted[0].0["event"], "REQUEST_CHANGES");
+    assert_eq!(posted[0].1, format!("Bearer {REVIEWER_TOKEN}"));
+}
+
+/// 2 つのスイッチの全 4 通りで、マージ可なら承認だけ、High なら変更要求だけが
+/// 対応するスイッチで決まる。本文は目印と理由を残し、将来の承認を約束しない。
+#[serial_test::serial]
+#[tokio::test]
+async fn review_automation_switches_control_each_action() {
+    for auto_approve in [false, true] {
+        for auto_request_changes in [false, true] {
+            for (severity, event) in [("low", "APPROVE"), ("high", "REQUEST_CHANGES")] {
+                let mock_server = MockServer::start().await;
+                scenario(
+                    &mock_server,
+                    serde_json::json!([{ "severity": severity, "title": "指摘", "body": "本文" }]),
+                    LINKED,
+                    Scenario {
+                        profile_patch: Some(review_settings(auto_approve, auto_request_changes)),
+                        ..Default::default()
+                    },
+                )
+                .await;
+
+                let expected = match event {
+                    "APPROVE" if auto_approve => 1,
+                    "REQUEST_CHANGES" if auto_request_changes => 1,
+                    _ => 0,
+                };
+                let posted = approvals(&mock_server).await;
+                assert_eq!(
+                    posted.len(),
+                    expected,
+                    "approve={auto_approve} request_changes={auto_request_changes} severity={severity}"
+                );
+                if let Some((body, auth)) = posted.first() {
+                    assert_eq!(body["event"], event);
+                    assert_eq!(body["commit_id"], REVIEWED_HEAD);
+                    assert_eq!(auth, &format!("Bearer {REVIEWER_TOKEN}"));
+                    if event == "REQUEST_CHANGES" {
+                        let text = body["body"].as_str().expect("body");
+                        assert!(text.contains("<!-- koyori-approval-revoked:"), "{text}");
+                        assert!(!text.contains("承認し直します"), "{text}");
+                        assert!(!text.contains("マージ可になれば承認します"), "{text}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// OFF にした人の期限切れトークンは更新しない（更新の呼び出しが 0 回）。
+#[serial_test::serial]
+#[tokio::test]
+async fn a_disabled_reviewers_expired_token_is_not_refreshed() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/login/oauth/access_token"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&mock_server)
+        .await;
+
+    scenario(
+        &mock_server,
+        serde_json::json!([{ "severity": "low", "title": "命名", "body": "本文" }]),
+        Some(ReviewerLink {
+            expires_in_secs: -60,
+        }),
+        Scenario {
+            profile_patch: Some(serde_json::json!({ "review_auto_approve": false })),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    assert!(
+        approvals(&mock_server).await.is_empty(),
+        "OFF の人は承認しない"
+    );
+}
+
+/// 最新のレビュワーが自動承認を OFF でも、前に取り消された他のレビュワーの承認は戻す。
+/// 逆に、前のレビュワーが OFF なら、最新の人だけを承認する。
+#[serial_test::serial]
+#[tokio::test]
+async fn re_approval_skips_only_the_disabled_reviewer() {
+    for (case, latest_patch, earlier_patch, expected) in [
+        (
+            "最新の人が OFF",
+            Some(review_settings(false, true)),
+            None,
+            vec![format!("Bearer {REVIEWER_TOKEN}")],
+        ),
+        (
+            "前の人が OFF",
+            None,
+            Some(review_settings(false, true)),
+            vec![format!("Bearer {OTHER_TOKEN}")],
+        ),
+    ] {
+        let mock_server = MockServer::start().await;
+        scenario(
+            &mock_server,
+            serde_json::json!([]),
+            LINKED,
+            Scenario {
+                reviews: Some(Box::new(move |marker, token| {
+                    if token == REVIEWER_TOKEN {
+                        serde_json::json!([
+                            review_json(REVIEWER_GITHUB_ID, "APPROVED", None),
+                            review_json(REVIEWER_GITHUB_ID, "CHANGES_REQUESTED", Some(marker)),
+                        ])
+                    } else {
+                        serde_json::json!([])
+                    }
+                })),
+                // 最新ラウンド（B）は指摘なし
+                second_round: Some((serde_json::json!([]), true)),
+                other_profile_patch: latest_patch,
+                profile_patch: earlier_patch,
+                ..Default::default()
+            },
+        )
+        .await;
+
+        let posted = approvals(&mock_server).await;
+        assert!(
+            posted
+                .iter()
+                .all(|(b, _)| b["event"] == "APPROVE" && b["commit_id"] == REVIEWED_HEAD),
+            "{case}"
+        );
+        let tokens: Vec<String> = posted.into_iter().map(|(_, t)| t).collect();
+        assert_eq!(tokens, expected, "{case}");
+    }
+}
+
+/// 変更要求と承認の取り消しも、OFF にした本人の分だけを飛ばす。
+/// 最新の人が OFF なら前の人の承認だけを取り消し、前の人が OFF なら最新の人だけが変更を求める。
+#[serial_test::serial]
+#[tokio::test]
+async fn change_requests_skip_only_the_disabled_reviewer() {
+    for (case, latest_patch, earlier_patch, expected_token, expected_text) in [
+        (
+            "最新の人が OFF",
+            Some(review_settings(true, false)),
+            None,
+            format!("Bearer {REVIEWER_TOKEN}"),
+            "取り下げ",
+        ),
+        (
+            "前の人が OFF",
+            None,
+            Some(review_settings(true, false)),
+            format!("Bearer {OTHER_TOKEN}"),
+            "変更を求めます",
+        ),
+    ] {
+        let mock_server = MockServer::start().await;
+        scenario(
+            &mock_server,
+            serde_json::json!([]),
+            LINKED,
+            Scenario {
+                second_round: Some((high(), true)),
+                other_profile_patch: latest_patch,
+                profile_patch: earlier_patch,
+                ..approved_only()
+            },
+        )
+        .await;
+
+        let posted = approvals(&mock_server).await;
+        assert_eq!(posted.len(), 1, "{case}");
+        let (body, auth) = &posted[0];
+        assert_eq!(body["event"], "REQUEST_CHANGES", "{case}");
+        assert_eq!(body["commit_id"], REVIEWED_HEAD, "{case}");
+        assert_eq!(auth, &expected_token, "{case}");
+        let text = body["body"].as_str().expect("body");
+        assert!(
+            text.contains("<!-- koyori-approval-revoked:"),
+            "{case}: {text}"
+        );
+        assert!(text.contains(expected_text), "{case}: {text}");
+        assert!(!text.contains("承認し直します"), "{case}: {text}");
+        assert!(
+            !text.contains("マージ可になれば承認します"),
+            "{case}: {text}"
+        );
+    }
 }
 
 /// GitHub の SHA-256 の repo（2026-12 から preview）の PR でも、64 桁の head とレビューした
@@ -2709,6 +2976,7 @@ async fn a_reviewer_revoked_on_an_older_head_must_review_the_new_head() {
                 // B が h2（今の head）を指摘なしでレビューした
                 second_round: Some((serde_json::json!([]), true)),
                 first_head: Some(OLD_HEAD),
+                ..Default::default()
             },
         )
         .await;
@@ -2768,6 +3036,7 @@ async fn a_revoked_reviewer_is_approved_after_reviewing_the_new_head() {
             // A 自身が h2 を指摘なしでレビューした
             second_round: Some((serde_json::json!([]), false)),
             first_head: Some(OLD_HEAD),
+            ..Default::default()
         },
     )
     .await;
@@ -3057,6 +3326,11 @@ mod other_projects {
             .expect("summary job");
         }
 
+        async fn patch_me(&self, body: serde_json::Value) {
+            let res = self.app.patch_json_with_session("/v1/auth/me", body).await;
+            assert_eq!(res.status(), StatusCode::OK, "本人の設定を更新する");
+        }
+
         /// 本人の名義で出されたレビューの状態を、出た順に。
         fn states(&self) -> Vec<String> {
             self.store
@@ -3318,6 +3592,84 @@ mod other_projects {
 
         fx.run(&fx.a, REPO_OWNER, REPO_NAME).await;
         assert_eq!(fx.states(), ["CHANGES_REQUESTED"]);
+        fx.finish().await;
+    }
+
+    /// ロックを待つ間に本人が自動承認を OFF にしたら、解放後も承認しない
+    /// （ロック取得後の設定の再読が最終判定）。
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn an_approval_rereads_the_review_setting_after_taking_the_lock() {
+        let fx = setup(None).await;
+        fx.round(&fx.b, PR_NUMBER, REVIEWED_HEAD, "low").await;
+        let held = fx.hold().await;
+        let before = fx.waiters().await;
+        let b = fx.spawn(&fx.b, limits());
+        fx.wait_for_waiters(before, 1).await;
+
+        fx.patch_me(serde_json::json!({ "review_auto_approve": false }))
+            .await;
+        held.commit().await.expect("release");
+        Fx::finished(b).await.expect("job B");
+        assert!(
+            fx.states().is_empty(),
+            "ロックの後に設定を読み直し、OFF なら承認しない: {:?}",
+            fx.states()
+        );
+        fx.finish().await;
+    }
+
+    /// ロックを待つ間に本人が凍結（削除を含む）されたら、解放後も承認しない。
+    /// 墓標の行には設定の列が残るので、凍結を判定で外す。
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn an_approval_rereads_the_suspension_after_taking_the_lock() {
+        let fx = setup(None).await;
+        fx.round(&fx.b, PR_NUMBER, REVIEWED_HEAD, "low").await;
+        let held = fx.hold().await;
+        let before = fx.waiters().await;
+        let b = fx.spawn(&fx.b, limits());
+        fx.wait_for_waiters(before, 1).await;
+
+        entity::users::Entity::update_many()
+            .col_expr(
+                entity::users::Column::IsSuspended,
+                sea_orm::sea_query::Expr::value(true),
+            )
+            .filter(entity::users::Column::Id.eq(fx.user))
+            .exec(&fx.app.state.db)
+            .await
+            .expect("suspend");
+        held.commit().await.expect("release");
+        Fx::finished(b).await.expect("job B");
+        assert!(
+            fx.states().is_empty(),
+            "ロックの後に凍結を読み直し、凍結された人では承認しない: {:?}",
+            fx.states()
+        );
+        fx.finish().await;
+    }
+
+    /// ロックを待つ間に本人が自動の変更要求を OFF にしたら、解放後も変更要求を出さない。
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn a_change_request_rereads_the_review_setting_after_taking_the_lock() {
+        let fx = setup(None).await;
+        fx.round(&fx.a, PR_NUMBER, REVIEWED_HEAD, "high").await;
+        let held = fx.hold().await;
+        let before = fx.waiters().await;
+        let a = fx.spawn(&fx.a, limits());
+        fx.wait_for_waiters(before, 1).await;
+
+        fx.patch_me(serde_json::json!({ "review_auto_request_changes": false }))
+            .await;
+        held.commit().await.expect("release");
+        Fx::finished(a).await.expect("job A");
+        assert!(
+            fx.states().is_empty(),
+            "ロックの後に設定を読み直し、OFF なら変更要求を出さない: {:?}",
+            fx.states()
+        );
         fx.finish().await;
     }
 

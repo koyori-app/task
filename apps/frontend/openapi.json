@@ -42237,7 +42237,7 @@
             "items": {
               "type": "string"
             },
-            "description": "購読するイベント（1 つ以上）"
+            "description": "購読するイベント（1 つ以上）: `task.created` / `comment.created` / `review.round_created` /\n`review.finding_changed`（指摘の状態が変わるたび）/ `review.ready_for_recheck`（同じ PR の\n未対応の指摘がなくなり、修正済みの確認を待つとき）。最後の 2 つは同時に指定できない"
           },
           "format": {
             "oneOf": [
@@ -48232,6 +48232,14 @@
             "type": ["boolean", "null"],
             "description": "開発者モード。省略したら変更しない。"
           },
+          "review_auto_approve": {
+            "type": ["boolean", "null"],
+            "description": "自動承認。省略したら変更しない。"
+          },
+          "review_auto_request_changes": {
+            "type": ["boolean", "null"],
+            "description": "自動の変更要求。省略したら変更しない。"
+          },
           "username": {
             "type": ["string", "null"],
             "format": "username"
@@ -48590,7 +48598,8 @@
             "type": ["array", "null"],
             "items": {
               "type": "string"
-            }
+            },
+            "description": "購読するイベント。使える値と、同時に指定できない組は作成と同じ"
           },
           "format": {
             "oneOf": [
@@ -48718,6 +48727,14 @@
           },
           "is_suspended": {
             "type": "boolean"
+          },
+          "review_auto_approve": {
+            "type": "boolean",
+            "description": "レビューがマージ可のとき、本人名義で自動承認する（再承認も含む）。"
+          },
+          "review_auto_request_changes": {
+            "type": "boolean",
+            "description": "未解決の High / Medium があるとき、本人名義で自動で変更を要求し、承認を取り消す。"
           },
           "totp_enabled": {
             "type": "boolean"
