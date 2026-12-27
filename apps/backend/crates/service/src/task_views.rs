@@ -16,16 +16,20 @@ use crate::access::tenant_role;
 pub async fn list<C: DbConn>(
     db: &C,
     project_id: Uuid,
-    user_id: Uuid,
+    read: &crate::access::ProjectRead,
 ) -> Result<Vec<project_task_views::Model>, AppError> {
     let db = db.conn();
-    let views = project_task_views::Entity::find()
-        .filter(project_task_views::Column::ProjectId.eq(project_id))
-        .filter(
+    let mut query = project_task_views::Entity::find()
+        .filter(project_task_views::Column::ProjectId.eq(project_id));
+    query = match read.user_id() {
+        Some(user_id) => query.filter(
             Condition::any()
                 .add(project_task_views::Column::CreatedBy.eq(user_id))
                 .add(project_task_views::Column::IsShared.eq(true)),
-        )
+        ),
+        None => query.filter(project_task_views::Column::IsShared.eq(true)),
+    };
+    let views = query
         .order_by_asc(project_task_views::Column::Name)
         .all(db)
         .await?;

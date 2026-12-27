@@ -4,6 +4,7 @@ use axum::{
     Json,
     extract::{Path, Query, State},
     http::StatusCode,
+    response::{IntoResponse, Response},
 };
 use axum_valid::Valid;
 use serde::Deserialize;
@@ -13,11 +14,12 @@ use validator::Validate;
 
 use crate::AppState;
 use crate::error::{AppError, ServerError};
-use crate::extractors::AuthUser;
+use crate::extractors::{AuthUser, ReadCredentials};
 use crate::openapi::{CrudErrors, InvalidInputError};
 use entity::review_findings::{FindingSeverity, FindingState};
 use entity::scopes::Scope;
 use payload::reviews::*;
+use service::access::{ProjectRead, ReadKind};
 
 #[derive(Debug, Deserialize, Validate, IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -35,6 +37,27 @@ pub struct PrQuery {
     pub host: Option<String>,
     /// 見るホストの URL（`https://github.com` など）。`repo` と一緒に使う
     pub host_url: Option<String>,
+}
+
+/// ラウンド一覧の取得範囲（`PrQuery` に `cursor` を足したもの）。
+#[derive(Debug, Deserialize, Validate, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ListReviewsQuery {
+    /// 対象 PR 番号（1 以上）
+    #[validate(range(min = 1))]
+    pub pr: i32,
+    /// 見るリポジトリ（`owner/name`）。既定は現在の連携先
+    ///
+    /// 連携を差し替える前のラウンドや、連携を張る前に溜めたラウンド（空文字で指定）を
+    /// 読むために使う。無いと「履歴として残る」と言いながら読む手段が無い（仕様 §5）。
+    pub repo: Option<String>,
+    /// 見るホスト（`github` / `forgejo` / `gitlab`）。`repo` と一緒に使う。省略すると現在の連携先、
+    /// 無ければ過去のラウンドから 1 つに決まるホスト（複数なら 409）
+    pub host: Option<String>,
+    /// 見るホストの URL（`https://github.com` など）。`repo` と一緒に使う
+    pub host_url: Option<String>,
+    /// 前のページの `X-Next-Cursor`。先頭ページでは付けない。
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Validate, IntoParams)]
@@ -77,15 +100,31 @@ fn parse_csv<T: std::str::FromStr>(
 }
 
 /// テナント配下のプロジェクトであることを確かめたうえで、レビューを読む権限を見る。
+/// 公開で読むときは `public_reviews` が有効であることを確かめる。
 async fn ensure_read_access(
     state: &AppState,
-    auth: &AuthUser,
+    credentials: &ReadCredentials,
     tenant_id: Uuid,
     project_id: Uuid,
-) -> Result<(), AppError> {
-    auth.require_scope(Scope::ReadReview)?;
-    auth.ensure_tenant_access(state, tenant_id, Some(project_id))
+) -> Result<ProjectRead, AppError> {
+    credentials
+        .authorize_read(
+            state,
+            tenant_id,
+            project_id,
+            Scope::ReadReview,
+            ReadKind::Reviews,
+        )
         .await
+}
+
+fn can_write_review(credentials: &ReadCredentials, read: &ProjectRead) -> bool {
+    match credentials {
+        ReadCredentials::Authenticated(auth) if read.user_id().is_some() => {
+            auth.require_scope(Scope::WriteReview).is_ok()
+        }
+        _ => false,
+    }
 }
 
 async fn ensure_write_access(
@@ -234,10 +273,15 @@ pub async fn carry_over_review(
     params(
         ("tenant_id" = Uuid, Path, description = "テナントID"),
         ("project_id" = Uuid, Path, description = "プロジェクトID"),
-        PrQuery,
+        ListReviewsQuery,
     ),
     responses(
-        (status = 200, description = "ラウンド一覧（新しい順）", body = [ReviewResponse]),
+        (
+            status = 200,
+            description = "ラウンド一覧（新しい順）。続きがあれば X-Next-Cursor",
+            body = [ReviewResponse],
+            headers(("X-Next-Cursor" = String, description = "次のページの `cursor`。最後のページでは付かない"))
+        ),
         (status = 400, description = "クエリが不正です（pr が 1 未満、repo が owner/name の形でない、repo 無しで host / host_url を指定したなど）", body = ServerError),
         (status = 409, description = "repo に合うホストが複数あり決められない（`ambiguous-pull-request-host`）", body = ServerError),
         CrudErrors,
@@ -245,11 +289,11 @@ pub async fn carry_over_review(
 )]
 pub async fn list_reviews(
     State(state): State<AppState>,
-    auth: AuthUser,
+    credentials: ReadCredentials,
     Path((tenant_id, project_id)): Path<(Uuid, Uuid)>,
-    Valid(Query(query)): Valid<Query<PrQuery>>,
-) -> Result<Json<Vec<ReviewResponse>>, AppError> {
-    ensure_read_access(&state, &auth, tenant_id, project_id).await?;
+    Valid(Query(query)): Valid<Query<ListReviewsQuery>>,
+) -> Result<Response, AppError> {
+    ensure_read_access(&state, &credentials, tenant_id, project_id).await?;
 
     // 一覧が見るのは既定で現在の連携先のラウンドだけ。連携を差し替えた後に旧リポジトリの
     // 同番 PR のラウンドが混ざらないようにする（仕様 §3。`repo` で明示もできる）
@@ -262,10 +306,25 @@ pub async fn list_reviews(
         query.host_url.as_deref(),
     )
     .await?;
-    Ok(Json(
-        service::review_rounds::list_rounds(&state.db, tenant_id, project_id, &repo, query.pr)
-            .await?,
-    ))
+    let (rounds, next_cursor) = service::review_rounds::list_rounds(
+        &state.db,
+        tenant_id,
+        project_id,
+        &repo,
+        query.pr,
+        query.cursor.as_deref(),
+    )
+    .await?;
+    let mut response = Json(rounds).into_response();
+    if let Some(cursor) = next_cursor {
+        response.headers_mut().insert(
+            "x-next-cursor",
+            cursor
+                .parse()
+                .map_err(|_| AppError::Internal(anyhow::anyhow!("invalid cursor")))?,
+        );
+    }
+    Ok(response)
 }
 
 #[axum::debug_handler]
@@ -289,11 +348,11 @@ pub async fn list_reviews(
 )]
 pub async fn get_review_summary(
     State(state): State<AppState>,
-    auth: AuthUser,
+    credentials: ReadCredentials,
     Path((tenant_id, project_id)): Path<(Uuid, Uuid)>,
     Valid(Query(query)): Valid<Query<PrQuery>>,
 ) -> Result<Json<ReviewSummaryResponse>, AppError> {
-    ensure_read_access(&state, &auth, tenant_id, project_id).await?;
+    ensure_read_access(&state, &credentials, tenant_id, project_id).await?;
 
     let repo = service::review_rounds::resolve_repo_scope(
         &state.db,
@@ -367,10 +426,10 @@ pub async fn get_review_summary(
 )]
 pub async fn list_reviewed_pull_requests(
     State(state): State<AppState>,
-    auth: AuthUser,
+    credentials: ReadCredentials,
     Path((tenant_id, project_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<Vec<ReviewedPullRequest>>, AppError> {
-    ensure_read_access(&state, &auth, tenant_id, project_id).await?;
+    ensure_read_access(&state, &credentials, tenant_id, project_id).await?;
     Ok(Json(
         service::reviews::reviewed_pull_requests(
             &state.db,
@@ -503,10 +562,11 @@ pub async fn list_cross_tenant_reviewed_pull_requests(
 )]
 pub async fn get_review(
     State(state): State<AppState>,
-    auth: AuthUser,
+    credentials: ReadCredentials,
     Path((tenant_id, project_id, review_id)): Path<(Uuid, Uuid, Uuid)>,
 ) -> Result<Json<ReviewDetailResponse>, AppError> {
-    ensure_read_access(&state, &auth, tenant_id, project_id).await?;
+    let read = ensure_read_access(&state, &credentials, tenant_id, project_id).await?;
+    let can_write = can_write_review(&credentials, &read);
 
     Ok(Json(
         service::review_rounds::round_detail(
@@ -514,8 +574,8 @@ pub async fn get_review(
             tenant_id,
             project_id,
             review_id,
-            auth.user_id,
-            auth.require_scope(Scope::WriteReview).is_ok(),
+            read.user_id(),
+            can_write,
         )
         .await?,
     ))
@@ -542,11 +602,12 @@ pub async fn get_review(
 )]
 pub async fn list_review_findings(
     State(state): State<AppState>,
-    auth: AuthUser,
+    credentials: ReadCredentials,
     Path((tenant_id, project_id)): Path<(Uuid, Uuid)>,
     Valid(Query(query)): Valid<Query<FindingListQuery>>,
 ) -> Result<Json<Vec<FindingResponse>>, AppError> {
-    ensure_read_access(&state, &auth, tenant_id, project_id).await?;
+    let read = ensure_read_access(&state, &credentials, tenant_id, project_id).await?;
+    let can_write = can_write_review(&credentials, &read);
 
     let states = parse_csv::<FindingState>("state", query.state.as_deref())?;
     let severities = parse_csv::<FindingSeverity>("severity", query.severity.as_deref())?;
@@ -570,8 +631,8 @@ pub async fn list_review_findings(
             query.pr,
             states,
             severities,
-            auth.user_id,
-            auth.require_scope(Scope::WriteReview).is_ok(),
+            read.user_id(),
+            can_write,
         )
         .await?,
     ))

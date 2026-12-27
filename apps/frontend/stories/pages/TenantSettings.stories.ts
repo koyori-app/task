@@ -423,15 +423,19 @@ export const DeleteAsksForReauth: Story = {
 };
 
 export const AccessTogglesDisabled: Story = {
-  name: 'アクセスの切り替え（未実装）',
+  name: 'アクセスの切り替え（公開の許可と未実装の項目）',
   beforeEach: mockFetch(),
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    const toggle = await canvas.findByRole('switch', { name: 'ゲスト用の共有リンクを許す' });
+    const publicToggle = await canvas.findByRole('switch', {
+      name: 'インターネットへの公開を許可',
+    });
+    await expect(publicToggle).toHaveAttribute('aria-checked', 'false');
+    await expect(publicToggle).toBeEnabled();
 
-    await expect(toggle).toHaveAttribute('aria-checked', 'false');
+    const toggle = await canvas.findByRole('switch', { name: 'メールのドメインで参加を許す' });
     await expect(toggle).toBeDisabled();
-    // API ができるまでは表示だけで状態は変えない
+    // 未実装の項目は表示だけで状態は変えない
     await expect(canvas.queryByText('保存されていない変更があります')).not.toBeInTheDocument();
   },
 };

@@ -13,6 +13,7 @@ use entity::{scopes::Scope, tenants, users};
 use std::collections::HashSet;
 
 use crate::auth_helpers::explicit_member_project_ids;
+use crate::client_ip::ClientIp;
 use crate::middlewares::sentry_context;
 use crate::{AppState, error::AppError};
 use common::ids::{ProjectId, TenantId};
@@ -405,6 +406,252 @@ impl FromRequestParts<AppState> for ProjectAccess {
         .map_err(IntoResponse::into_response)?;
         sentry_context::set_tenant(tenant_id.into());
         Ok(Self { auth, access })
+    }
+}
+
+/// 公開読み取りの口で、資格情報の失敗を区別して保持する。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadFailure {
+    /// Authorization ヘッダーが重複・不正な形式・空の Bearer。
+    MalformedAuthorization,
+    /// Bearer トークンを検証できなかった（無効・期限切れ・束縛先なし・BOT の束縛不整合）。
+    Bearer,
+    /// セッションの利用者が存在しない・失効した。
+    Session,
+    /// 検証済みの半認証セッション（2FA 未完了）。
+    HalfSession,
+}
+
+/// 公開対象の GET 用の資格情報。匿名相当と認証失敗を区別し、認証失敗で匿名に落とさない。
+pub enum ReadCredentials {
+    Authenticated(AuthUser),
+    Anonymous { client_key: String },
+    Failed(ReadFailure),
+}
+
+impl ReadCredentials {
+    /// 表示用 ID を引く前に、認証失敗（401）と scope（403）だけを見る。
+    /// 匿名はここで回数制限を数える（逆引きの 404 も上限に数えるため）。
+    pub async fn check_read_preconditions(
+        &self,
+        state: &AppState,
+        scopes: &[Scope],
+    ) -> Result<(), AppError> {
+        match self {
+            Self::Authenticated(auth) => {
+                for scope in scopes {
+                    auth.require_scope(*scope)?;
+                }
+                Ok(())
+            }
+            Self::Failed(_) => Err(AppError::Unauthorized),
+            Self::Anonymous { client_key } => {
+                service::public_access::try_acquire_public_read(&state.redis_client, client_key)
+                    .await
+            }
+        }
+    }
+
+    /// [`Self::check_read_preconditions`] で数え済みの要求向け: 匿名の回数制限を重ねて数えない。
+    pub async fn authorize_read_scopes_prechecked(
+        &self,
+        state: &AppState,
+        tenant_id: Uuid,
+        project_id: Uuid,
+        scopes: &[Scope],
+        kind: service::access::ReadKind,
+    ) -> Result<service::access::ProjectRead, AppError> {
+        self.authorize_read_scopes_inner(state, tenant_id, project_id, scopes, kind, false)
+            .await
+    }
+
+    /// 認証済みなら scope と束縛を確かめ、service の読み取り認可へ渡す。
+    /// 匿名は回数制限を数えてから認可する。認証失敗は 401（匿名へ再送しない）。
+    pub async fn authorize_read_scopes(
+        &self,
+        state: &AppState,
+        tenant_id: Uuid,
+        project_id: Uuid,
+        scopes: &[Scope],
+        kind: service::access::ReadKind,
+    ) -> Result<service::access::ProjectRead, AppError> {
+        self.authorize_read_scopes_inner(state, tenant_id, project_id, scopes, kind, true)
+            .await
+    }
+
+    async fn authorize_read_scopes_inner(
+        &self,
+        state: &AppState,
+        tenant_id: Uuid,
+        project_id: Uuid,
+        scopes: &[Scope],
+        kind: service::access::ReadKind,
+        count_anonymous: bool,
+    ) -> Result<service::access::ProjectRead, AppError> {
+        match self {
+            Self::Authenticated(auth) => {
+                for scope in scopes {
+                    auth.require_scope(*scope)?;
+                }
+                auth.ensure_token_binding(tenant_id, Some(project_id))?;
+                let read = service::access::authorize_project_read(
+                    &state.db,
+                    Some(auth.access_subject()),
+                    tenant_id,
+                    project_id,
+                    kind,
+                )
+                .await?;
+                sentry_context::set_tenant(tenant_id);
+                Ok(read)
+            }
+            Self::Anonymous { client_key } => {
+                if count_anonymous {
+                    service::public_access::try_acquire_public_read(
+                        &state.redis_client,
+                        client_key,
+                    )
+                    .await?;
+                }
+                let read = service::access::authorize_project_read(
+                    &state.db, None, tenant_id, project_id, kind,
+                )
+                .await?;
+                sentry_context::set_tenant(tenant_id);
+                Ok(read)
+            }
+            Self::Failed(_) => Err(AppError::Unauthorized),
+        }
+    }
+
+    pub async fn authorize_read(
+        &self,
+        state: &AppState,
+        tenant_id: Uuid,
+        project_id: Uuid,
+        scope: Scope,
+        kind: service::access::ReadKind,
+    ) -> Result<service::access::ProjectRead, AppError> {
+        self.authorize_read_scopes(state, tenant_id, project_id, &[scope], kind)
+            .await
+    }
+}
+
+impl FromRequestParts<AppState> for ReadCredentials {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let client_key = ClientIp::from_request_parts(parts, state)
+            .await
+            .unwrap_or_else(|never| match never {})
+            .rate_limit_key();
+        let headers: Vec<_> = parts.headers.get_all(AUTHORIZATION).iter().collect();
+        if headers.len() > 1 {
+            return Ok(Self::Failed(ReadFailure::MalformedAuthorization));
+        }
+        if let Some(value) = headers.first() {
+            let Ok(raw) = value.to_str() else {
+                return Ok(Self::Failed(ReadFailure::MalformedAuthorization));
+            };
+            let Some(token) = raw.strip_prefix("Bearer ").map(str::trim) else {
+                return Ok(Self::Failed(ReadFailure::MalformedAuthorization));
+            };
+            if token.is_empty() {
+                return Ok(Self::Failed(ReadFailure::MalformedAuthorization));
+            }
+            let token = token.to_owned();
+            let result = if token.starts_with(DEVICE_TOKEN_PREFIX) {
+                device_token_user(state, &token).await
+            } else if token.starts_with(ACCESS_TOKEN_PREFIX) {
+                if parts.extensions.get::<McpAudience>().is_none() {
+                    Err(AuthError::Unauthorized)
+                } else {
+                    match authenticate_access_token(&state.db, &state.settings, &token).await {
+                        Ok(record) => personal_token_user(state, record).await,
+                        Err(err) => Err(err),
+                    }
+                }
+            } else {
+                match authenticate_personal_token(
+                    &state.db,
+                    &state.settings.personal_token_secret,
+                    &token,
+                )
+                .await
+                {
+                    Ok(record) => personal_token_user(state, record).await,
+                    Err(err) => Err(err),
+                }
+            };
+            return match result {
+                Ok(auth) => {
+                    sentry_context::set_user(auth.user_id);
+                    if let AuthMethod::PersonalToken { tenant_ids, .. } = &auth.method
+                        && let [tenant_id] = tenant_ids.as_slice()
+                    {
+                        sentry_context::set_tenant(*tenant_id);
+                    }
+                    Ok(Self::Authenticated(auth))
+                }
+                Err(AuthError::Suspended) => Err(AuthError::Suspended.into_response()),
+                Err(AuthError::Internal(e)) => Err(AuthError::Internal(e).into_response()),
+                // BOT の PAT 束縛不整合は AuthUser と同じく 403 のまま返す
+                Err(AuthError::Forbidden) => Err(AuthError::Forbidden.into_response()),
+                Err(_) => Ok(Self::Failed(ReadFailure::Bearer)),
+            };
+        }
+        let session = match Session::from_request_parts(parts, state).await {
+            Ok(session) => session,
+            Err(_) => {
+                return Err(
+                    AuthError::Internal(anyhow::anyhow!("session layer missing")).into_response(),
+                );
+            }
+        };
+        let Some(user_id) = session.get::<Uuid>("user_id") else {
+            return Ok(Self::Anonymous { client_key });
+        };
+        let issued_at_ms = session.get::<i64>("issued_at_ms").unwrap_or(0);
+        let user = match service::account::find_user(&state.db, user_id).await {
+            Ok(Some(user)) => user,
+            Ok(None) => {
+                return Ok(Self::Failed(if session_is_half_authed(&session) {
+                    ReadFailure::HalfSession
+                } else {
+                    ReadFailure::Session
+                }));
+            }
+            Err(err) => return Err(AuthError::Internal(err.into()).into_response()),
+        };
+        if user.is_bot() || user.is_suspended {
+            return Err(AuthError::Suspended.into_response());
+        }
+        if let Some(revoked_at) = user.sessions_revoked_at
+            && issued_at_ms < revoked_at.timestamp_millis()
+        {
+            return Ok(Self::Failed(if session_is_half_authed(&session) {
+                ReadFailure::HalfSession
+            } else {
+                ReadFailure::Session
+            }));
+        }
+        if session_is_half_authed(&session) {
+            // 検証済みの半認証（利用者あり・停止なし・失効なし）は匿名相当として扱う。
+            // 検証に失敗した半認証は上の分岐で Failed(HalfSession) になる。
+            sentry_context::set_user(user.id);
+            return Ok(Self::Anonymous { client_key });
+        }
+        sentry_context::set_user(user.id);
+        Ok(Self::Authenticated(AuthUser {
+            user_id: user.id,
+            username: user.username,
+            method: AuthMethod::Session,
+            is_bot: false,
+            totp_enabled: user.totp_enabled,
+        }))
     }
 }
 

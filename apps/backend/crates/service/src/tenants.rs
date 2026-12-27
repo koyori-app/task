@@ -46,6 +46,7 @@ pub async fn create(
         icon_storage_key: Set(None),
         drive_quota_bytes: Set(None),
         require_2fa: Set(false),
+        allow_public_projects: Set(false),
     };
     let model = tenant.insert(&txn).await?;
     tenant_members::ActiveModel {

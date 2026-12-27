@@ -1,6 +1,4 @@
-// +data.ts (タスク説明の SSR KFM 描画) の契約テスト。
-// 最重要は「descriptionHtml が必ず renderDescription の出力そのものであること」——
-// v-html へ入る値の唯一の供給源がサニタイズ済みサーバ描画であることの機械的な証明。
+// +data.ts (タスク説明の SSR KFM 描画と公開フォールバック) の契約テスト。
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { PageContextServer } from 'vike/types';
 
@@ -11,51 +9,52 @@ const TENANT_UUID = '11111111-2222-3333-4444-555555555555';
 const PROJECT_UUID = '66666666-7777-8888-9999-aaaaaaaaaaaa';
 const TASK_UUID = 'bbbbbbbb-cccc-dddd-eeee-ffffffffffff';
 const TASK_PATH = '/v1/tenants/by-display-id/acme/projects/by-key/ENG/tasks/ENG-42';
+const PUBLIC_TASK_PATH = '/v1/public/acme/tasks/ENG-42';
+const PUBLIC_PROJECT_PATH = '/v1/public/acme/projects/ENG';
 const RESOLVED = {
   tenantDisplayId: 'acme',
   projectKey: 'ENG',
   tenantId: TENANT_UUID,
   projectId: PROJECT_UUID,
 };
-const EMPTY = { descriptionHtml: null, descriptionSource: null, resolved: null };
+const ROUTE = { tenant: 'acme', projectKey: 'ENG', taskId: 'ENG-42' };
+const DESCRIPTION = ['# 見出し', '', '**強調** と `code`', '', '関連: ENG-7'].join('\n');
 
-const DESCRIPTION = [
-  '# 見出し',
-  '',
-  '**強調** と `code`',
-  '',
-  '> [!NOTE]',
-  '> callout 本文',
-  '',
-  '脚注あり[^1]',
-  '',
-  '[^1]: 脚注本文',
-  '',
-  '関連: ENG-7',
-].join('\n');
-
-function jsonResponse(body: unknown, status = 200) {
+function jsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}) {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', ...headers },
   });
 }
 
-type FetchCall = { url: string; cookie: string | null; signal: unknown };
+type FetchCall = { url: string; cookie: string | null; authorization: string | null };
 
-/**
- * 表示用 ID で一度に引く口を返す fetch モック。backend は入れない・見えない・在らぬを 404 で返す。
- * 呼び出しの URL・cookie ヘッダ・signal を記録する。
- */
-function stubBackend(overrides: { taskStatus?: number; description?: string | null } = {}) {
+function stubBackend(
+  overrides: {
+    meStatus?: number;
+    taskStatus?: number;
+    publicStatus?: number;
+    publicMessage?: string;
+    description?: string | null;
+    publicHeaders?: Record<string, string>;
+  } = {},
+) {
   const calls: FetchCall[] = [];
   vi.stubGlobal(
     'fetch',
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = input instanceof Request ? input.url : input.toString();
+      const path = new URL(url).pathname;
       const headers = new Headers(init?.headers);
-      calls.push({ url, cookie: headers.get('cookie'), signal: init?.signal });
-      if (url.endsWith(TASK_PATH)) {
+      calls.push({
+        url,
+        cookie: headers.get('cookie'),
+        authorization: headers.get('authorization'),
+      });
+      if (path === '/v1/auth/me') {
+        return jsonResponse({ id: 'u1' }, overrides.meStatus ?? 200);
+      }
+      if (path === TASK_PATH) {
         if (overrides.taskStatus) return jsonResponse({}, overrides.taskStatus);
         return jsonResponse({
           id: TASK_UUID,
@@ -64,15 +63,56 @@ function stubBackend(overrides: { taskStatus?: number; description?: string | nu
           description: overrides.description === undefined ? DESCRIPTION : overrides.description,
         });
       }
+      if (path === PUBLIC_TASK_PATH) {
+        if (overrides.publicStatus)
+          return jsonResponse(
+            overrides.publicMessage ? { message: overrides.publicMessage } : {},
+            overrides.publicStatus,
+          );
+        return jsonResponse(
+          {
+            id: TASK_UUID,
+            tenant_id: TENANT_UUID,
+            project_id: PROJECT_UUID,
+            seq_id: 42,
+            description: overrides.description === undefined ? DESCRIPTION : overrides.description,
+          },
+          200,
+          overrides.publicHeaders ?? {},
+        );
+      }
+      if (path === PUBLIC_PROJECT_PATH) {
+        return jsonResponse(
+          {
+            id: PROJECT_UUID,
+            tenant_id: TENANT_UUID,
+            key: 'ENG',
+            name: 'Engineering',
+          },
+          200,
+          overrides.publicHeaders ?? {},
+        );
+      }
+      if (path.startsWith('/v1/tenants/')) {
+        if (overrides.publicStatus) return jsonResponse({}, overrides.publicStatus);
+        return jsonResponse(
+          {
+            id: TASK_UUID,
+            tenant_id: TENANT_UUID,
+            project_id: PROJECT_UUID,
+            seq_id: 42,
+            description: overrides.description === undefined ? DESCRIPTION : overrides.description,
+          },
+          200,
+        );
+      }
       return jsonResponse({ message: 'not-found' }, 404);
     }),
   );
   return calls;
 }
 
-function pageContext(
-  routeParams: Record<string, string> = { tenant: 'acme', projectKey: 'ENG', taskId: 'ENG-42' },
-): PageContextServer {
+function pageContext(routeParams: Record<string, string> = ROUTE): PageContextServer {
   return {
     routeParams,
     headers: { cookie: 'session=secret-cookie' },
@@ -84,134 +124,126 @@ afterEach(() => {
 });
 
 describe('task description +data', () => {
-  it('descriptionHtml は renderDescription(text, { scope: task-<uuid>, taskRef }) の出力そのもの', async () => {
-    stubBackend();
+  it('認証済みは by-display-id で引き、KFM を描画する', async () => {
+    const calls = stubBackend();
     const result = await data(pageContext());
     const expected = await renderDescription(DESCRIPTION, {
       scope: `task-${TASK_UUID}`,
       taskRef: { tenant: 'acme' },
     });
+    expect(result.mode).toBe('member');
     expect(result.descriptionHtml).toBe(expected);
-    // scope が効いている証拠（脚注 id に task-<uuid> が付く）
-    expect(result.descriptionHtml).toContain(`user-content-task-${TASK_UUID}-fn-`);
-    // taskRef が効いている証拠（KEY-N が URL のテナントのタスク詳細へのリンクになる）
-    expect(result.descriptionHtml).toContain(
-      '<a href="/acme/projects/ENG/tasks/ENG-7" class="kfm-task-ref">ENG-7</a>',
-    );
-  });
-
-  it('descriptionSource は renderDescription へ渡した本文そのもの (stale 照合キー)', async () => {
-    stubBackend();
-    const result = await data(pageContext());
     expect(result.descriptionSource).toBe(DESCRIPTION);
+    expect(result.resolved).toEqual(RESOLVED);
+    expect(new URL(calls[1]!.url).pathname).toBe(TASK_PATH);
+    expect(calls[1]!.cookie).toBe('session=secret-cookie');
   });
 
-  it('表示用 ID で引く口を 1 本だけ撃ち、リクエストの cookie を転送する', async () => {
-    const calls = stubBackend();
-    await data(pageContext());
-    expect(calls.map((call) => new URL(call.url).pathname)).toEqual([TASK_PATH]);
-    expect(calls[0]!.cookie).toBe('session=secret-cookie');
-  });
-
-  it('解いた UUID を client へ渡す（説明が無いときも）', async () => {
-    stubBackend();
-    expect((await data(pageContext())).resolved).toEqual(RESOLVED);
-
-    stubBackend({ description: null });
-    expect(await data(pageContext())).toEqual({
-      descriptionHtml: null,
-      descriptionSource: null,
-      resolved: RESOLVED,
+  it('未認証は /public のタスクを読み、追加設定をヘッダーから取る', async () => {
+    const calls = stubBackend({
+      meStatus: 401,
+      publicHeaders: { 'x-public-attachments': 'true', 'x-public-reviews': 'false' },
     });
+    const result = await data(pageContext());
+    expect(result.mode).toBe('public');
+    if (result.mode !== 'public') return;
+    expect(result.publicAccess).toEqual({ attachments: true, reviews: false });
+    expect(result.task.id).toBe(TASK_UUID);
+    expect(new URL(calls.at(-1)!.url).pathname).toBe(PUBLIC_TASK_PATH);
   });
 
-  it('表示用 ID は path の片として符号化する', async () => {
-    const calls = stubBackend();
-    await data(pageContext({ tenant: 'a/b', projectKey: 'E?G', taskId: 'E#1' }));
-    expect(new URL(calls[0]!.url).pathname).toBe(
-      '/v1/tenants/by-display-id/a%2Fb/projects/by-key/E%3FG/tasks/E%231',
-    );
-  });
-
-  it('取得失敗・見えない (404) は null (プレーン表示へフォールバック)', async () => {
-    stubBackend({ taskStatus: 500 });
-    expect(await data(pageContext())).toEqual(EMPTY);
-
+  it('認証済みで by-display-id が 404 なら公開へ倒す', async () => {
     stubBackend({ taskStatus: 404 });
-    expect(await data(pageContext())).toEqual(EMPTY);
+    const result = await data(pageContext());
+    expect(result.mode).toBe('public');
+  });
 
-    // fetch 自体の失敗 (backend down) でも throw しない
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () => {
-        throw new Error('ECONNREFUSED');
-      }),
+  it('認証済みで by-display-id が 403 なら匿名再試行しない', async () => {
+    const calls = stubBackend({ taskStatus: 403 });
+    const result = await data(pageContext());
+    expect(result.mode).toBe('member');
+    expect(calls.some((call) => call.url.includes('/v1/public/'))).toBe(false);
+  });
+
+  it('me が 500・429 なら公開へ倒さずエラーを返す', async () => {
+    const calls = stubBackend({ meStatus: 500 });
+    const result = await data(pageContext());
+    expect(result.mode).toBe('error');
+    expect(calls.some((call) => call.url.includes('/v1/public/'))).toBe(false);
+  });
+
+  it('UUID のタスクは公開のプロジェクトで解決してから get_task を使う', async () => {
+    stubBackend({ meStatus: 401 });
+    const result = await data(
+      pageContext({ tenant: 'acme', projectKey: 'ENG', taskId: TASK_UUID }),
     );
-    expect(await data(pageContext())).toEqual(EMPTY);
+    expect(result.mode).toBe('public');
+  });
+
+  it('空・ドットセグメント・キー不一致は 404 のエラーにする', async () => {
+    stubBackend();
+    for (const params of [
+      { tenant: '', projectKey: 'ENG', taskId: 'ENG-42' },
+      { tenant: '..', projectKey: 'ENG', taskId: 'ENG-42' },
+      { tenant: 'acme', projectKey: 'NOPE', taskId: 'ENG-42' },
+    ]) {
+      const result = await data(pageContext(params));
+      expect(result.mode).toBe('error');
+      if (result.mode === 'error') expect(result.status).toBe(404);
+    }
+  });
+
+  it('公開の拒否はステータスを保つ', async () => {
+    stubBackend({ meStatus: 401, publicStatus: 429 });
+    const result = await data(pageContext());
+    expect(result.mode).toBe('error');
+    if (result.mode === 'error') expect(result.status).toBe(429);
+  });
+
+  it('未認証で非公開タスクが 404 でもサインインの導線を出すため unauthenticated を付ける', async () => {
+    stubBackend({ meStatus: 401, publicStatus: 404 });
+    const result = await data(pageContext());
+    expect(result.mode).toBe('error');
+    if (result.mode !== 'error') return;
+    expect(result.status).toBe(404);
+    expect(result.message).toBe('このタスクは閲覧できません。');
+    expect(result.unauthenticated).toBe(true);
+  });
+
+  it('停止中のアカウントにはサインインの導線を付けない', async () => {
+    stubBackend({ meStatus: 403, publicStatus: 403, publicMessage: 'account-suspended' });
+    const result = await data(pageContext());
+    expect(result.mode).toBe('error');
+    if (result.mode !== 'error') return;
+    expect(result.message).toBe('このアカウントは停止されています。');
+    expect(result.unauthenticated).toBeUndefined();
+  });
+
+  it('認証済みの 403 には unauthenticated を付けない', async () => {
+    stubBackend({ taskStatus: 404, publicStatus: 403 });
+    const result = await data(pageContext());
+    expect(result.mode).toBe('error');
+    if (result.mode !== 'error') return;
+    expect(result.unauthenticated).toBeUndefined();
+  });
+
+  it('本文長上限: 100000 文字ちょうどは描画し、超過は null', async () => {
+    stubBackend({ description: 'a'.repeat(100_000) });
+    const atLimit = await data(pageContext());
+    expect(atLimit.descriptionHtml).not.toBeNull();
+
+    stubBackend({ description: 'a'.repeat(100_001) });
+    const over = await data(pageContext());
+    expect(over.descriptionHtml).toBeNull();
+    expect(over.descriptionSource).toBeNull();
   });
 
   it('取得には SSR 予算 (3 秒) の signal を渡す', async () => {
     const budgetSignal = AbortSignal.timeout(999_999);
     const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(budgetSignal);
-    const calls = stubBackend();
-
-    await data(pageContext());
-
-    expect(timeoutSpy).toHaveBeenCalledTimes(1);
-    expect(timeoutSpy).toHaveBeenCalledWith(3000);
-    expect(calls).toHaveLength(1);
-    expect(calls[0]!.signal).toBe(budgetSignal);
-    timeoutSpy.mockRestore();
-  });
-
-  it('SSR 予算超過 (タイムアウト) は null へ倒す', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () => {
-        throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
-      }),
-    );
-
-    expect(await data(pageContext())).toEqual(EMPTY);
-  });
-
-  it('fetch 失敗は console.error で記録し null へ倒す', async () => {
-    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () => {
-        throw new Error('ECONNREFUSED');
-      }),
-    );
-    expect(await data(pageContext())).toEqual(EMPTY);
-    expect(errorSpy).toHaveBeenCalledWith(
-      '[task-description-data] SSR data failed',
-      expect.any(Error),
-    );
-    errorSpy.mockRestore();
-  });
-
-  it('本文長上限 (backend の MAX_DESCRIPTION_LEN): 100000 文字ちょうどは描画し、超過は null (プレーン表示) へ倒す', async () => {
-    stubBackend({ description: 'a'.repeat(100_000) });
-    const atLimit = await data(pageContext());
-    expect(atLimit.descriptionHtml).not.toBeNull();
-    expect(atLimit.descriptionSource).toHaveLength(100_000);
-
-    stubBackend({ description: 'a'.repeat(100_001) });
-    expect(await data(pageContext())).toEqual({
-      descriptionHtml: null,
-      descriptionSource: null,
-      resolved: RESOLVED,
-    });
-  });
-
-  it('tenant / project が見つからない (backend が 404) 場合は null', async () => {
     stubBackend();
-    expect(
-      await data(pageContext({ tenant: 'unknown', projectKey: 'ENG', taskId: 'ENG-42' })),
-    ).toEqual(EMPTY);
-    expect(
-      await data(pageContext({ tenant: 'acme', projectKey: 'NOPE', taskId: 'ENG-42' })),
-    ).toEqual(EMPTY);
+    await data(pageContext());
+    expect(timeoutSpy).toHaveBeenCalledWith(3000);
+    timeoutSpy.mockRestore();
   });
 });

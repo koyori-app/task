@@ -81,7 +81,7 @@ const props = defineProps<{
   /** 返信の失敗（スレッドの ID → 文言）。そのスレッドの中と、一覧の入力欄の下に出す */
   replyErrors?: Record<string, string>;
   /**
-   * 編集・削除の処理中と失敗（コメントの ID → 状態）。失敗は当該コメントの中に出し、
+   * 編集・削除・表示制限の変更の処理中と失敗（コメントの ID → 状態）。失敗は当該コメントの中に出し、
    * スレッドの中の返信の分は一覧の入力欄の下にも出す
    */
   commentOperations?: Record<string, CommentOperation>;
@@ -89,7 +89,11 @@ const props = defineProps<{
    * 投稿の確定（useTaskComments.submitComment）。成功で true を返したら
    * 下書きを消す。失敗時は下書きを残し、submitError が拒否理由を表示する。
    */
-  onSubmit: (body: string, parentCommentId?: string | null) => Promise<boolean>;
+  onSubmit: (
+    body: string,
+    parentCommentId?: string | null,
+    membersOnly?: boolean,
+  ) => Promise<boolean>;
   /** 編集の確定（useTaskComments.updateComment） */
   onUpdate: (commentId: string, body: string) => Promise<boolean>;
   /** 削除の確定（useTaskComments.deleteComment） */
@@ -102,10 +106,14 @@ const props = defineProps<{
   onClearUpdateError?: (commentId: string) => void;
   /** 削除確認の開閉と閉じるボタンで、そのコメントの失敗表示を消す（useTaskComments.clearDeleteError） */
   onClearDeleteError?: (commentId: string) => void;
+  /** コメントの表示制限の変更（useTaskComments.setCommentVisibility） */
+  onSetCommentVisibility?: (commentId: string, membersOnly: boolean) => Promise<boolean>;
+  /** 閉じるボタンで、そのコメントの表示制限の変更の失敗表示を消す（useTaskComments.clearVisibilityError） */
+  onClearVisibilityError?: (commentId: string) => void;
 }>();
 
 /**
- * スレッドの中の返信の編集・削除の失敗。一覧にも出す。別のタスクへ移って戻るとスレッドが
+ * スレッドの中の返信の編集・削除・表示制限の変更の失敗。一覧にも出す。別のタスクへ移って戻るとスレッドが
  * 閉じていて、返信の中だけでは気づけない。絞り込みが「履歴」で親コメントの行を描かない
  * ときは、親の分も出す
  */
@@ -117,7 +125,7 @@ const replyOperationFailures = computed(() => {
     dismissLabel: string;
     dismiss?: () => void;
   }[] = [];
-  const { onClearUpdateError, onClearDeleteError } = props;
+  const { onClearUpdateError, onClearDeleteError, onClearVisibilityError } = props;
   for (const thread of props.threads) {
     const comments = showsComments.value ? thread.replies : [thread, ...thread.replies];
     for (const { id } of comments) {
@@ -138,6 +146,15 @@ const replyOperationFailures = computed(() => {
           message: operation.deleteError,
           dismissLabel: 'コメントの削除の失敗を閉じる',
           dismiss: onClearDeleteError && (() => onClearDeleteError(id)),
+        });
+      }
+      if (operation?.visibilityError) {
+        failures.push({
+          key: `visibility/${id}`,
+          threadId: thread.id,
+          message: operation.visibilityError,
+          dismissLabel: '表示制限の変更の失敗を閉じる',
+          dismiss: onClearVisibilityError && (() => onClearVisibilityError(id)),
         });
       }
     }
@@ -297,6 +314,8 @@ onMounted(() => {
 });
 onBeforeUnmount(() => resizeObserver?.disconnect());
 
+/** 新規投稿・返信をメンバーのみにするか（送信中は変えられない） */
+const newMembersOnly = ref(false);
 /** 入力欄はふだん 1 行にして一覧の場所を空ける。書いている間と下書きがある間は広げる */
 const composerFocused = ref(false);
 const composerExpanded = computed(() => composerFocused.value || !!newDraft.value.trim());
@@ -322,11 +341,20 @@ async function submitDraft() {
   pinnedToBottom = true;
   let posted = false;
   try {
-    posted = threadId ? await props.onSubmit(body, threadId) : await props.onSubmit(body);
+    posted = threadId
+      ? await props.onSubmit(body, threadId, newMembersOnly.value)
+      : await props.onSubmit(body, undefined, newMembersOnly.value);
+    if (posted) newMembersOnly.value = false;
   } finally {
     // 送信中の解除と下書きの消去は同じ呼び出しで行う（下書きが残ったまま打てる瞬間を作らない）
     finishSend(posted);
   }
+}
+
+/** 表示制限の変更。コメント ID は描画した時点のものを固定する（bindCommentId と同じ理由） */
+function bindVisibility(commentId: string) {
+  const handler = props.onSetCommentVisibility;
+  return handler && ((membersOnly: boolean) => handler(commentId, membersOnly));
 }
 
 function showThread(threadId: string) {
@@ -394,6 +422,10 @@ async function deleteThread(threadId: string) {
             :on-delete="() => deleteThread(openThread!.id)"
             :on-clear-update-error="bindCommentId(onClearUpdateError, openThread.id)"
             :on-clear-delete-error="bindCommentId(onClearDeleteError, openThread.id)"
+            :visibility-pending="commentOperations?.[openThread.id]?.visibilityPending"
+            :visibility-error="commentOperations?.[openThread.id]?.visibilityError"
+            :on-set-visibility="bindVisibility(openThread.id)"
+            :on-clear-visibility-error="bindCommentId(onClearVisibilityError, openThread.id)"
           />
 
           <p v-if="openThread.replies.length" class="px-2 pt-2 pb-1 text-xs text-muted-foreground">
@@ -421,6 +453,10 @@ async function deleteThread(threadId: string) {
             :on-delete="() => onDelete(reply.id)"
             :on-clear-update-error="onClearUpdateError && (() => onClearUpdateError?.(reply.id))"
             :on-clear-delete-error="onClearDeleteError && (() => onClearDeleteError?.(reply.id))"
+            :visibility-pending="commentOperations?.[reply.id]?.visibilityPending"
+            :visibility-error="commentOperations?.[reply.id]?.visibilityError"
+            :on-set-visibility="bindVisibility(reply.id)"
+            :on-clear-visibility-error="bindCommentId(onClearVisibilityError, reply.id)"
           />
 
           <Alert
@@ -512,6 +548,12 @@ async function deleteThread(threadId: string) {
                   :on-clear-delete-error="
                     onClearDeleteError && (() => onClearDeleteError?.(entry.thread.id))
                   "
+                  :visibility-pending="commentOperations?.[entry.thread.id]?.visibilityPending"
+                  :visibility-error="commentOperations?.[entry.thread.id]?.visibilityError"
+                  :on-set-visibility="bindVisibility(entry.thread.id)"
+                  :on-clear-visibility-error="
+                    bindCommentId(onClearVisibilityError, entry.thread.id)
+                  "
                 >
                   <!--
                     削除済みスレッドには返信できない（backend の create_comment が 400 で弾く）が、
@@ -593,15 +635,26 @@ async function deleteThread(threadId: string) {
           @submit="submitDraft"
         />
         <div v-show="composerExpanded" class="flex items-center justify-between gap-1 p-0.5">
-          <Button
-            type="button"
-            variant="ghost"
-            ariaLabel="メンション"
-            :disabled="composerBusy"
-            @click="composer?.openMentionPicker()"
-          >
-            <template #icon><AtSign class="size-4" aria-hidden="true" /></template>
-          </Button>
+          <div class="flex items-center gap-1">
+            <Button
+              type="button"
+              variant="ghost"
+              ariaLabel="メンション"
+              :disabled="composerBusy"
+              @click="composer?.openMentionPicker()"
+            >
+              <template #icon><AtSign class="size-4" aria-hidden="true" /></template>
+            </Button>
+            <label class="flex items-center gap-1 text-xs text-muted-foreground">
+              <input
+                v-model="newMembersOnly"
+                type="checkbox"
+                :disabled="composerBusy"
+                aria-label="メンバーのみ"
+              />
+              メンバーのみ
+            </label>
+          </div>
           <Button
             type="submit"
             :ariaLabel="composerBusy ? '送信中' : openThread ? '返信する' : 'コメントする'"

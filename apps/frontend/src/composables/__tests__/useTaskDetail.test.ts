@@ -89,6 +89,10 @@ const {
     /** true の間は DELETE を通信エラーで落とす */
     networkDown: boolean;
     releaseDelete?: () => void;
+    /** 表示制限の変更（PUT .../visibility）を返す状態。hold で応答を止める */
+    visibilityStatus?: number;
+    holdVisibility?: boolean;
+    releaseVisibility?: () => void;
   } = { ids: [], holdDelete: false, rejectDelete: false, networkDown: false };
 
   const fetchMock = async (input: Request) => {
@@ -102,6 +106,14 @@ const {
       await new Promise<void>((resolve) => (writeControl.releaseDelete = resolve));
     }
 
+    if (method === 'PUT' && url.endsWith(`/tasks/${TASK_SEQ_KEY}/visibility`)) {
+      if (writeControl.holdVisibility) {
+        await new Promise<void>((resolve) => (writeControl.releaseVisibility = resolve));
+      }
+      const status = writeControl.visibilityStatus ?? 200;
+      if (status !== 200) return jsonResponse({ message: 'denied' }, status);
+      return jsonResponse({ members_only: true });
+    }
     if (method === 'GET' && url.endsWith(`/tasks/${TASK_SEQ_KEY}`)) {
       if (taskGetControl.hold) {
         taskGetControl.signals.push(input.signal);
@@ -290,6 +302,8 @@ describe('useTaskDetail のキャッシュ同期', () => {
     writeControl.ids = [];
     writeControl.holdDelete = false;
     writeControl.rejectDelete = false;
+    writeControl.visibilityStatus = undefined;
+    writeControl.holdVisibility = false;
     writeControl.networkDown = false;
     resetMutationIds();
   });
@@ -1424,6 +1438,44 @@ describe('useTaskDetail のキャッシュ同期', () => {
       taskId.value = TASK_SEQ_KEY;
       await flushPromises();
       expect(detail.deleteError.value).toBe('タスクの削除に失敗しました');
+    });
+
+    it('表示制限の変更の応答待ちに移ると、移った先には処理中も失敗も出さず、戻ると失敗を出す', async () => {
+      const taskId = ref(TASK_SEQ_KEY);
+      mountHost(taskId);
+      await flushPromises();
+      writeControl.holdVisibility = true;
+      writeControl.visibilityStatus = 500;
+      const sending = detail.setTaskVisibility(true);
+      await flushPromises();
+      expect(detail.visibilityPending.value).toBe(true);
+
+      taskId.value = OTHER_TASK_SEQ_KEY;
+      await flushPromises();
+      expect(detail.visibilityPending.value).toBe(false);
+      writeControl.releaseVisibility!();
+      await expect(sending).resolves.toBe(false);
+      await flushPromises();
+      expect(detail.visibilityError.value).toBeNull();
+
+      taskId.value = TASK_SEQ_KEY;
+      await flushPromises();
+      expect(detail.visibilityError.value).toBe('表示制限を変更できませんでした。');
+      detail.dismissVisibilityError();
+      expect(detail.visibilityError.value).toBeNull();
+    });
+
+    it('表示制限の変更の 403 は、変えられる人を明記する', async () => {
+      mountHost();
+      await flushPromises();
+      writeControl.visibilityStatus = 403;
+      await expect(detail.setTaskVisibility(true)).resolves.toBe(false);
+      expect(detail.visibilityError.value).toBe(
+        '表示制限を変えられるのは作成者とプロジェクトの Admin 以上だけです。',
+      );
+      writeControl.visibilityStatus = undefined;
+      await expect(detail.setTaskVisibility(true)).resolves.toBe(true);
+      expect(detail.visibilityError.value).toBeNull();
     });
 
     it.each([

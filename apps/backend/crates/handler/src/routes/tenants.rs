@@ -20,6 +20,9 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(crate::handlers::tenants::create_tenant))
         .routes(routes!(crate::handlers::tenants::get_tenant))
         .routes(routes!(crate::handlers::tenants::update_tenant))
+        .routes(routes!(
+            crate::handlers::tenants::set_tenant_public_projects
+        ))
         .merge(
             OpenApiRouter::new()
                 .routes(routes!(crate::handlers::tenants::upload_tenant_icon))
@@ -69,6 +72,12 @@ pub fn routes() -> OpenApiRouter<AppState> {
                 .routes(routes!(crate::handlers::projects::list_projects))
                 .routes(routes!(crate::handlers::projects::create_project))
                 .routes(routes!(crate::handlers::projects::get_project))
+                .routes(routes!(
+                    crate::handlers::projects::get_project_public_access
+                ))
+                .routes(routes!(
+                    crate::handlers::projects::set_project_public_access
+                ))
                 .routes(routes!(crate::handlers::projects::update_project))
                 .routes(routes!(crate::handlers::projects::delete_project))
                 .merge(
@@ -119,6 +128,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
                         .routes(routes!(crate::handlers::task_extensions::bulk_update_tasks))
                         .routes(routes!(crate::handlers::tasks::bulk_create_tasks))
                         .routes(routes!(crate::handlers::tasks::get_task))
+                        .routes(routes!(crate::handlers::tasks::set_task_visibility))
                         .routes(routes!(crate::handlers::tasks::update_task))
                         .routes(routes!(crate::handlers::tasks::delete_task))
                         .routes(routes!(crate::handlers::tasks::archive_task))
@@ -134,6 +144,9 @@ pub fn routes() -> OpenApiRouter<AppState> {
                         .routes(routes!(crate::handlers::tasks::remove_relation))
                         .routes(routes!(crate::handlers::task_comments::list_comments))
                         .routes(routes!(crate::handlers::task_comments::create_comment))
+                        .routes(routes!(
+                            crate::handlers::task_comments::set_comment_visibility
+                        ))
                         .routes(routes!(crate::handlers::task_comments::update_comment))
                         .routes(routes!(crate::handlers::task_comments::delete_comment))
                         .routes(routes!(crate::handlers::task_comments::list_activities))
