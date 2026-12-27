@@ -12,6 +12,7 @@
 //! 送るのはキュー名・タスク ID・試行回数だけで、ジョブの引数もエラー文も載せない。
 //! 原因はタスク ID を手掛かりに、ログの `task.failed` と `apalis.jobs.last_result` で追う。
 //! Issue への書き戻しの行は、スイープが積み直す前に消すので、`last_result` は直近の 1 行にしか残らない。
+//! 失敗した行も、終わってから 30 日で掃除される（`job::apalis_job_retention`）。
 
 use std::collections::VecDeque;
 use std::future::Future;

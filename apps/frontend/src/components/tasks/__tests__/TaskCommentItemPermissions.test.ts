@@ -29,15 +29,23 @@ function comment(overrides: Partial<CommentThread> = {}): CommentThread {
   };
 }
 
-function mountItem(props: { currentUserId?: string | null; isTenantAdmin?: boolean } = {}) {
+function mountItem(
+  props: {
+    currentUserId?: string | null;
+    isTenantAdmin?: boolean;
+    comment?: Partial<CommentThread>;
+    onSetVisibility?: (membersOnly: boolean) => Promise<boolean>;
+  } = {},
+) {
+  const { comment: overrides, ...rest } = props;
   return mount(TaskCommentItem, {
     attachTo: document.body,
     global: { stubs: { CommentEditor: CommentEditorStub } },
     props: {
-      comment: comment(),
+      comment: comment(overrides),
       onUpdate: async () => true,
       onDelete: async () => true,
-      ...props,
+      ...rest,
     },
   });
 }
@@ -80,5 +88,21 @@ describe('TaskCommentItem の操作の権限', () => {
     const wrapper = mountItem({ currentUserId: null });
     expect(menuLabels(wrapper)).toEqual([]);
     expect(wrapper.find('[aria-label="コメントの操作"]').exists()).toBe(false);
+  });
+
+  it('API が can_manage_visibility を返した他人のコメントには、投稿者本人やプロジェクト Admin にも表示制限の切替を出す', () => {
+    const wrapper = mountItem({
+      currentUserId: 'u-other',
+      comment: { can_manage_visibility: true },
+      onSetVisibility: async () => true,
+    });
+    expect(menuLabels(wrapper)).toEqual(['メンバーのみにする']);
+
+    const hidden = mountItem({
+      currentUserId: 'u-other',
+      comment: { can_manage_visibility: false },
+      onSetVisibility: async () => true,
+    });
+    expect(menuLabels(hidden)).toEqual([]);
   });
 });

@@ -8,7 +8,9 @@ use common::cursor::{decode_cursor, encode_cursor};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, FromQueryResult, Order,
     PaginatorTrait, QueryFilter, QueryOrder, QueryResult, QuerySelect, QueryTrait, Select,
-    Statement, Value, prelude::Uuid, sea_query::Expr,
+    Statement, Value,
+    prelude::{DateTimeWithTimeZone, Uuid},
+    sea_query::Expr,
 };
 use serde::{Deserialize, Serialize};
 
@@ -45,6 +47,44 @@ struct ScheduleCursor {
     id: Uuid,
 }
 
+/// 予定のタスクに要る列だけを選ぶ（説明文と検索用の列は読まない）
+fn schedule_task_select() -> Select<tasks::Entity> {
+    tasks::Entity::find().select_only().columns([
+        tasks::Column::Id,
+        tasks::Column::ProjectId,
+        tasks::Column::SeqId,
+        tasks::Column::Title,
+        tasks::Column::StatusId,
+        tasks::Column::Priority,
+        tasks::Column::ProgressPct,
+        tasks::Column::PlannedStartOn,
+        tasks::Column::SoftDeadline,
+        tasks::Column::HardDeadline,
+        tasks::Column::EstimatedMinutes,
+        tasks::Column::SprintId,
+        tasks::Column::MilestoneId,
+    ])
+}
+
+/// `schedule_task_select` の列と、式の列 `logged_minutes`
+#[derive(FromQueryResult)]
+struct ScheduleTaskRow {
+    id: Uuid,
+    project_id: Uuid,
+    seq_id: i32,
+    title: String,
+    status_id: Uuid,
+    priority: tasks::TaskPriority,
+    progress_pct: i16,
+    planned_start_on: Option<NaiveDate>,
+    soft_deadline: Option<DateTimeWithTimeZone>,
+    hard_deadline: Option<DateTimeWithTimeZone>,
+    estimated_minutes: Option<i32>,
+    sprint_id: Option<Uuid>,
+    milestone_id: Option<Uuid>,
+    logged_minutes: i32,
+}
+
 /// 期間に重なるタスク・スプリント・マイルストーン。
 pub async fn get_schedule<C: DbConn>(
     db: &C,
@@ -75,7 +115,7 @@ pub async fn get_schedule<C: DbConn>(
     let project_ids: Vec<Uuid> = project_map.keys().copied().collect();
 
     let tz = || Value::from(timezone.to_owned());
-    let mut query = tasks::Entity::find()
+    let mut query = schedule_task_select()
         .filter(tasks::Column::ProjectId.is_in(project_ids.clone()))
         .filter(tasks::Column::DeletedAt.is_null())
         .filter(tasks::Column::IsArchived.eq(false))
@@ -183,7 +223,7 @@ fn unscheduled_tasks_query(
     include_unassigned: bool,
     include_done: bool,
 ) -> Select<tasks::Entity> {
-    let mut query = tasks::Entity::find()
+    let mut query = schedule_task_select()
         .filter(tasks::Column::ProjectId.is_in(project_ids))
         .filter(tasks::Column::DeletedAt.is_null())
         .filter(tasks::Column::IsArchived.eq(false))
@@ -297,17 +337,12 @@ async fn schedule_tasks<C: ConnectionTrait>(
 ) -> Result<(Vec<ScheduleTask>, Vec<UserSummary>), AppError> {
     let page = rows
         .iter()
-        .map(|row| {
-            Ok::<_, sea_orm::DbErr>((
-                tasks::Model::from_query_result(row, "")?,
-                row.try_get::<i32>("", "logged_minutes")?,
-            ))
-        })
+        .map(|row| ScheduleTaskRow::from_query_result(row, ""))
         .collect::<Result<Vec<_>, _>>()?;
 
-    let task_ids: Vec<Uuid> = page.iter().map(|(t, _)| t.id).collect();
+    let task_ids: Vec<Uuid> = page.iter().map(|t| t.id).collect();
     let statuses: HashMap<Uuid, project_statuses::Model> = project_statuses::Entity::find()
-        .filter(project_statuses::Column::Id.is_in(page.iter().map(|(t, _)| t.status_id)))
+        .filter(project_statuses::Column::Id.is_in(page.iter().map(|t| t.status_id)))
         .all(db)
         .await?
         .into_iter()
@@ -342,7 +377,7 @@ async fn schedule_tasks<C: ConnectionTrait>(
         .collect();
 
     let mut items = Vec::with_capacity(page.len());
-    for (task, logged_minutes) in page {
+    for task in page {
         let project = project_map
             .get(&task.project_id)
             .ok_or(AppError::NotFound)?;
@@ -370,7 +405,7 @@ async fn schedule_tasks<C: ConnectionTrait>(
             soft_deadline: task.soft_deadline.map(|d| d.to_utc()),
             hard_deadline: task.hard_deadline.map(|d| d.to_utc()),
             estimated_minutes: task.estimated_minutes,
-            logged_minutes,
+            logged_minutes: task.logged_minutes,
             assignees: assignees.remove(&task.id).unwrap_or_default(),
             sprint_id: task.sprint_id,
             milestone_id: task.milestone_id,
@@ -593,5 +628,18 @@ mod tests {
 
         let statement = schedule_relations_statement(task_ids);
         assert!(statement.sql.contains("LIMIT 1001"));
+    }
+
+    #[test]
+    fn schedule_selects_do_not_read_description() {
+        for query in [
+            schedule_task_select(),
+            unscheduled_tasks_query(vec![Uuid::new_v4()], &[], false, false),
+        ] {
+            let sql = query.build(DbBackend::Postgres).sql;
+            assert!(sql.contains(r#""title""#), "{sql}");
+            assert!(!sql.contains(r#""description""#), "{sql}");
+            assert!(!sql.contains(r#""search_vector""#), "{sql}");
+        }
     }
 }

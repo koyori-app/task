@@ -109,6 +109,9 @@ mod tests {
             inherit_tenant_members: true,
             default_status_id: default,
             default_done_status_id: done,
+            is_public: false,
+            public_attachments: false,
+            public_reviews: false,
         }
     }
 

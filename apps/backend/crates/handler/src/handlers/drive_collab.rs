@@ -243,10 +243,12 @@ pub async fn flush_collab(
     Json(payload): Json<CollabFlushRequest>,
 ) -> Result<Json<CollabFlushResponse>, AppError> {
     authorize(&state, &auth, tenant_id, id).await?;
+    // 状態は、本文へ書き出せるかに関わらず畳む。先に長さで断ると、1 MiB を超えた文書の
+    // 更新が畳まれずに溜まり続ける
+    drive_collab::compact(&state.db, id, payload.epoch).await?;
     if payload.markdown.len() > MAX_DOC_BYTES {
         return Err(AppError::ContentTooLarge);
     }
-    drive_collab::compact(&state.db, id, payload.epoch).await?;
 
     let hash = hex::encode(Sha256::digest(payload.markdown.as_bytes()));
     // 本文が同じなら番号だけ進める（ファイルも版も変えない）
@@ -304,6 +306,7 @@ pub async fn flush_collab(
     ),
     responses(
         (status = 200, description = "共同編集のイベント", content_type = "text/event-stream", body = String),
+        (status = 429, description = "利用者の SSE の同時接続が上限（`SSE_MAX_CONNECTIONS_PER_USER`）に達している", body = crate::error::ServerError),
         CrudErrors,
     )
 )]
@@ -314,7 +317,12 @@ pub async fn stream_collab_events(
     Path((tenant_id, id)): Path<(Uuid, Uuid)>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, AppError> {
     authorize(&state, &auth, tenant_id, id).await?;
-    let messages = Box::pin(drive_collab::subscribe(&state.redis_client, id).await?);
+    // 枠は応答の stream に持たせる。切断・終了・停止で stream が落ちると数が戻る
+    let permit = state
+        .sse_limiter
+        .try_acquire(auth.user_id)
+        .ok_or(AppError::TooManyRequests)?;
+    let messages = Box::pin(drive_collab::subscribe(&state.sse_hub, id).await?);
     let period = state.drive_config.collab_reauth_interval;
     let interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
 
@@ -343,6 +351,10 @@ pub async fn stream_collab_events(
     // ブラウザの接続が開かず、編集を始められない。つないだらすぐにコメントを 1 つ流す
     let stream = futures::stream::once(async { Ok(Event::default().comment("connected")) })
         .chain(events)
+        .map(move |event| {
+            let _permit = &permit;
+            event
+        })
         // 終わらない応答が残ると graceful shutdown が完了せず、ワーカーの停止まで進まない
         .take_until(async move {
             let _ = shutdown.wait_for(|stop| *stop).await;

@@ -5,6 +5,7 @@ import {
   PhCheck,
   PhClock,
   PhInfo,
+  PhQuestion,
   PhX,
 } from '@phosphor-icons/vue';
 import { computed, ref, watch, type Component } from 'vue';
@@ -60,6 +61,7 @@ const emit = defineEmits<{
 
 const ICONS: Record<FindingActionButton['icon'], Component> = {
   start: PhArrowRight,
+  help: PhQuestion,
   check: PhCheck,
   undo: PhArrowCounterClockwise,
   defer: PhClock,
@@ -67,6 +69,17 @@ const ICONS: Record<FindingActionButton['icon'], Component> = {
 };
 
 const FORMS = {
+  help: {
+    to: 'help_wanted',
+    title: 'この指摘で助けを求める',
+    description:
+      '自分以外の関係者（レビューした人・修正した人・PR の作者）がいれば、通知が届きます。指摘は未解決のままです。',
+    placeholder: 'どこで詰まっているかを書く',
+    required: true,
+    confirm: '助けを求める',
+    icon: PhQuestion,
+    variant: 'primary',
+  },
   defer: {
     to: 'deferred',
     title: 'この指摘を繰り延べる',
@@ -96,7 +109,7 @@ const blocksMerge = computed(
 );
 
 /** 開いている理由の入力欄。null は操作のボタンを出している */
-const openForm = ref<'defer' | 'reject' | null>(null);
+const openForm = ref<FindingActionButton['form']>(null);
 const note = ref('');
 const showHistory = ref(false);
 const copied = ref(false);

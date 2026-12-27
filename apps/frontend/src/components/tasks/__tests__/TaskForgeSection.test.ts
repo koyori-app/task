@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { flushPromises, mount } from '@vue/test-utils';
 import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
 
+import { useOperationStates } from '@/composables/useOperationStates';
+import { forgeOperationScope } from '@/composables/useTaskForge';
 import TaskForgeSection from '../TaskForgeSection.vue';
 
 afterEach(() => {
@@ -76,6 +78,14 @@ const issue = {
   state: 'open',
   last_synced_at: null,
   pending_push: false,
+};
+
+const sectionProps = {
+  tenantId: 'tenant-1',
+  projectId: 'project-1',
+  taskId: 'TASK-1',
+  tenantDisplayId: 'acme',
+  projectKey: 'TASK',
 };
 
 type Wrapper = Awaited<ReturnType<typeof mountWith>>;
@@ -231,6 +241,20 @@ describe('TaskForgeSection', () => {
       await flushPromises();
       expect(selectedTab(wrapper)).toBe('ブランチ 0');
     });
+
+    it('別のテナントの同じ表示 ID のタスクへ移ったら、選んだタブを残さない', async () => {
+      const wrapper = await mountWith({ commits: [commit] });
+      await tabs(wrapper)[2].trigger('click');
+      expect(selectedTab(wrapper)).toBe('ブランチ 0');
+
+      await wrapper.setProps({
+        tenantId: 'tenant-2',
+        projectId: 'project-2',
+        tenantDisplayId: 'other',
+      });
+      await flushPromises();
+      expect(selectedTab(wrapper)).toBe('コミット 1');
+    });
   });
 
   it('コミットのタブは先頭行・短縮 SHA・作者（無ければ git の author 名）を出す', async () => {
@@ -256,6 +280,77 @@ describe('TaskForgeSection', () => {
     const button = wrapper.findAll('button').find((b) => b.text().includes('PR をリンク'))!;
     expect(button.attributes('disabled')).toBeUndefined();
     expect(wrapper.text()).not.toContain('リポジトリを連携してください');
+  });
+
+  it('別のタスクへ移ったら、PR をリンクするダイアログを閉じる', async () => {
+    const wrapper = await mountWith({ repository });
+    await wrapper
+      .findAll('button')
+      .find((b) => b.text().includes('PR をリンク'))!
+      .trigger('click');
+    expect(wrapper.find('form').exists()).toBe(true);
+
+    await wrapper.setProps({ taskId: 'TASK-2' });
+    expect(wrapper.find('form').exists()).toBe(false);
+  });
+
+  it.each([
+    ['成功したら閉じる', 200],
+    ['失敗したら知らせる', 500],
+  ])('PR のリンクの応答を待つ間に移って戻ると二重に送らず、%s', async (_, status) => {
+    const wrapper = await mountWith({ repository });
+    const base = globalThis.fetch as unknown as (request: Request) => Promise<Response>;
+    const sent: string[] = [];
+    let respond!: (response: Response) => void;
+    vi.stubGlobal('fetch', (request: Request) => {
+      if (request.method !== 'POST') return base(request);
+      sent.push(new URL(request.url).pathname);
+      return new Promise<Response>((resolve) => (respond ??= resolve));
+    });
+    const button = (text: string) => wrapper.findAll('button').find((b) => b.text() === text);
+    const open = async () => {
+      await wrapper
+        .findAll('button')
+        .find((b) => b.text().includes('PR をリンク'))!
+        .trigger('click');
+      await flushPromises();
+    };
+    const submit = async () => {
+      await wrapper.get('#forge-pr-number').setValue('87');
+      await wrapper.get('form').trigger('submit');
+      await flushPromises();
+    };
+    const pathOf = (task: string) =>
+      `/api/v1/tenants/tenant-1/projects/project-1/tasks/${task}/forge/pull-requests`;
+    await open();
+    await submit();
+    expect(sent).toEqual([pathOf('TASK-1')]);
+
+    await wrapper.setProps({ taskId: 'TASK-2' });
+    await open();
+    expect(button('リンクする')!.attributes('disabled')).toBeUndefined();
+    await submit();
+    expect(sent).toEqual([pathOf('TASK-1'), pathOf('TASK-2')]);
+
+    await wrapper.setProps({ taskId: 'TASK-1' });
+    await open();
+    expect(button('リンク中…')!.attributes('disabled')).toBeDefined();
+    expect(button('キャンセル')!.attributes('disabled')).toBeDefined();
+    await submit();
+    expect(sent).toHaveLength(2);
+
+    respond(Response.json({}, { status }));
+    await flushPromises();
+    if (status === 200) {
+      expect(wrapper.find('form').exists()).toBe(false);
+      return;
+    }
+    expect(wrapper.get('form [role="alert"]').text()).toBe('PR をリンクできませんでした');
+    expect(button('リンクする')!.attributes('disabled')).toBeUndefined();
+    // 閉じたら、開き直したダイアログに前の失敗を残さない
+    await button('キャンセル')!.trigger('click');
+    await open();
+    expect(wrapper.find('form [role="alert"]').exists()).toBe(false);
   });
 
   it('PR の行の操作メニューに「実装 PR にする」と「リンクを外す」を出す', async () => {
@@ -320,6 +415,52 @@ describe('TaskForgeSection', () => {
       });
     }
 
+    // 失敗の寿命は操作の種類ごとに違う。PR の操作はタスクを離れたら消し、削除とコメントは閉じるまで残す
+    it.each([
+      [
+        '別のタスクへ移る',
+        (wrapper: ReturnType<typeof mountSection>) => wrapper.setProps({ taskId: 'TASK-2' }),
+      ],
+      ['欄を閉じる', (wrapper: ReturnType<typeof mountSection>) => wrapper.unmount()],
+    ])('%sと PR の操作の失敗は消し、同じタスクの削除とコメントの失敗は残す', async (_, leave) => {
+      stubRole(() => Response.json({}));
+      const queryClient = new QueryClient();
+      let operations!: ReturnType<typeof useOperationStates>;
+      mount(
+        {
+          setup() {
+            operations = useOperationStates();
+            return () => null;
+          },
+        },
+        { global: { plugins: [[VueQueryPlugin, { queryClient }]] } },
+      );
+      const wrapper = mountSection(queryClient);
+      await flushPromises();
+      const scope = forgeOperationScope('tenant-1', 'project-1', 'TASK-1');
+      // `branch-unlink/` は PR の `unlink/` と前方一致しない
+      const kept = [
+        'delete/',
+        'comment/new/',
+        'comment/reply/c-1/',
+        'comment/update/c-1/',
+        'comment/delete/c-1/',
+        'save/title/1/',
+        'branch-unlink/branch-1/',
+        'detach/attachment-1/',
+      ];
+      for (const kind of ['role/pr-1/', 'unlink/pr-1/', ...kept]) {
+        await operations.run(`${scope}${kind}`, () => Promise.reject(new Error('失敗')));
+      }
+
+      await leave(wrapper);
+      expect(operations.state(`${scope}role/pr-1/`)).toBeUndefined();
+      expect(operations.state(`${scope}unlink/pr-1/`)).toBeUndefined();
+      for (const kind of kept) {
+        expect(operations.state(`${scope}${kind}`)?.status).toBe('failed');
+      }
+    });
+
     it('PUT …/role を送り、forge とアクティビティを取り直す', async () => {
       const calls = stubRole(() => Response.json({ ...pullRequest, role: 'implementation' }));
       const queryClient = new QueryClient();
@@ -348,7 +489,29 @@ describe('TaskForgeSection', () => {
       expect(wrapper.find('[role="alert"]').exists()).toBe(false);
     });
 
-    it('応答が返るまで表示は変えず、失敗したら一覧の下に出す', async () => {
+    it('応答を待つ間は、同じ PR の役割だけを止める', async () => {
+      const wrapper = await mountWith({
+        pull_requests: [pullRequest, { ...pullRequest, id: 'pr-2', number: 88 }],
+      });
+      const base = globalThis.fetch as unknown as (request: Request) => Promise<Response>;
+      const sent: string[] = [];
+      vi.stubGlobal('fetch', (request: Request) => {
+        if (request.method !== 'PUT') return base(request);
+        sent.push(new URL(request.url).pathname.split('/').at(-2)!);
+        return new Promise<Response>(() => {});
+      });
+      const item = (index: number) =>
+        menuItem(wrapper.findAll('[data-forge-pull-request]')[index]!, '実装 PR にする');
+      await item(0).trigger('click');
+      await flushPromises();
+      expect(item(0).attributes('aria-disabled')).toBeDefined();
+      expect(item(1).attributes('aria-disabled')).toBeUndefined();
+      await item(1).trigger('click');
+      await flushPromises();
+      expect(sent).toEqual(['pr-1', 'pr-2']);
+    });
+
+    it('応答が返るまで表示は変えず、失敗したら取り直して一覧の下に出す', async () => {
       const calls = stubRole(() => Response.json({ message: 'not-found' }, { status: 404 }));
       const queryClient = new QueryClient();
       const invalidate = vi.spyOn(queryClient, 'invalidateQueries');
@@ -363,7 +526,9 @@ describe('TaskForgeSection', () => {
       expect(calls.some((call) => call.method === 'PUT')).toBe(true);
       expect(wrapper.get('[role="alert"]').text()).toBe('PR の役割を変えられませんでした');
       expect(wrapper.findAll('[data-forge-pull-request]')).toHaveLength(1);
-      expect(invalidate).not.toHaveBeenCalled();
+      expect(invalidate).toHaveBeenCalledWith({
+        queryKey: ['get', '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/forge'],
+      });
     });
   });
 
@@ -406,6 +571,180 @@ describe('TaskForgeSection', () => {
       'DELETE /api/v1/tenants/tenant-1/projects/project-1/tasks/TASK-1/forge/branches/branch-1',
     );
     expect(wrapper.find('[data-forge-branch]').exists()).toBe(false);
+  });
+
+  it('別のタスクにいる間に PR の解除が失敗したら、戻ると一覧の下に出す', async () => {
+    let respond!: () => void;
+    const gate = new Promise<void>((resolve) => (respond = resolve));
+    vi.stubGlobal('fetch', async (request: Request) => {
+      if (request.method === 'DELETE') {
+        await gate;
+        return Response.json({ message: 'boom' }, { status: 500 });
+      }
+      if (request.url.endsWith('/forge')) {
+        return Response.json({ pull_requests: [pullRequest], commits: [], branches: [] });
+      }
+      return Response.json({ items: [] });
+    });
+    const wrapper = mount(TaskForgeSection, {
+      props: sectionProps,
+      global: { plugins: [[VueQueryPlugin, { queryClient: new QueryClient() }]] },
+    });
+    await flushPromises();
+    await menuItem(wrapper.get('[data-forge-pull-request]'), 'リンクを外す').trigger('click');
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === 'リンクを外す' && !button.attributes('role'))!
+      .trigger('click');
+    await flushPromises();
+
+    await wrapper.setProps({ taskId: 'TASK-2' });
+    await flushPromises();
+    respond();
+    await flushPromises();
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+
+    await wrapper.setProps({ taskId: 'TASK-1' });
+    await flushPromises();
+    expect(wrapper.get('[role="alert"]').text()).toBe('PR のリンクを外せませんでした');
+  });
+
+  describe('ブランチの解除の処理中と失敗を宛先（タスク）ごとに持つ', () => {
+    const branchOf = (taskId: string) => ({
+      ...branch,
+      id: `branch-${taskId}`,
+      branch: `feat/${taskId}`,
+    });
+    const unlinkButton = (wrapper: ReturnType<typeof mount>, taskId: string) =>
+      wrapper.get(`button[aria-label="feat/${taskId} のリンクを外す"]`);
+    /** タスクごとに 1 本のブランチを返し、DELETE は `respond` を呼ぶまで保留する */
+    function stubBranches() {
+      const deletes: { path: string; respond: (status: number) => Promise<void> }[] = [];
+      vi.stubGlobal('fetch', (request: Request) => {
+        const path = new URL(request.url).pathname;
+        if (request.method === 'DELETE') {
+          return new Promise<Response>((resolve) => {
+            deletes.push({
+              path,
+              respond: async (status) => {
+                resolve(
+                  status === 204 ? new Response(null, { status }) : Response.json({}, { status }),
+                );
+                await flushPromises();
+              },
+            });
+          });
+        }
+        const taskId = path.split('/tasks/')[1]?.split('/')[0] ?? '';
+        return Promise.resolve(
+          Response.json({ pull_requests: [], commits: [], branches: [branchOf(taskId)] }),
+        );
+      });
+      return deletes;
+    }
+    /**
+     * 先に TASK-2 を開いて `/forge` をキャッシュに入れておく。取得中はブランチが 0 本になって
+     * ブランチの欄が作り直され、同じ欄のままタスクが替わる経路を通らないため
+     */
+    async function mountSection(queryClient = new QueryClient()) {
+      const wrapper = mount(TaskForgeSection, {
+        props: sectionProps,
+        global: { plugins: [[VueQueryPlugin, { queryClient }]] },
+      });
+      for (const taskId of ['TASK-2', 'TASK-1']) {
+        await flushPromises();
+        await wrapper.setProps({ taskId });
+      }
+      await flushPromises();
+      return wrapper;
+    }
+
+    it('応答待ちの間に別のタスクへ移っても、移った先のブランチは解除できる', async () => {
+      const deletes = stubBranches();
+      const wrapper = await mountSection();
+      await flushPromises();
+      await unlinkButton(wrapper, 'TASK-1').trigger('click');
+      await flushPromises();
+
+      await wrapper.setProps({ taskId: 'TASK-2' });
+      await flushPromises();
+      expect(unlinkButton(wrapper, 'TASK-2').attributes('disabled')).toBeUndefined();
+      await unlinkButton(wrapper, 'TASK-2').trigger('click');
+      await flushPromises();
+
+      expect(deletes.map((entry) => entry.path.split('/tasks/')[1])).toEqual([
+        'TASK-1/forge/branches/branch-TASK-1',
+        'TASK-2/forge/branches/branch-TASK-2',
+      ]);
+    });
+
+    it('欄を作り直しても、応答待ちのブランチは解除を止めたままにする', async () => {
+      const deletes = stubBranches();
+      const queryClient = new QueryClient();
+      const before = await mountSection(queryClient);
+      await flushPromises();
+      await unlinkButton(before, 'TASK-1').trigger('click');
+      await flushPromises();
+      before.unmount();
+
+      const wrapper = await mountSection(queryClient);
+      await flushPromises();
+      expect(unlinkButton(wrapper, 'TASK-1').attributes('disabled')).toBeDefined();
+      await unlinkButton(wrapper, 'TASK-1').trigger('click');
+      await flushPromises();
+      expect(deletes).toHaveLength(1);
+    });
+
+    it('見ている間の失敗は文言を出し、表には残さない', async () => {
+      const deletes = stubBranches();
+      const queryClient = new QueryClient();
+      let operations!: ReturnType<typeof useOperationStates>;
+      mount(
+        {
+          setup() {
+            operations = useOperationStates();
+            return () => null;
+          },
+        },
+        { global: { plugins: [[VueQueryPlugin, { queryClient }]] } },
+      );
+      const wrapper = await mountSection(queryClient);
+      await flushPromises();
+      await unlinkButton(wrapper, 'TASK-1').trigger('click');
+      await flushPromises();
+      await deletes[0].respond(403);
+
+      expect(wrapper.get('[role="alert"]').text()).toBe('ブランチのリンクを外す権限がありません');
+      expect(
+        operations.state(
+          `${forgeOperationScope('tenant-1', 'project-1', 'TASK-1')}branch-unlink/branch-TASK-1/`,
+        ),
+      ).toBeUndefined();
+      expect(unlinkButton(wrapper, 'TASK-1').attributes('disabled')).toBeUndefined();
+
+      // 出ている失敗は、別のタスクへ移ると消える
+      await wrapper.setProps({ taskId: 'TASK-2' });
+      await flushPromises();
+      expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+    });
+
+    it.each([
+      ['移った先', ['TASK-2']],
+      ['戻った後', ['TASK-2', 'TASK-1']],
+    ])('移る前に送った解除の失敗を、%sに出さない', async (_, moves) => {
+      const deletes = stubBranches();
+      const wrapper = await mountSection();
+      await flushPromises();
+      await unlinkButton(wrapper, 'TASK-1').trigger('click');
+      await flushPromises();
+      for (const taskId of moves) {
+        await wrapper.setProps({ taskId });
+        await flushPromises();
+      }
+
+      await deletes[0].respond(500);
+      expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+    });
   });
 
   it('取り込み元はタブの行（タブの器の中）に置く', async () => {

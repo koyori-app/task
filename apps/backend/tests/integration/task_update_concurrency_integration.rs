@@ -11,6 +11,19 @@ use std::time::Duration;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+/// 重ねた要求が終わるのを待つ上限。止まったままの要求を見つけるためだけに置く。
+///
+/// デッドロックの検出には使わない。ロックの順が食い違えば、Postgres が `deadlock_timeout`
+/// （既定 1 秒）で片方を誤りで返し、応答の状態の確かめで落ちる。この上限を伸ばしても、
+/// デッドロックは通らない。
+///
+/// CI の runner の負荷のもとでは、ロックを放してから要求が終わるまでに 10〜18 秒かかった
+/// （手元では 1 秒前後）。負荷のもとの最も遅い値より十分に長くする。
+pub(crate) const FINISH_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// 要求がロックを待つ状態になるまでの上限。負荷のもとで要求が届くのが遅れても落とさない。
+pub(crate) const BLOCKED_TIMEOUT: Duration = Duration::from_secs(30);
+
 async fn request(
     router: &Router,
     token: &str,
@@ -152,7 +165,7 @@ async fn setup() -> (TestApp, TestTenantProject, TestUser, Uuid, String) {
     )
 }
 pub(crate) async fn wait_blocked(app: &TestApp, pid: i32, n: i64) {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(BLOCKED_TIMEOUT, async {
         loop {
             let row = app
                 .state
@@ -245,7 +258,7 @@ async fn task_update_and_sprint_operations_use_the_same_lock_order() {
             tokio::spawn(async move { client.post(url).json(&body).send().await.unwrap() });
         wait_blocked(&app, pid, 2).await;
         blocker.commit().await.unwrap();
-        let (a, b) = tokio::time::timeout(Duration::from_secs(10), async {
+        let (a, b) = tokio::time::timeout(FINISH_TIMEOUT, async {
             (first.await.unwrap(), second.await.unwrap())
         })
         .await
@@ -298,7 +311,7 @@ async fn task_update_and_sprint_operations_use_the_same_lock_order() {
 // ---- 移す先のステータスと完了の時刻（TASK-780） ----
 
 /// `held` のタスク行を試験のトランザクションで持ったまま `first` を始めて待たせ、`second` を重ねて
-/// 待たせてから放す。どちらも 15 秒で終わらなければ落とす（デッドロックの検出は Postgres が 1 秒で返す）
+/// 待たせてから放す。どちらも [`FINISH_TIMEOUT`] で終わらなければ落とす（デッドロックの検出は Postgres が 1 秒で返す）
 pub(crate) async fn overlap<A: std::future::Future, B: std::future::Future>(
     app: &TestApp,
     held: Uuid,
@@ -324,7 +337,7 @@ pub(crate) async fn overlap<A: std::future::Future, B: std::future::Future>(
         .unwrap()
         .try_get("", "pid")
         .unwrap();
-    let (a, b, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+    let (a, b, ()) = tokio::time::timeout(FINISH_TIMEOUT, async {
         tokio::join!(
             first(),
             async {
@@ -760,7 +773,7 @@ async fn completion_with_a_non_done_default_done_pointer_does_not_spin() {
         .await
         .unwrap();
     let r = tokio::time::timeout(
-        Duration::from_secs(10),
+        FINISH_TIMEOUT,
         fx.app.post_json_with_session(
             &format!("{}/tasks/{task}/assignees/{}/complete", fx.path, fx.user.id),
             json!({}),
@@ -852,7 +865,7 @@ async fn bulk_sprint_change_takes_the_sprint_row_before_the_task_row() {
     probe.rollback().await.unwrap();
     assert!(free, "スプリント行で待つ間はタスク行を持たない");
     blocker.commit().await.unwrap();
-    let result = tokio::time::timeout(Duration::from_secs(10), pending)
+    let result = tokio::time::timeout(FINISH_TIMEOUT, pending)
         .await
         .unwrap()
         .unwrap();

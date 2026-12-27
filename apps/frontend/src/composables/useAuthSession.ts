@@ -3,6 +3,7 @@ import { useQueryClient } from '@tanstack/vue-query';
 import { computed, watch, type MaybeRefOrGetter, toValue } from 'vue';
 import { usePageContext } from 'vike-vue/usePageContext';
 import { resetCommentDrafts } from '@/composables/useCommentDrafts';
+import { useOperationStates } from '@/composables/useOperationStates';
 import {
   isSessionRejected,
   meQueryOptions,
@@ -19,6 +20,7 @@ export function useAuthSession(options?: { guard?: MaybeRefOrGetter<boolean> }) 
   const authStore = useAuthStore();
   const pageContext = usePageContext();
   const queryClient = useQueryClient();
+  const operations = useOperationStates();
   const meQueryEnabled = computed(() =>
     options?.guard === undefined ? true : toValue(options.guard),
   );
@@ -75,8 +77,9 @@ export function useAuthSession(options?: { guard?: MaybeRefOrGetter<boolean> }) 
       await logoutMutation.mutateAsync({} as never);
     } finally {
       authStore.clearUser();
-      // 明示的なログアウトだけ下書きを消す。clearUser はセッション切れ（/me の 401 / 403）でも呼ばれるので、そちらでは消さない
+      // 明示的なログアウトだけ下書きと操作の失敗を消す。clearUser はセッション切れ（/me の 401 / 403）でも呼ばれるので、そちらでは消さない
       resetCommentDrafts();
+      operations.discard('');
       await queryClient.invalidateQueries({ queryKey: meQueryOptions().queryKey });
       window.location.assign('/signin');
     }

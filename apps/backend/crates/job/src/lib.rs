@@ -1,6 +1,7 @@
 //! Apalis バックグラウンドジョブ
 
 pub mod already_registered_email;
+pub mod apalis_job_retention;
 pub mod deadline_soon;
 pub mod failure_report;
 pub mod forge_webhook_retention;

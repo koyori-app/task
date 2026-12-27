@@ -2,7 +2,19 @@
 //!
 //! 配信の行（`webhook_deliveries`）そのものが送信待ちの行列（outbox）で、
 //! `next_attempt_at <= now()` の行を拾って送る。積むのは `service::events` の dispatch。
-//! 形は `job::notification_email` と同じ（1 行ごとに短いトランザクションで確定する）。
+//!
+//! 1 件の配信は 3 つに分けて行い、HTTP の送信（DNS 解決を含む）の間は行ロックもトランザクションも
+//! 持たない。形は `job::notification_email` と同じ（リースを書いて外で送り、結果を短いトランザクションで確定する）。
+//!
+//! 1. 取り出す（短いトランザクション）: 配信の行と親の Webhook の行を `FOR UPDATE SKIP LOCKED` で掴み、
+//!    配信の `next_attempt_at` と Webhook の `sending_until` を同じ値（[`LEASE`] 先）へ進めて commit する。
+//!    この値が送信権（リース）の世代になる。期限の来た行だけが対象なので、リース中の配信は
+//!    他の掃き出しが拾わず、同じ配信を二重に送らない。Webhook の側にもリースがあるので、
+//!    同じ Webhook の配信は 1 件ずつしか送らない（別の Webhook の配信は並んで送る）
+//! 2. 送る（トランザクションの外）
+//! 3. 結果を書く（短いトランザクション）: 世代が取り出した時のままの間だけ書き、Webhook のリースも
+//!    同じ世代の時だけ空に戻す（期限が切れた後に遅れて戻った結果が、新しく取り出した側のリースを壊さない）。
+//!    送る途中でプロセスが落ちても、リースの期限が来れば再び拾われて再送される（配信は失われない）
 
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -10,7 +22,8 @@ use std::time::{Duration, Instant};
 use sea_orm::{
     ActiveModelTrait,
     ActiveValue::Set,
-    ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait, TransactionTrait,
+    ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait,
+    TransactionTrait,
     sea_query::{Expr, ExprTrait, LockBehavior, LockType},
 };
 use tokio::sync::watch;
@@ -32,6 +45,10 @@ pub const SWEEP_INTERVAL: Duration = Duration::from_secs(10);
 const BATCH_SIZE: u64 = 50;
 /// 1 回の送信の上限
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+/// 送信権（リース）の長さ。送信の上限（[`SEND_TIMEOUT`]）に、DNS 解決・署名・Discord のメンションの
+/// 解決を足しても十分に余る長さにして、送っている最中に別の掃き出しが拾い直さないようにする。
+/// 落ちた掃き出しの配信は、この時間が過ぎてから再送される
+const LEASE: Duration = Duration::from_secs(120);
 /// 配信履歴を残す期間（仕様 §5）
 const RETENTION: chrono::Duration = chrono::Duration::days(90);
 /// 古い履歴の掃除の間隔
@@ -56,9 +73,8 @@ fn due() -> sea_orm::Select<webhook_deliveries::Entity> {
 
 /// 期限の来た配信を拾って送る。送信に成功した件数を返す。
 ///
-/// 対象の id をロック無しで最大 [`BATCH_SIZE`] 件取り、1 行ごとに短いトランザクションで
-/// `FOR UPDATE SKIP LOCKED` を取り直して送り、その行の更新を commit する。
-/// 他インスタンスが掴んでいる行・その間に済んだ行は取れないので飛ばす。
+/// 対象の id をロック無しで最大 [`BATCH_SIZE`] 件取り、1 件ごとに「取り出す・送る・結果を書く」を行う
+/// （モジュールの先頭を参照）。他インスタンスが掴んでいる行・リース中の行・その間に済んだ行は飛ばす。
 pub async fn send_pending_once(state: &JobState) -> Result<usize, anyhow::Error> {
     send_due(state, None).await
 }
@@ -70,6 +86,19 @@ pub async fn send_pending_for_project(
     project_id: Uuid,
 ) -> Result<usize, anyhow::Error> {
     send_due(state, Some(project_id)).await
+}
+
+/// 取り出した配信。`generation` は書いたリース（`next_attempt_at`）で、結果を書く時の所有の印になる
+struct Claim {
+    delivery: webhook_deliveries::Model,
+    webhook: webhooks::Model,
+    generation: sea_orm::prelude::DateTimeWithTimeZone,
+}
+
+/// 配信 1 件の結果
+enum Outcome {
+    Delivered { status: u16 },
+    Failed { status: Option<i32>, error: String },
 }
 
 async fn send_due(state: &JobState, project_id: Option<Uuid>) -> Result<usize, anyhow::Error> {
@@ -85,7 +114,18 @@ async fn send_due(state: &JobState, project_id: Option<Uuid>) -> Result<usize, a
             ),
         );
     }
+    // 別の掃き出しが送っている最中の Webhook（リース中）の配信は、先頭の BATCH_SIZE 件を埋めて他の
+    // Webhook の配信を押し出さないよう、ここで外す（取り出しでも確かめる）
     let ids: Vec<Uuid> = pending
+        .filter(
+            webhook_deliveries::Column::WebhookId.not_in_subquery(
+                webhooks::Entity::find()
+                    .select_only()
+                    .column(webhooks::Column::Id)
+                    .filter(webhooks::Column::SendingUntil.gt(chrono::Utc::now()))
+                    .into_query(),
+            ),
+        )
         .select_only()
         .column(webhook_deliveries::Column::Id)
         .order_by_asc(webhook_deliveries::Column::NextAttemptAt)
@@ -96,76 +136,188 @@ async fn send_due(state: &JobState, project_id: Option<Uuid>) -> Result<usize, a
 
     let mut sent = 0usize;
     for id in ids {
-        let txn = state.db.begin().await?;
-        let Some(delivery) = due()
-            .filter(webhook_deliveries::Column::Id.eq(id))
-            .lock_with_behavior(LockType::Update, LockBehavior::SkipLocked)
-            .one(&txn)
-            .await?
-        else {
+        let Some(claim) = claim(state, id).await? else {
             continue;
         };
-        // 同じ Webhook の送信結果を直列化する。削除側が親行を掴んでいたら
-        // 子行を解放して次回に回し、親→子の CASCADE とロック順を競合させない。
-        let Some(webhook) = webhooks::Entity::find_by_id(delivery.webhook_id)
-            .lock_with_behavior(LockType::Update, LockBehavior::SkipLocked)
-            .one(&txn)
-            .await?
-        else {
-            continue;
+        // トランザクションの外で送る。ここで行ロックは持たない
+        let result = send(state, &claim.webhook, &claim.delivery).await;
+        let outcome = match result {
+            Ok(status) if (200..300).contains(&status) => Outcome::Delivered { status },
+            Ok(status) => Outcome::Failed {
+                status: Some(i32::from(status)),
+                error: format!("HTTP {status}"),
+            },
+            Err(error) => Outcome::Failed {
+                status: None,
+                error,
+            },
         };
-
-        let mut active: webhook_deliveries::ActiveModel = delivery.clone().into();
-        if !webhook.is_active {
-            // 止めた Webhook へは送らない。待ち行列から落とす
-            active.next_attempt_at = Set(None);
-            active.last_error = Set(Some("webhook is inactive".into()));
-            active.update(&txn).await?;
-            txn.commit().await?;
-            continue;
+        if finish(state, &claim, outcome).await? {
+            sent += 1;
         }
-
-        let result = send(state, &webhook, &delivery).await;
-        let attempt = delivery.attempt + 1;
-        active.attempt = Set(attempt);
-        match result {
-            Ok(status) if (200..300).contains(&status) => {
-                active.status_code = Set(Some(i32::from(status)));
-                active.delivered_at = Set(Some(chrono::Utc::now().into()));
-                active.next_attempt_at = Set(None);
-                active.last_error = Set(None);
-                active.update(&txn).await?;
-                if webhook.failure_streak != 0 {
-                    webhooks::Entity::update_many()
-                        .col_expr(webhooks::Column::FailureStreak, Expr::value(0i16))
-                        .filter(webhooks::Column::Id.eq(webhook.id))
-                        .exec(&txn)
-                        .await?;
-                }
-                sent += 1;
-            }
-            other => {
-                let (status, error) = match other {
-                    Ok(status) => (Some(i32::from(status)), format!("HTTP {status}")),
-                    Err(error) => (None, error),
-                };
-                warn!(delivery_id = %delivery.id, attempt, %error, "webhook delivery failed");
-                active.status_code = Set(status);
-                active.last_error = Set(Some(error));
-                if attempt < MAX_ATTEMPTS {
-                    let wait = chrono::Duration::from_std(backoff(attempt))?;
-                    active.next_attempt_at = Set(Some((chrono::Utc::now() + wait).into()));
-                    active.update(&txn).await?;
-                } else {
-                    active.next_attempt_at = Set(None);
-                    active.update(&txn).await?;
-                    give_up(&txn, webhook.id).await?;
-                }
-            }
-        }
-        txn.commit().await?;
     }
     Ok(sent)
+}
+
+/// 配信 1 件を取り出す（短いトランザクション）。送れる状態でなければ `None`。
+///
+/// 配信の行と親の Webhook の行を `FOR UPDATE SKIP LOCKED` で掴む。削除側が親行を掴んでいたら
+/// 子行を解放して次回に回し、親→子の CASCADE とロック順を競合させない。止めた Webhook の
+/// 配信は、送らずに待ち行列から落とす。送るものは `next_attempt_at` をリースの期限まで進めて commit する。
+async fn claim(state: &JobState, id: Uuid) -> Result<Option<Claim>, anyhow::Error> {
+    let txn = state.db.begin().await?;
+    let Some(delivery) = due()
+        .filter(webhook_deliveries::Column::Id.eq(id))
+        .lock_with_behavior(LockType::Update, LockBehavior::SkipLocked)
+        .one(&txn)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let Some(webhook) = webhooks::Entity::find_by_id(delivery.webhook_id)
+        .lock_with_behavior(LockType::Update, LockBehavior::SkipLocked)
+        .one(&txn)
+        .await?
+    else {
+        return Ok(None);
+    };
+    if !webhook.is_active {
+        // 止めた Webhook へは送らない。待ち行列から落とす
+        let mut active: webhook_deliveries::ActiveModel = delivery.into();
+        active.next_attempt_at = Set(None);
+        active.last_error = Set(Some("webhook is inactive".into()));
+        active.update(&txn).await?;
+        txn.commit().await?;
+        return Ok(None);
+    }
+    // 同じ Webhook を別の掃き出しが送っている間（リース中）は取らない。配信は期限のまま残り、
+    // リースが空くか切れた後の周回で拾う。リースは DB の時計で書き、書いた値を世代として受け取る
+    // （時刻の精度の違いで一致が外れない）。Webhook と配信に同じ値を書くので、世代は 1 つで足りる
+    let Some(row) = txn
+        .query_one_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DbBackend::Postgres,
+            "UPDATE webhooks
+             SET sending_until = now() + make_interval(secs => $2)
+             WHERE id = $1 AND (sending_until IS NULL OR sending_until <= now())
+             RETURNING sending_until",
+            [webhook.id.into(), (LEASE.as_secs() as f64).into()],
+        ))
+        .await?
+    else {
+        return Ok(None);
+    };
+    let generation: sea_orm::prelude::DateTimeWithTimeZone = row.try_get("", "sending_until")?;
+    webhook_deliveries::Entity::update_many()
+        .col_expr(
+            webhook_deliveries::Column::NextAttemptAt,
+            Expr::value(Some(generation)),
+        )
+        .filter(webhook_deliveries::Column::Id.eq(delivery.id))
+        .exec(&txn)
+        .await?;
+    txn.commit().await?;
+    Ok(Some(Claim {
+        delivery,
+        webhook,
+        generation,
+    }))
+}
+
+/// 結果を書く（短いトランザクション）。世代が取り出した時のままの間だけ書き、書けたら `true`。
+///
+/// リースが切れて別の掃き出しが拾い直した（世代が変わった）なら、何も書かない。
+/// 親の Webhook の行を先に掴んでから配信の行を更新する。削除側（親→子の CASCADE）と同じ順なので
+/// 競合してもデッドロックしない。親が無ければ（削除された）配信も消えているので何もしない。
+async fn finish(state: &JobState, claim: &Claim, outcome: Outcome) -> Result<bool, anyhow::Error> {
+    let txn = state.db.begin().await?;
+    let Some(webhook) = webhooks::Entity::find_by_id(claim.webhook.id)
+        .lock(LockType::Update)
+        .one(&txn)
+        .await?
+    else {
+        return Ok(false);
+    };
+    let delivery = &claim.delivery;
+    let attempt = delivery.attempt + 1;
+    let owned = webhook_deliveries::Entity::update_many()
+        .filter(webhook_deliveries::Column::Id.eq(delivery.id))
+        .filter(webhook_deliveries::Column::NextAttemptAt.eq(claim.generation));
+    let (updated, delivered, gave_up) = match &outcome {
+        Outcome::Delivered { status } => {
+            let updated = owned
+                .col_expr(webhook_deliveries::Column::Attempt, Expr::value(attempt))
+                .col_expr(
+                    webhook_deliveries::Column::StatusCode,
+                    Expr::value(Some(i32::from(*status))),
+                )
+                .col_expr(
+                    webhook_deliveries::Column::DeliveredAt,
+                    Expr::value(Some(chrono::Utc::now().fixed_offset())),
+                )
+                .col_expr(
+                    webhook_deliveries::Column::NextAttemptAt,
+                    Expr::value(None::<chrono::DateTime<chrono::FixedOffset>>),
+                )
+                .col_expr(
+                    webhook_deliveries::Column::LastError,
+                    Expr::value(None::<String>),
+                )
+                .exec(&txn)
+                .await?
+                .rows_affected;
+            (updated, true, false)
+        }
+        Outcome::Failed { status, error } => {
+            warn!(delivery_id = %delivery.id, attempt, %error, "webhook delivery failed");
+            let gave_up = attempt >= MAX_ATTEMPTS;
+            let next: Option<chrono::DateTime<chrono::FixedOffset>> = if gave_up {
+                None
+            } else {
+                let wait = chrono::Duration::from_std(backoff(attempt))?;
+                Some((chrono::Utc::now() + wait).fixed_offset())
+            };
+            let updated = owned
+                .col_expr(webhook_deliveries::Column::Attempt, Expr::value(attempt))
+                .col_expr(webhook_deliveries::Column::StatusCode, Expr::value(*status))
+                .col_expr(
+                    webhook_deliveries::Column::LastError,
+                    Expr::value(Some(error.clone())),
+                )
+                .col_expr(webhook_deliveries::Column::NextAttemptAt, Expr::value(next))
+                .exec(&txn)
+                .await?
+                .rows_affected;
+            (updated, false, gave_up)
+        }
+    };
+    if updated == 0 {
+        warn!(delivery_id = %delivery.id, "webhook delivery lease lost; result not written");
+        return Ok(false);
+    }
+    // この Webhook のリースを、同じ世代の時だけ空に戻す。切れた後に別の掃き出しが取り直していれば
+    // 世代が違うので、その新しいリースは壊さない
+    webhooks::Entity::update_many()
+        .col_expr(
+            webhooks::Column::SendingUntil,
+            Expr::value(None::<chrono::DateTime<chrono::FixedOffset>>),
+        )
+        .filter(webhooks::Column::Id.eq(webhook.id))
+        .filter(webhooks::Column::SendingUntil.eq(claim.generation))
+        .exec(&txn)
+        .await?;
+    if delivered {
+        if webhook.failure_streak != 0 {
+            webhooks::Entity::update_many()
+                .col_expr(webhooks::Column::FailureStreak, Expr::value(0i16))
+                .filter(webhooks::Column::Id.eq(webhook.id))
+                .exec(&txn)
+                .await?;
+        }
+    } else if gave_up {
+        give_up(&txn, webhook.id).await?;
+    }
+    txn.commit().await?;
+    Ok(delivered)
 }
 
 /// 打ち止めを数え、[`MAX_FAILURE_STREAK`] 回続いたら Webhook を止める。

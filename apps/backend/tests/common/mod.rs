@@ -919,6 +919,17 @@ impl TestApp {
         Self::build(settings).await
     }
 
+    /// 利用者ごとの SSE の同時接続の上限（`SSE_MAX_CONNECTIONS_PER_USER`）を差し替えて起こす。
+    pub async fn new_with_sse_limit(per_user: usize) -> Self {
+        init_tracing();
+        let endpoints = ensure_test_env();
+        let mut settings = settings::load_settings().expect("load settings");
+        pin_test_endpoints(&mut settings, endpoints);
+        settings.email_verification_app_url = "http://localhost:3000".to_string();
+        settings.sse_max_connections_per_user = per_user;
+        Self::build(settings).await
+    }
+
     /// 信用するプロキシの段数（`TRUSTED_PROXY_HOPS`）を差し替えて起こす。
     pub async fn new_with_trusted_proxy_hops(hops: u8) -> Self {
         init_tracing();
@@ -1207,6 +1218,14 @@ impl TestApp {
             }),
         };
 
+        let sse_hub = service::sse::SseHub::new(
+            redis_client.clone(),
+            service::sse::SseHubConfig::from_secs(
+                settings.sse_pubsub_ping_interval_secs,
+                settings.sse_pubsub_ping_timeout_secs,
+            ),
+        );
+        let sse_limiter = service::sse::SseLimiter::new(settings.sse_max_connections_per_user);
         let state = AppState {
             settings,
             db: db.clone().into(),
@@ -1225,6 +1244,8 @@ impl TestApp {
             oauth_settings,
             http_client,
             webauthn,
+            sse_hub,
+            sse_limiter,
         };
 
         let session_store = SessionStore::<SessionRedisPool>::new(
@@ -1403,6 +1424,7 @@ impl TestApp {
             icon_storage_key: Set(None),
             drive_quota_bytes: Set(None),
             require_2fa: Set(false),
+            allow_public_projects: Set(false),
         }
         .insert(&self.state.db)
         .await
@@ -1424,6 +1446,9 @@ impl TestApp {
             inherit_tenant_members: Set(true),
             default_status_id: Set(None),
             default_done_status_id: Set(None),
+            is_public: Set(false),
+            public_attachments: Set(false),
+            public_reviews: Set(false),
         }
         .insert(&self.state.db)
         .await
@@ -2061,6 +2086,7 @@ pub async fn insert_tenant(db: &DatabaseConnection, owner_id: Uuid) -> Uuid {
         icon_storage_key: Set(None),
         drive_quota_bytes: Set(None),
         require_2fa: Set(false),
+        allow_public_projects: Set(false),
     }
     .insert(db)
     .await
@@ -2156,6 +2182,9 @@ pub async fn insert_extra_project(app: &TestApp, tenant_id: Uuid) -> Uuid {
         inherit_tenant_members: Set(true),
         default_status_id: Set(None),
         default_done_status_id: Set(None),
+        is_public: Set(false),
+        public_attachments: Set(false),
+        public_reviews: Set(false),
     }
     .insert(&app.state.db)
     .await

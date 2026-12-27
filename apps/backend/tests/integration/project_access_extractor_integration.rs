@@ -238,12 +238,24 @@ async fn authentication_and_path_failures_keep_their_responses() {
     let tp = app.insert_tenant_project(owner.id).await;
     let pat = app.insert_pat(owner.id, tp.tenant_id, rw(), None).await;
 
-    // 未認証は、パスが壊れていても 401
-    let bad_path = format!("/v1/tenants/{}/projects/not-a-uuid/labels", tp.tenant_id);
+    // 未認証は、パスが壊れていても 401（ProjectAccess を使う export で確認する。
+    // ラベル一覧は公開読み取りの ReadCredentials に移り、匿名はパス検査より前の抽出で匿名になる）
+    let export_path = format!(
+        "/v1/tenants/{}/projects/{}/labels/export",
+        tp.tenant_id, tp.project_id
+    );
+    let bad_path = format!(
+        "/v1/tenants/{}/projects/not-a-uuid/labels/export",
+        tp.tenant_id
+    );
     assert_eq!(
         app.get(&labels_path(tp.tenant_id, tp.project_id))
             .await
             .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        app.get(&export_path).await.status(),
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(app.get(&bad_path).await.status(), StatusCode::UNAUTHORIZED);

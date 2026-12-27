@@ -33,7 +33,7 @@ export function finding(overrides: Partial<Finding> = {}): Finding {
     updated_at: '2026-08-26T00:00:00Z',
     transitions: [],
     // 遷移先は backend が要求者ごとに返す。画面はこれをそのままボタンにする
-    available_actions: ['fixing', 'fixed', 'rejected'],
+    available_actions: ['fixing', 'help_wanted', 'fixed', 'rejected'],
     ...overrides,
   };
 }
@@ -132,7 +132,7 @@ const jsonResponse = (data: unknown, status = 200) =>
 
 const blocks = (f: Finding) =>
   (f.severity === 'high' || f.severity === 'medium') &&
-  (f.state === 'open' || f.state === 'fixing' || f.state === 'fixed');
+  (f.state === 'open' || f.state === 'fixing' || f.state === 'help_wanted' || f.state === 'fixed');
 
 /** レビュー系 API をインメモリの状態で応答する fetch のモック */
 export function stubFetch(state: MockState) {
