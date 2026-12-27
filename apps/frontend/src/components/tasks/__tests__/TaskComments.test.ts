@@ -277,7 +277,7 @@ describe('TaskComments', () => {
       expect(submitButton(wrapper).disabled).toBe(false);
       await wrapper.get('form').trigger('submit');
       await flushPromises();
-      expect(onSubmit).toHaveBeenCalledWith(limit);
+      expect(onSubmit).toHaveBeenCalledWith(limit, undefined, false);
     });
 
     it('編集も 1 字超えたら理由を出して保存しない', async () => {
