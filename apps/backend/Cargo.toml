@@ -106,7 +106,7 @@ webauthn-authenticator-rs = { version = "0.5.5", default-features = false, featu
 webauthn-rs-proto = "0.5.5"
 webauthn-rs = { version = "0.5.5", features = ["danger-allow-state-serialisation", "danger-credential-internals", "conditional-ui"] }
 wiremock = "0.6"
-testcontainers-modules = { version = "0.15.0", features = ["postgres", "blocking"] }
+testcontainers-modules = { version = "0.16.0", features = ["postgres", "blocking"] }
 libc = "0.2.186"
 
 [profile.dev]
