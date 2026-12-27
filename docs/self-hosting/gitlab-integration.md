@@ -216,17 +216,30 @@ bot の変更要求は、付けても外しても失敗にはならず、backend
 
 Koyori は、self-hosted の GitLab でのログインの連携を、instance の URL ごとに覚えています。GitLab を新しい URL へ移し、`OAUTH_GITLAB_SELFHOSTED_INSTANCE_URLS` を新しい URL に直すと、旧い URL で結んだ連携は見つからなくなります。その GitLab でしかログインできない利用者は入れなくなり、同じ email が返る場合は、既にあるアカウントとの衝突として断られます。Koyori は GitLab のリダイレクトを追わないので、旧い URL を一覧に残して新しい URL へ転送させる方法では解けません。
 
-旧い URL と新しい URL が同じ instance だと運用者が確かめたうえで、連携の URL を DB で書き換えます。backend を止めてから行います。値は末尾の `/` を除いた形で、`OAUTH_GITLAB_SELFHOSTED_INSTANCE_URLS` に書いたものと同じにします。
+旧い URL と新しい URL が同じ instance だと運用者が確かめたうえで、連携の URL を DB で書き換えます。backend を止めてから行います。Koyori は一覧の URL の host を小文字にし、既定の port（https の `:443`、http の `:80`）と末尾の `/` を除いてから DB に保存します。旧い値は `SELECT DISTINCT instance_url FROM oauth_connections WHERE provider = 'gitlab_selfhosted';` で DB に入っている値を確かめて使い、新しい値は同じ形（例: `https://GitLab.Example.com:443/` なら `https://gitlab.example.com`）にします。
 
-1. 書き換えると重なる連携が無いことを確かめます。次の問い合わせが 0 行なら進めます。行が出たら、同じ GitLab の利用者が新しい URL でも既に結ばれているので、どちらの連携を残すかを利用者と決め、残さない方を消してから進めます
+1. 書き換えると重なる連携が無いことを確かめます。次の問い合わせが 0 行なら進めます。行が出たら、`reason` ごとに片付けてから、もう一度問い合わせます
+   - `same_gitlab_user`: 同じ GitLab の利用者が、新しい URL でも既に結ばれています。どちらの連携を残すかを利用者（両側の `user_id` が違えば双方）と決め、残さない方を消します
+   - `same_koyori_user`: 同じ Koyori の利用者が、旧い URL と新しい URL で別の GitLab のアカウントを結んでいます。1 人が持てる連携は instance ごとに 1 件なので、どちらを残すかを利用者と決め、残さない方を消します
+   - `same_login_only`: ログイン名だけが一致しています。改名で名前を引き継いだ別の GitLab の利用者のことがあるので、連携は消さずに、旧い側の `provider_login` を空にします（`UPDATE oauth_connections SET provider_login = NULL WHERE id = '<old_id>';`。次のログインで入れ直されます）
 
 ```sql
-SELECT old.id AS old_id, new.id AS new_id, old.provider_user_id, old.provider_login
+SELECT old.id AS old_id, new.id AS new_id,
+       old.user_id AS old_user_id, new.user_id AS new_user_id,
+       old.provider_user_id AS old_provider_user_id, new.provider_user_id AS new_provider_user_id,
+       old.provider_login AS old_login, new.provider_login AS new_login,
+       CASE
+         WHEN new.provider_user_id = old.provider_user_id THEN 'same_gitlab_user'
+         WHEN new.user_id = old.user_id THEN 'same_koyori_user'
+         ELSE 'same_login_only'
+       END AS reason
 FROM oauth_connections old
 JOIN oauth_connections new
   ON new.provider = old.provider
  AND new.instance_url = 'https://gitlab-new.example.com'
- AND (new.provider_user_id = old.provider_user_id OR new.provider_login = old.provider_login)
+ AND (new.provider_user_id = old.provider_user_id
+      OR new.user_id = old.user_id
+      OR new.provider_login = old.provider_login)
 WHERE old.provider = 'gitlab_selfhosted'
   AND old.instance_url = 'https://gitlab-old.example.com';
 ```
