@@ -492,6 +492,7 @@ describe('DocumentEditor: 他の人が入力している段落の途中で改行
     ['メンションの直後', `あいう${MENTION}\n`, 'end', ['あ', 'いう@zx']],
     ['改行の直後', 'あいう\n', 'end', ['あ', 'いう改zx']],
     ['行内の要素 2 つの間', `あいう${IMAGE}${MENTION}\n`, 5, ['あ', 'いう画zx@']],
+    ['前半と後半が同じ字', `ああ${IMAGE}\n`, 'end', ['あ', 'あ画zx']],
   ] as const)(
     '分割と左の要素の直後への挿入がまとめて届いても、続きの入力はその要素の直後に入る: %s',
     async (name, markdown, caret, expected) => {
@@ -506,8 +507,9 @@ describe('DocumentEditor: 他の人が入力している段落の途中で改行
       docs[0].on('update', (update: Uint8Array) => updates.push(update));
       upper().commands.setTextSelection(2);
       press(upper(), 'Enter');
-      // 前半「あ」の段落が 3 で終わり、後半は 4 から始まる。「いう」と要素の直後は 7
-      upper().commands.insertContentAt(7, 'x');
+      // 2 つの間は、前半「あ」の段落が 3 で終わり、後半が 4 から始まるので、「いう」と画像の直後の 7
+      const at = caret === 'end' ? upper().state.doc.content.size - 1 : 7;
+      upper().commands.insertContentAt(at, 'x');
       Y.applyUpdate(docs[1], Y.mergeUpdates(updates), 'relay');
       await flushPromises();
       lower().commands.insertContent('z');
@@ -550,6 +552,21 @@ describe('DocumentEditor: 他の人が入力している段落の途中で改行
     await flushPromises();
     lower().commands.insertContent('z');
     expect(inlines(lower())).toEqual(['かき画', 'あいう画zx']);
+  });
+
+  it('左の画像が消されて別の段落の複製だけが残っても、カーソルは元の段落に残る', async () => {
+    const { upper, lower, relay, focusLower } = await pair(`かき\n\nあいう${IMAGE}\n`);
+    lower().view.dispatch(lower().state.tr.insert(3, lower().state.doc.child(1).lastChild!));
+    relay();
+    await flushPromises();
+    await focusLower('end');
+    expect(lower().state.doc.child(0).lastChild).toBe(lower().state.doc.child(1).lastChild);
+    const end = upper().state.doc.content.size - 1;
+    upper().commands.deleteRange({ from: end - 1, to: end });
+    relay();
+    await flushPromises();
+    lower().commands.insertContent('z');
+    expect(inlines(lower())).toEqual(['かき画', 'あいうz']);
   });
 
   it('打ち込んだ直後のメンションでも、続きの入力はその直後に入る', async () => {

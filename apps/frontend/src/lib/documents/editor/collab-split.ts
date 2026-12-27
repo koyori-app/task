@@ -208,15 +208,20 @@ export const CollabSplit = Extension.create<{ awareness: Awareness | null }>({
             const left = $was.nodeBefore;
             if (!left || left.isText) return null;
             if (at !== null && state.doc.resolve(at).nodeBefore === left) return at;
-            // 左の要素の後ろに字が増えると、位置は要素の直後を指さなくなるので、要素そのものを探す。
-            // カーソルが要素と同じ段落に残っていれば動かさない
-            const found: number[] = [];
-            state.doc.descendants((node, pos) => {
-              if (node === left) found.push(pos + node.nodeSize);
-            });
-            if (found.some((after) => state.doc.resolve(after).sameParent($now))) return $now.pos;
-            // エディタの中で複製した要素は同じノードを共有し得るので、1 つに決まるときだけ使う
-            return found.length === 1 ? found[0]! : null;
+            // 左の要素の後ろに字が増えると、位置は要素の直後を指さなくなるので、要素そのものを探す
+            const after = (doc: typeof state.doc) => {
+              const found: number[] = [];
+              doc.descendants((node, pos) => {
+                if (node === left) found.push(pos + node.nodeSize);
+              });
+              return found;
+            };
+            const found = after(state.doc);
+            // エディタの中で複製した要素は同じノードを共有し得る。元が消えて複製だけが残ることも
+            // あるので、変更の前と後の両方で 1 つに決まるときだけ使う
+            if (found.length === 1 && after(old.doc).length === 1) return found[0]!;
+            // 決まらなくても、カーソルが要素と同じ段落に残っていれば動かさない
+            return found.some((pos) => state.doc.resolve(pos).sameParent($now)) ? $now.pos : null;
           };
           const anchor = kept(before.anchor, old.selection.$anchor, state.selection.$anchor);
           const head = kept(before.head, old.selection.$head, state.selection.$head);
