@@ -6,8 +6,8 @@
 // - 確認を挟む解除と `instance_url` の付与、最後の認証方法の拒否表示
 // - 本人確認: 連携の追加と初回のパスワードの前に問い、要れば dialog で確かめてから押し直さずに続けること、
 //   連携で確かめて戻った後に続けること、確かめられずに戻った時に出し直すこと、GitHub App は問わないこと
-// - 連携の開始: 連携一覧を取得できるまで候補を出さないこと、開始が重ならないこと、移る直前に連携済みでないことを
-//   確かめ直すこと、「連携へ進みます」は移る時だけ出すこと
+// - 連携の開始: 連携一覧を取得できるまで候補を出さないこと、移る直前に、一覧の取得に失敗して
+//   いないことと連携済みでないことを確かめ直すこと、「連携へ進みます」は移る時だけ出すこと
 
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { mount, flushPromises, enableAutoUnmount } from '@vue/test-utils';
@@ -805,7 +805,7 @@ describe('AuthMethodsSection の本人確認', () => {
     await flushPromises();
 
     expect(reauthQueries).toHaveLength(1);
-    expect(assignSpy).toHaveBeenCalledWith(GOOGLE_LINK);
+    expect(assignSpy.mock.calls).toEqual([[GOOGLE_LINK]]);
   });
 
   it('切れる間際の印は無いものとして確かめさせる', async () => {
@@ -1137,7 +1137,7 @@ describe('AuthMethodsSection の本人確認', () => {
   it.each([
     { name: '未連携なら 1 回だけ開始する', linked: false },
     { name: '連携済みなら開始しない', linked: true },
-  ])('連携一覧を待つ間は候補を出さず、再開と手動を重ねても$name', async ({ linked }) => {
+  ])('連携一覧を待つ間は候補を出さず、届いた後の再開は$name', async ({ linked }) => {
     stubFetch({
       connections: linked
         ? [connection({ provider: 'gitlab_selfhosted', instance_url: INSTANCE_URL })]
@@ -1159,9 +1159,7 @@ describe('AuthMethodsSection の本人確認', () => {
       );
       expect(bodyButton('連携する')).toBeUndefined();
     } else {
-      // 再開した側が本人確認の状態を待っている間に、手動でも押す
       await vi.waitFor(() => expect(bodyButton('連携する')).toBeTruthy());
-      clickBodyButton('連携する');
       expect(wrapper.text()).not.toContain('連携へ進みます');
     }
     releaseReauth();
@@ -1186,28 +1184,49 @@ describe('AuthMethodsSection の本人確認', () => {
     expect(bodyButton('連携する')).toBeUndefined();
   });
 
-  it('続けて押しても開始は 1 回で、「戻る」で画面が復元されたら押し直せる', async () => {
-    const { reauthQueries } = stubFetch({
-      connections: [connection()],
-      providers: [provider('google')],
-    });
-    const assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
-    mountSection(true);
-    await flushPromises();
+  it.each([
+    { name: '手動の開始', resumed: false, search: '' },
+    { name: '再開', resumed: true, search: '' },
+    { name: '確かめられずに戻った後の再開', resumed: true, search: '?oauth_error=access_denied' },
+  ])(
+    '本人確認の間に連携一覧の取り直しに失敗すれば、移らずに知らせる: $name',
+    async ({ resumed, search }) => {
+      stubFetch({
+        connections: [connection()],
+        providers: [instance(INSTANCE_URL, '社内 GitLab')],
+        reauth: stale(),
+        reauthPassword: 'Correct123!',
+      });
+      const respond = globalThis.fetch;
+      let failing = false;
+      vi.stubGlobal('fetch', async (req: Request) =>
+        failing && req.url.endsWith('/v1/auth/oauth/connections')
+          ? jsonResponse({ message: 'internal' }, 500)
+          : respond(req),
+      );
+      if (resumed) markSelfHostedResume();
+      window.history.replaceState({}, '', `/settings/security${search}`);
+      const assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const wrapper = mountSection(true, queryClient);
+      await flushPromises();
+      if (!resumed) clickBodyButton('連携する');
+      await flushPromises();
+      expect(dialog()?.hasAttribute('open')).toBe(true);
 
-    clickBodyButton('連携する');
-    clickBodyButton('連携する');
-    await flushPromises();
-    clickBodyButton('連携する');
-    await flushPromises();
-    expect(reauthQueries).toHaveLength(1);
-    expect(assignSpy).toHaveBeenCalledTimes(1);
+      failing = true;
+      await queryClient.invalidateQueries();
+      await flushPromises();
+      await typeReauthPassword('Correct123!');
+      testid('reauth-password-submit').click();
+      await flushPromises();
 
-    window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }));
-    clickBodyButton('連携する');
-    await flushPromises();
-    expect(assignSpy).toHaveBeenCalledTimes(2);
-  });
+      expect(assignSpy).not.toHaveBeenCalled();
+      expect(wrapper.text()).toContain('連携の状態を確かめられなかったため');
+      expect(wrapper.text()).not.toContain('連携へ進みます');
+      expect(window.sessionStorage.getItem(OAUTH_LINK_NOTICE)).toBeNull();
+    },
+  );
 
   it('本人確認の間に連携済みになれば、確かめた後も開始せずに知らせる', async () => {
     const state: MockState = {
