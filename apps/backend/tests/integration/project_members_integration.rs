@@ -1052,7 +1052,7 @@ async fn removing_a_member_clears_their_watchers_past_the_bind_limit() {
                 DatabaseBackend::Postgres,
                 "INSERT INTO tasks (id, project_id, seq_id, title, status_id, priority, progress_pct,
                    is_archived, created_by, created_at, updated_at, require_all_assignees_done)
-                 SELECT gen_random_uuid(), $1, g, 't', $2, 'Medium', 0, false, $3, now(), now(), false
+                 SELECT gen_random_uuid(), $1, g, 't', $2, 'medium', 0, false, $3, now(), now(), false
                  FROM generate_series(1, $4) AS g",
                 [
                     project_id.into(),
