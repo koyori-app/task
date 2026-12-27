@@ -335,6 +335,7 @@ describe('DocumentEditor: 他の人が入力している段落の途中で改行
     const block = docs[0].getXmlFragment(COLLAB_FIELD).get(0) as Y.XmlElement;
     // 他の人が作って消した段落の字（中身は回収済み）を指すカーソル
     const other = new Y.Doc();
+    createdDocs.push(other);
     Y.applyUpdate(other, Y.encodeStateAsUpdate(docs[0]));
     const gone = new Y.XmlElement('paragraph');
     const text = new Y.XmlText('消');
@@ -348,6 +349,7 @@ describe('DocumentEditor: 他の人が入力している段落の途中で改行
     Y.applyUpdate(docs[0], Y.encodeStateAsUpdate(other), 'relay');
     await flushPromises();
     const remote = new Awareness(new Y.Doc());
+    createdDocs.push(remote.doc);
     const type = (block.get(0) as Y.XmlText)._item!.id;
     const head = { type, tname: null, item, assoc: -1 };
     remote.setLocalState({ cursor: { anchor: head, head } });
