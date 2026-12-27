@@ -860,9 +860,9 @@ async fn similar_tasks_reject_nul_in_title() {
     assert_eq!(similar.status(), StatusCode::BAD_REQUEST);
 }
 
-/// i64 を超える `offset` は空のページになる。修正前は負の値になって 500 になる。
+/// 上限（10000）を超える `offset` は 400 になる。i64 を超える値でも負の値にして 500 にはならない。
 #[tokio::test]
-async fn task_search_clamps_huge_offset() {
+async fn task_search_rejects_huge_offset() {
     let mut app = TestApp::new().await;
     let fx = setup_task(&mut app).await;
     let base = format!(
@@ -870,13 +870,14 @@ async fn task_search_clamps_huge_offset() {
         fx.tenant_id, fx.project_id
     );
 
-    for (offset, has_hits) in [(0, true), (u64::MAX, false)] {
+    for offset in [10_001, u64::MAX] {
         let response = app
             .get_with_session(&format!("{base}/search?q=OAuth&offset={offset}"))
             .await;
-        assert_eq!(response.status(), StatusCode::OK, "offset={offset}");
-        let body: Value = response.json().await.expect("search json");
-        let tasks = body["tasks"].as_array().expect("tasks");
-        assert_eq!(!tasks.is_empty(), has_hits, "offset={offset}");
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "offset={offset}"
+        );
     }
 }
