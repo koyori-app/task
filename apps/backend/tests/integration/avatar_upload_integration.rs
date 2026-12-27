@@ -720,6 +720,8 @@ async fn deleted_user_cannot_update_the_profile() {
             avatar_url: Some("https://example.com/avatar.png".into()),
             clear_avatar_url: false,
             developer_mode: None,
+            review_auto_approve: None,
+            review_auto_request_changes: None,
         },
         service::audit::AuditOrigin {
             ip_address: None,
