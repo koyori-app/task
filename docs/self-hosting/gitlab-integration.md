@@ -1,7 +1,7 @@
 ---
 title: GitLab との連携の設定
 description: GitLab のプロジェクトを Koyori のプロジェクトに連携するための、OAuth アプリ、bot、環境変数、Webhook の設定手順
-updated: 2026-12-14
+updated: 2026-12-27
 sidebar:
   order: 10
 ---
@@ -211,6 +211,36 @@ bot の変更要求は、付けても外しても失敗にはならず、backend
 | `too many reviewers to find the bot's review state; leaving it alone` | MR の reviewer が多く、bot の状態を読み切れない | 付けも外しもしません |
 
 変更要求は、最新のラウンドがレビューした commit が MR の今の head と同じときだけ付きます。ラウンドの後に commit を push したときは、新しい head にラウンドを出すまで付きません。
+
+### instance の URL を変えたらログインできない
+
+Koyori は、self-hosted の GitLab でのログインの連携を、instance の URL ごとに覚えています。GitLab を新しい URL へ移し、`OAUTH_GITLAB_SELFHOSTED_INSTANCE_URLS` を新しい URL に直すと、旧い URL で結んだ連携は見つからなくなります。その GitLab でしかログインできない利用者は入れなくなり、同じ email が返る場合は、既にあるアカウントとの衝突として断られます。Koyori は GitLab のリダイレクトを追わないので、旧い URL を一覧に残して新しい URL へ転送させる方法では解けません。
+
+旧い URL と新しい URL が同じ instance だと運用者が確かめたうえで、連携の URL を DB で書き換えます。backend を止めてから行います。値は末尾の `/` を除いた形で、`OAUTH_GITLAB_SELFHOSTED_INSTANCE_URLS` に書いたものと同じにします。
+
+1. 書き換えると重なる連携が無いことを確かめます。次の問い合わせが 0 行なら進めます。行が出たら、同じ GitLab の利用者が新しい URL でも既に結ばれているので、どちらの連携を残すかを利用者と決め、残さない方を消してから進めます
+
+```sql
+SELECT old.id AS old_id, new.id AS new_id, old.provider_user_id, old.provider_login
+FROM oauth_connections old
+JOIN oauth_connections new
+  ON new.provider = old.provider
+ AND new.instance_url = 'https://gitlab-new.example.com'
+ AND (new.provider_user_id = old.provider_user_id OR new.provider_login = old.provider_login)
+WHERE old.provider = 'gitlab_selfhosted'
+  AND old.instance_url = 'https://gitlab-old.example.com';
+```
+
+2. 連携の URL を書き換えます
+
+```sql
+UPDATE oauth_connections
+SET instance_url = 'https://gitlab-new.example.com'
+WHERE provider = 'gitlab_selfhosted'
+  AND instance_url = 'https://gitlab-old.example.com';
+```
+
+3. `OAUTH_GITLAB_SELFHOSTED_INSTANCE_URLS` を新しい URL に直し、instance ごとの設定（`OAUTH_GITLAB_SELFHOSTED_INSTANCE_CREDENTIALS`・`OAUTH_GITLAB_SELFHOSTED_INSTANCE_NAMES`）があれば、その鍵も新しい URL に直してから、backend を起動します
 
 ### 解除したのに Webhook が残る
 
