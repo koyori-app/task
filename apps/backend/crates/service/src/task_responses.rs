@@ -26,8 +26,50 @@ pub async fn build_task_responses<C: ConnectionTrait>(
     db: &C,
     task_models: Vec<tasks::Model>,
 ) -> Result<Vec<TaskResponse>, AppError> {
+    build_task_responses_inner(db, task_models, false).await
+}
+
+/// 読み取り権限つきで応答を組む。公開時は隠れた親を外し、blocker の参照と件数も
+/// 可視のタスクだけに絞る。所属時は [`build_task_responses`] と同じ。
+pub async fn build_task_responses_read<C: ConnectionTrait>(
+    db: &C,
+    task_models: Vec<tasks::Model>,
+    read: &crate::access::ProjectRead,
+) -> Result<Vec<TaskResponse>, AppError> {
+    build_task_responses_inner(db, task_models, read.is_public()).await
+}
+
+async fn build_task_responses_inner<C: ConnectionTrait>(
+    db: &C,
+    mut task_models: Vec<tasks::Model>,
+    public: bool,
+) -> Result<Vec<TaskResponse>, AppError> {
     if task_models.is_empty() {
         return Ok(Vec::new());
+    }
+    if public {
+        let parent_ids: HashSet<Uuid> = task_models
+            .iter()
+            .filter_map(|t| t.parent_task_id)
+            .collect();
+        if !parent_ids.is_empty() {
+            let project_ids: HashSet<Uuid> = task_models.iter().map(|t| t.project_id).collect();
+            let visible: HashSet<Uuid> = tasks::Entity::find()
+                .filter(tasks::Column::Id.is_in(parent_ids))
+                .filter(tasks::Column::ProjectId.is_in(project_ids))
+                .filter(tasks::Column::DeletedAt.is_null())
+                .filter(tasks::Column::MembersOnly.eq(false))
+                .all(db)
+                .await?
+                .into_iter()
+                .map(|t| t.id)
+                .collect();
+            for task in &mut task_models {
+                if task.parent_task_id.is_some_and(|id| !visible.contains(&id)) {
+                    task.parent_task_id = None;
+                }
+            }
+        }
     }
 
     let task_ids: Vec<Uuid> = task_models.iter().map(|t| t.id).collect();
@@ -64,7 +106,7 @@ pub async fn build_task_responses<C: ConnectionTrait>(
                         .collect::<HashMap<_, _>>(),
                 )
             },
-            block_relations(db, &task_ids),
+            block_relations(db, &task_ids, public),
         )?;
 
     let label_ids: HashSet<Uuid> = task_label_rows.iter().map(|tl| tl.label_id).collect();
@@ -171,9 +213,14 @@ struct BlockingCountRow {
 async fn block_relations<C: ConnectionTrait>(
     db: &C,
     task_ids: &[Uuid],
+    public: bool,
 ) -> Result<(HashMap<Uuid, Vec<TaskBlockerRef>>, HashMap<Uuid, u64>), AppError> {
-    let blocker_rows = BlockerRow::find_by_statement(Statement::from_sql_and_values(
-        DbBackend::Postgres,
+    let visibility = if public {
+        " AND o.members_only = false"
+    } else {
+        ""
+    };
+    let blocker_sql = format!(
         "SELECT r.blocked_task_id, o.id, o.seq_id
          FROM task_relations r
          JOIN tasks t ON t.id = r.blocked_task_id
@@ -183,13 +230,16 @@ async fn block_relations<C: ConnectionTrait>(
          WHERE r.blocked_task_id = ANY($1) AND ts.category <> 'done'
            AND t.is_archived = false AND t.deleted_at IS NULL
            AND o.project_id = t.project_id AND o.deleted_at IS NULL
-           AND o.is_archived = false AND os.category <> 'done'
-         ORDER BY r.blocked_task_id ASC, o.seq_id ASC, o.id ASC",
+           AND o.is_archived = false AND os.category <> 'done'{visibility}
+         ORDER BY r.blocked_task_id ASC, o.seq_id ASC, o.id ASC"
+    );
+    let blocker_rows = BlockerRow::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        blocker_sql,
         [task_ids.to_vec().into()],
     ))
     .all(db);
-    let count_rows = BlockingCountRow::find_by_statement(Statement::from_sql_and_values(
-        DbBackend::Postgres,
+    let count_sql = format!(
         "SELECT r.blocker_task_id, COUNT(*) AS total
          FROM task_relations r
          JOIN tasks t ON t.id = r.blocker_task_id
@@ -199,8 +249,12 @@ async fn block_relations<C: ConnectionTrait>(
          WHERE r.blocker_task_id = ANY($1) AND ts.category <> 'done'
            AND t.is_archived = false AND t.deleted_at IS NULL
            AND o.project_id = t.project_id AND o.deleted_at IS NULL
-           AND o.is_archived = false AND os.category <> 'done'
-         GROUP BY r.blocker_task_id",
+           AND o.is_archived = false AND os.category <> 'done'{visibility}
+         GROUP BY r.blocker_task_id"
+    );
+    let count_rows = BlockingCountRow::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        count_sql,
         [task_ids.to_vec().into()],
     ))
     .all(db);
@@ -247,6 +301,41 @@ pub async fn build_task_detail_response<C: DbConn>(
         .ok_or_else(|| AppError::Internal(anyhow::anyhow!("empty task detail batch")))
 }
 
+/// 読み取り権限つきでタスク詳細を組む。公開時は添付を `public_attachments` の
+/// 有効なときだけ載せ、リアクションは本人反応なし、隠れた親・依存先を外す。
+pub async fn build_task_detail_response_read<C: DbConn>(
+    db: &C,
+    project_id: Uuid,
+    task: tasks::Model,
+    read: &crate::access::ProjectRead,
+) -> Result<TaskDetailResponse, AppError> {
+    let db = db.conn();
+    let task_id = task.id;
+    let task_ids = [task_id];
+    let description = task.description.clone();
+    let description_refs = [description.as_deref()];
+    let (mut custom_field_values, mentions, reactions, attachments, task_responses) = tokio::try_join!(
+        crate::custom_fields::load_tasks_custom_field_values(db, project_id, &task_ids),
+        crate::mentions::resolve_per_body(db, project_id, &description_refs),
+        crate::reactions::summaries_for_tasks(db, &task_ids, read.user_id()),
+        crate::task_attachments::list_public_for_tasks(db, read, &task_ids),
+        build_task_responses_read(db, vec![task], read),
+    )?;
+    let task = task_responses
+        .into_iter()
+        .next()
+        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("empty task detail response")))?;
+    let mentions = mentions.into_iter().next().unwrap_or_default();
+    Ok(TaskDetailResponse {
+        custom_field_values: custom_field_values.remove(&task_id).unwrap_or_default(),
+        reactions: reactions.into_values().next().unwrap_or_default(),
+        attachments: attachments.into_values().next().unwrap_or_default(),
+        mentions,
+        can_manage_visibility: None,
+        task,
+    })
+}
+
 /// 複数タスクの詳細を、タスクの数によらない回数の問い合わせでまとめて組む（入力と同じ並び）。
 pub async fn build_task_detail_responses<C: DbConn>(
     db: &C,
@@ -267,7 +356,7 @@ pub async fn build_task_detail_responses<C: DbConn>(
         crate::custom_fields::load_tasks_custom_field_values(db, project_id, &task_ids),
         // 説明文の印（`<@利用者ID>`）から id → 表示情報を引く（コメントの `mentions` と同じ形）
         crate::mentions::resolve_per_body(db, project_id, &description_refs),
-        crate::reactions::summaries_for_tasks(db, &task_ids, viewer_id),
+        crate::reactions::summaries_for_tasks(db, &task_ids, Some(viewer_id)),
         crate::task_attachments::list_for_tasks(db, &task_ids),
         build_task_responses(db, tasks),
     )?;
@@ -279,6 +368,7 @@ pub async fn build_task_detail_responses<C: DbConn>(
             reactions: reactions.remove(&task.id).unwrap_or_default(),
             attachments: attachments.remove(&task.id).unwrap_or_default(),
             mentions,
+            can_manage_visibility: None,
             task,
         })
         .collect())

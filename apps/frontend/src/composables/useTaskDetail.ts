@@ -10,6 +10,7 @@ import {
   fetchClient,
   apiClient,
   PROJECT_SETTINGS_STALE_TIME_MS,
+  queryErrorStatus,
   TASK_SEARCH_PATH,
 } from '@/lib/api-vue-query';
 import { isTenantAdmin as isAdminOf } from '@/lib/tenant-permissions';
@@ -29,6 +30,10 @@ import type { ProjectUuid, TenantUuid } from '@/lib/api-ids';
 export { GET_TASK_PATH } from '@/lib/task-query';
 import { GET_TASK_PATH, MY_TASKS_PATH, fetchTask } from '@/lib/task-query';
 export const LIST_STATUSES_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/statuses' as const;
+const TASK_VISIBILITY_PATH =
+  '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/visibility' as const;
+const TASK_COMMENTS_PATH =
+  '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/comments' as const;
 const LIST_LABELS_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/labels' as const;
 const LIST_TASK_TYPES_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/task-types' as const;
 // カレンダー（オーバーレイで詳細を開いたまま裏に残る）の帯も同じタスクを持つ
@@ -446,6 +451,49 @@ export function useTaskDetail(params: UseTaskDetailParams) {
   }
 
   const deleteTaskMutation = apiClient.useMutation('delete', GET_TASK_PATH);
+  const setTaskVisibilityMutation = apiClient.useMutation('put', TASK_VISIBILITY_PATH, {
+    networkMode: 'always',
+  });
+  // 表示制限の変更の処理中と失敗も宛先ごとに持つ。応答までに移っても、移った先には出さず、戻れば出る
+  const visibilityKey = computed(
+    () => `${forgeOperationScope(tenantId.value, projectId.value, taskId.value)}visibility/`,
+  );
+  const visibilityPending = computed(
+    () => operations.state(visibilityKey.value)?.status === 'pending',
+  );
+  const visibilityError = computed(() => {
+    const state = operations.state(visibilityKey.value);
+    if (state?.status !== 'failed') return null;
+    return queryErrorStatus(state.error) === 403
+      ? '表示制限を変えられるのは作成者とプロジェクトの Admin 以上だけです。'
+      : '表示制限を変更できませんでした。';
+  });
+  /** 利用者が表示制限の変更の失敗を確認したときに消す */
+  function dismissVisibilityError() {
+    operations.dismiss(visibilityKey.value);
+  }
+
+  /** タスクの表示制限を切り替える。成功で true、失敗と、同じタスクの応答待ちで false。 */
+  async function setTaskVisibility(membersOnly: boolean): Promise<boolean> {
+    if (!tenantId.value || !projectId.value || !taskId.value) return false;
+    const scope = { tenantId: tenantId.value, projectId: projectId.value };
+    const path = { tenant_id: scope.tenantId, project_id: scope.projectId, id: taskId.value };
+    let changed = false;
+    await operations.run(visibilityKey.value, async () => {
+      await setTaskVisibilityMutation.mutateAsync({
+        params: { path },
+        body: { members_only: membersOnly },
+      });
+      changed = true;
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['get', GET_TASK_PATH] }),
+        queryClient.invalidateQueries({ queryKey: ['get', ACTIVITIES_PATH] }),
+        queryClient.invalidateQueries({ queryKey: ['get', TASK_COMMENTS_PATH] }),
+        invalidateTaskLists(queryClient, scope, { kind: 'project' }),
+      ]);
+    });
+    return changed;
+  }
 
   function rollbackOptimistic(field: MutatingField, revision: number, error: unknown) {
     if (pendingFieldRevisions.value[field] !== revision) return;
@@ -913,6 +961,12 @@ export function useTaskDetail(params: UseTaskDetailParams) {
     onSaveHardDeadline,
     onSaveLabels,
     onChangeParent,
+    // 表示制限（メンバーのみ）
+    canManageVisibility: computed(() => taskQuery.data.value?.can_manage_visibility === true),
+    visibilityPending,
+    visibilityError,
+    dismissVisibilityError,
+    setTaskVisibility,
     // 削除
     deleteError,
     dismissDeleteError,

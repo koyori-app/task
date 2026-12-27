@@ -133,6 +133,7 @@ async fn task(
         deleted_at: Set(None),
         sprint_id: Set(None),
         completed_at: Set(None),
+        members_only: Set(false),
     }
     .insert(&app.state.db)
     .await
