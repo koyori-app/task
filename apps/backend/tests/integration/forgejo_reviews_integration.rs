@@ -478,6 +478,77 @@ async fn a_reviewer_with_blocking_findings_requests_changes() {
     fx.app.cleanup_user(reviewer).await;
 }
 
+/// 本人の自動レビュー設定を PATCH で変える。
+async fn set_review_automation(fx: &Fixture, auto_approve: bool, auto_request_changes: bool) {
+    let res = fx
+        .app
+        .patch_json_with_session(
+            "/v1/auth/me",
+            json!({
+                "review_auto_approve": auto_approve,
+                "review_auto_request_changes": auto_request_changes,
+            }),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+}
+
+/// Forgejo でも 2 つのスイッチが本人の承認・変更要求をそれぞれ止める。
+/// 両方 OFF でも Bot の要約コメントは残る。
+#[tokio::test]
+async fn review_automation_switches_apply_to_forgejo() {
+    for (case, auto_approve, auto_request_changes, severity, expected_event) in [
+        ("承認だけ OFF・マージ可", false, true, "low", None),
+        (
+            "承認だけ OFF・High",
+            false,
+            true,
+            "high",
+            Some("REQUEST_CHANGES"),
+        ),
+        (
+            "変更要求だけ OFF・マージ可",
+            true,
+            false,
+            "low",
+            Some("APPROVED"),
+        ),
+        ("変更要求だけ OFF・High", true, false, "high", None),
+        ("両方 OFF・マージ可", false, false, "low", None),
+        ("両方 OFF・High", false, false, "high", None),
+    ] {
+        let fj = ForgejoMock::start().await;
+        mount_bot(&fj, 9999).await;
+        mount_reviews(&fj, json!([]), None).await;
+        let fx = setup(&fj).await;
+        link_forgejo(&fx, FORGEJO_USER_TOKEN, 3600).await;
+        set_review_automation(&fx, auto_approve, auto_request_changes).await;
+        submit_round(&fx, severity).await;
+
+        run_job(&fx).await.expect("summary job");
+
+        let reviews = posted_reviews(&fj).await;
+        match expected_event {
+            Some(event) => {
+                assert_eq!(reviews.len(), 1, "{case}");
+                assert_eq!(reviews[0].0["event"], event, "{case}");
+                assert_eq!(reviews[0].1, user_auth(), "{case}");
+            }
+            None => assert!(reviews.is_empty(), "{case}"),
+        }
+        let comments = fj
+            .requests(
+                "POST",
+                &fj.api(&format!("/repos/{OWNER}/{NAME}/issues/{PR}/comments")),
+            )
+            .await;
+        assert_eq!(comments.len(), 1, "{case}: 要約コメントは残る");
+
+        let reviewer = fx.reviewer;
+        fx.app.cleanup_user(reviewer).await;
+    }
+}
+
 /// 投稿したレビューが承認として記録されなかった（保留になった）ら、ジョブを失敗にして再試行させる。
 #[tokio::test]
 async fn an_approval_recorded_as_pending_fails_the_job() {
