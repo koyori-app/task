@@ -70,6 +70,35 @@ function remoteCursor(sync: Sync, head: unknown): number | null {
   return absolute(sync, Y.createRelativePositionFromJSON(end));
 }
 
+/** 位置の入っている段落の Yjs の要素 */
+function yBlockAt(sync: Sync, $pos: ResolvedPos): Y.XmlElement | null {
+  let found: Y.XmlFragment = sync.type;
+  for (let depth = 0; depth < $pos.depth; depth += 1) {
+    const next = found.get($pos.index(depth));
+    if (!(next instanceof Y.XmlElement)) return null;
+    found = next;
+  }
+  return found instanceof Y.XmlElement && found.nodeName === $pos.parent.type.name ? found : null;
+}
+
+/**
+ * 位置の左にある行内の要素（画像・メンション・改行）の Yjs の ID。左が字か段落の先頭なら null。
+ * 文字のノードの数は PM と Yjs で合わないことがあるので、要素だけを数えて対応づける
+ */
+function leftInlineId(sync: Sync, $pos: ResolvedPos): Y.ID | null {
+  const left = $pos.nodeBefore;
+  if (!left?.isInline || left.isText) return null;
+  let count = 0;
+  $pos.parent.forEach((node, offset) => {
+    if (!node.isText && offset < $pos.parentOffset) count += 1;
+  });
+  const elements = yBlockAt(sync, $pos)
+    ?.toArray()
+    .filter((child) => child instanceof Y.XmlElement);
+  const element = elements?.[count - 1];
+  return element?.nodeName === left.type.name ? element._item!.id : null;
+}
+
 /** 後半の要素を残して分割する。条件に合わなければ何もせず false を返す（既存の Enter に任せる） */
 function splitKeepingTail(editor: Editor, awareness: Awareness): boolean {
   const { state, view } = editor;
@@ -102,15 +131,10 @@ function splitKeepingTail(editor: Editor, awareness: Awareness): boolean {
   }
   if (after <= before) return false;
 
-  let parent: Y.XmlFragment = sync.type;
-  for (let depth = 0; depth < $from.depth - 1; depth += 1) {
-    const next = parent.get($from.index(depth));
-    if (!(next instanceof Y.XmlElement)) return false;
-    parent = next;
-  }
+  const yBlock = yBlockAt(sync, $from);
+  if (!yBlock) return false;
+  const parent = yBlock.parent as Y.XmlFragment;
   const index = $from.index($from.depth - 1);
-  const yBlock = parent.get(index);
-  if (!(yBlock instanceof Y.XmlElement) || yBlock.nodeName !== block.type.name) return false;
   const ySize = yBlock
     .toArray()
     .reduce((sum, child) => sum + (child instanceof Y.XmlText ? child.length : 1), 0);
@@ -183,10 +207,22 @@ export const CollabSplit = Extension.create<{ awareness: Awareness | null }>({
     };
   },
   addProseMirrorPlugins() {
+    let left: { anchor: Y.ID | null; head: Y.ID | null } = { anchor: null, head: null };
     return [
       new Plugin({
         key: new PluginKey('collabSplitSelection'),
-        appendTransaction(transactions, old, state) {
+        view(view) {
+          const { doc } = ySyncPluginKey.getState(view.state) as Sync;
+          // y-tiptap が beforeTransactionSelection を取るのと同じ時機に取る
+          const record = () => {
+            const sync = ySyncPluginKey.getState(view.state) as Sync;
+            const { $anchor, $head } = view.state.selection;
+            left = { anchor: leftInlineId(sync, $anchor), head: leftInlineId(sync, $head) };
+          };
+          doc.on('beforeAllTransactions', record);
+          return { destroy: () => doc.off('beforeAllTransactions', record) };
+        },
+        appendTransaction(transactions, _old, state) {
           const meta = transactions
             .map(
               (tr) =>
@@ -200,32 +236,23 @@ export const CollabSplit = Extension.create<{ awareness: Awareness | null }>({
           if (!meta || meta.isUndoRedoOperation || !sync || !before) return null;
           if (!(state.selection instanceof TextSelection)) return null;
           if (before.type !== 'text') return null;
-          // 行内の要素の直後の位置は、左の要素を指さない。結び付けは残った Yjs の要素に同じ PM の
-          // ノードを使い回し、写しには新しいノードを作るので、左のノードが同一かで見分ける
-          const kept = (position: Y.RelativePosition, $was: ResolvedPos, $now: ResolvedPos) => {
+          // 決められない端は、y-tiptap の結果のままにする
+          const kept = (position: Y.RelativePosition, id: Y.ID | null, $now: ResolvedPos) => {
             const at = absolute(sync, position);
-            if (onLivingChar(sync.doc, position)) return at;
-            const left = $was.nodeBefore;
-            if (!left || left.isText) return null;
-            if (at !== null && state.doc.resolve(at).nodeBefore === left) return at;
-            // 左の要素の後ろに字が増えると、位置は要素の直後を指さなくなるので、要素そのものを探す
-            const after = (doc: typeof state.doc) => {
-              const found: number[] = [];
-              doc.descendants((node, pos) => {
-                if (node === left) found.push(pos + node.nodeSize);
-              });
-              return found;
-            };
-            const found = after(state.doc);
-            // エディタの中で複製した要素は同じノードを共有し得る。元が消えて複製だけが残ることも
-            // あるので、変更の前と後の両方で 1 つに決まるときだけ使う
-            if (found.length === 1 && after(old.doc).length === 1) return found[0]!;
-            // 決まらなくても、カーソルが要素と同じ段落に残っていれば動かさない
-            return found.some((pos) => state.doc.resolve(pos).sameParent($now)) ? $now.pos : null;
+            if (onLivingChar(sync.doc, position)) return at ?? $now.pos;
+            // 行内の要素の直後の位置は、左の要素を指さない。後ろに字が増えたり写されたりしても
+            // 追えるように、左の要素の ID から位置を求める
+            const item = id && Y.getItem(sync.doc.store, id);
+            if (!item || item.deleted) return $now.pos;
+            const after = absolute(sync, new Y.RelativePosition(null, null, id, -1));
+            if (after === null) return $now.pos;
+            if (!state.doc.resolve(after).sameParent($now)) return after;
+            // 同じ段落に残っていれば、間に入った相手の字を選択の範囲に入れないように動かさない。
+            // ただし y-tiptap は段落の中の古い位置へ戻すことがあるので、両隣の間に収める
+            return Math.max(after, Math.min($now.pos, at ?? $now.pos));
           };
-          const anchor = kept(before.anchor, old.selection.$anchor, state.selection.$anchor);
-          const head = kept(before.head, old.selection.$head, state.selection.$head);
-          if (anchor === null || head === null) return null;
+          const anchor = kept(before.anchor, left.anchor, state.selection.$anchor);
+          const head = kept(before.head, left.head, state.selection.$head);
           if (anchor === state.selection.anchor && head === state.selection.head) return null;
           return state.tr.setSelection(
             TextSelection.between(state.doc.resolve(anchor), state.doc.resolve(head)),

@@ -1,4 +1,5 @@
 import type { Editor } from '@tiptap/core';
+import { TextSelection } from '@tiptap/pm/state';
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
 import { afterEach, describe, expect, it } from 'vitest';
 import { Awareness, applyAwarenessUpdate, encodeAwarenessUpdate } from 'y-protocols/awareness';
@@ -567,6 +568,104 @@ describe('DocumentEditor: 他の人が入力している段落の途中で改行
     await flushPromises();
     lower().commands.insertContent('z');
     expect(inlines(lower())).toEqual(['かき画', 'あいうz']);
+  });
+
+  it.each([
+    ['順方向', 4, 6],
+    ['逆方向', 6, 4],
+  ])(
+    '行内の要素 2 つの間への挿入は、右の要素から選んでいる範囲に入らない: %s',
+    async (_name, anchor, head) => {
+      // 4 は画像 2 つの間、6 は「う」の直後
+      const { upper, lower, relay, focusLower } = await pair(`あい${IMAGE}${IMAGE}う\n`);
+      await focusLower('end');
+      const { state, view } = lower();
+      view.dispatch(state.tr.setSelection(TextSelection.create(state.doc, anchor, head)));
+      upper().commands.insertContentAt(4, 'x');
+      relay();
+      await flushPromises();
+      lower().commands.insertContent('z');
+      relay();
+      await flushPromises();
+      expect(inlines(lower())).toEqual(['あい画xz']);
+      expect(inlines(upper())).toEqual(['あい画xz']);
+    },
+  );
+
+  it.each([
+    ['複製が残る', false, ['かき画', 'あ', 'いう画zx']],
+    ['複製を消す', true, ['かき', 'あ', 'いう画zx']],
+  ])(
+    '同じノードを共有する複製があっても、分割と追記の後の続きの入力は元の画像の直後に入る: %s',
+    async (_name, removeCopy, expected) => {
+      const { upper, lower, docs, relay, focusLower } = await pair(`かき\n\nあいう${IMAGE}\n`);
+      lower().view.dispatch(lower().state.tr.insert(3, lower().state.doc.child(1).lastChild!));
+      relay();
+      await flushPromises();
+      await focusLower('end');
+      expect(lower().state.doc.child(0).lastChild).toBe(lower().state.doc.child(1).lastChild);
+      const updates: Uint8Array[] = [];
+      docs[0].on('update', (update: Uint8Array) => updates.push(update));
+      if (removeCopy) upper().commands.deleteRange({ from: 3, to: 4 });
+      upper().commands.setTextSelection(positionOf(upper(), 'いう'));
+      press(upper(), 'Enter');
+      upper().commands.insertContentAt(upper().state.doc.content.size - 1, 'x');
+      Y.applyUpdate(docs[1], Y.mergeUpdates(updates), 'relay');
+      await flushPromises();
+      lower().commands.insertContent('z');
+      relay();
+      await flushPromises();
+      expect(inlines(lower())).toEqual(expected);
+      expect(inlines(upper())).toEqual(expected);
+    },
+  );
+
+  it('引用の中でも、分割と追記の後の続きの入力は左の画像の直後に入る', async () => {
+    const { upper, lower, docs, relay, focusLower } = await pair(`かき\n\n> あいう${IMAGE}\n`);
+    await focusLower('end');
+    const updates: Uint8Array[] = [];
+    docs[0].on('update', (update: Uint8Array) => updates.push(update));
+    upper().commands.setTextSelection(positionOf(upper(), 'いう'));
+    press(upper(), 'Enter');
+    upper().commands.insertContentAt(upper().state.doc.content.size - 2, 'x');
+    Y.applyUpdate(docs[1], Y.mergeUpdates(updates), 'relay');
+    await flushPromises();
+    lower().commands.insertContent('z');
+    relay();
+    await flushPromises();
+    const blocks = lower()
+      .state.doc.child(1)
+      .content.content.map((block) => block.textContent);
+    expect(blocks).toEqual(['あ', 'いうzx']);
+    expect(upper().getJSON()).toEqual(lower().getJSON());
+  });
+
+  it('選択の片方の端が段落の先頭でも、もう片方の端は左の画像の直後に残る', async () => {
+    const { upper, lower, relay, focusLower } = await pair(`あいう${IMAGE}\n`);
+    await focusLower('end');
+    const { state, view } = lower();
+    view.dispatch(state.tr.setSelection(TextSelection.create(state.doc, 1, 5)));
+    upper().commands.setTextSelection(2);
+    press(upper(), 'Enter');
+    // happy-dom は、フォーカスのある段落をまたぐ選択の描画で無限に再帰する
+    (lower().view.dom as HTMLElement).blur();
+    relay();
+    await flushPromises();
+    const { anchor, $head } = lower().state.selection;
+    expect(inlines(lower())).toEqual(['あ', 'いう画']);
+    expect(anchor).toBe(1);
+    expect($head.parent.textContent).toBe('いう');
+    expect($head.nodeBefore?.type.name).toBe('image');
+  });
+
+  it('段落の前の方に画像や改行が入っても、カーソルは左の要素の前へずれない', async () => {
+    const { upper, lower, relay, focusLower } = await pair(`あ${MENTION}い\n`);
+    await focusLower(3);
+    upper().commands.insertContentAt(1, { type: 'hardBreak' });
+    relay();
+    await flushPromises();
+    lower().commands.insertContent('z');
+    expect(inlines(lower())).toEqual(['改あ@zい']);
   });
 
   it('打ち込んだ直後のメンションでも、続きの入力はその直後に入る', async () => {
