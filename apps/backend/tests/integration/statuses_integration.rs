@@ -2119,16 +2119,41 @@ async fn category_changes_and_deletion_apply_progress_to_every_live_task() {
         ("todo", Category("in_progress"), true, OPEN, OPEN),
         ("done", Rename, true, DONE, DONE),
     ];
+    let mut app = TestApp::new().await;
+    let user = app.insert_user_default().await;
+    app.login_session_no_content(&user.email, &user.password)
+        .await;
     for (i, (source_category, change, enabled, before, after)) in cases.into_iter().enumerate() {
-        let fx = PushFixture::new().await;
-        let db = &fx.app.state.db;
-        let spare_done = fx.status("Spare done", "done").await;
-        let source = fx.status("Source", source_category).await;
-        let resident = create_task(&fx.app, &fx.tp, spare_done, "resident").await;
+        // 1 つの TestApp でケースごとにプロジェクトを作る（ケースごとに TestApp を
+        // 起こすと、サーバーが抱える DB 接続が溜まって Postgres の上限に当たる）
+        let tp = app.insert_tenant_project(user.id).await;
+        let db = &app.state.db;
+        let status = |name: &str, category: &str| {
+            let app = &app;
+            let tp = &tp;
+            let name = name.to_string();
+            let category = category.to_string();
+            async move {
+                let (status, body) = post_status(
+                    app,
+                    tp,
+                    serde_json::json!({
+                        "name": name, "color": "#336699", "position": 0,
+                        "is_default": false, "category": category,
+                    }),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED);
+                id_of(&body)
+            }
+        };
+        let spare_done = status("Spare done", "done").await;
+        let source = status("Source", source_category).await;
+        let resident = create_task(&app, &tp, spare_done, "resident").await;
         set_progress(db, resident, 33, None).await;
         let mut moved = Vec::new();
         for progress in before {
-            let task = create_task(&fx.app, &fx.tp, source, "moved").await;
+            let task = create_task(&app, &tp, source, "moved").await;
             set_progress(db, task, progress.0, progress.1).await;
             moved.push(task);
         }
@@ -2138,21 +2163,38 @@ async fn category_changes_and_deletion_apply_progress_to_every_live_task() {
             vec![moved[3].into()],
         )
         .await;
-        fx.soft_delete(moved[4]).await;
-        set_auto_progress(db, fx.tp.project_id, enabled).await;
+        tasks::Entity::update_many()
+            .col_expr(
+                tasks::Column::DeletedAt,
+                sea_orm::sea_query::Expr::value(chrono::Utc::now()),
+            )
+            .filter(tasks::Column::Id.eq(moved[4]))
+            .exec(db)
+            .await
+            .unwrap();
+        set_auto_progress(db, tp.project_id, enabled).await;
 
         let result = match change {
             Category(category) => {
-                fx.update(source, serde_json::json!({ "category": category }))
-                    .await
+                update_status(
+                    &app,
+                    &tp,
+                    source,
+                    serde_json::json!({ "category": category }),
+                )
+                .await
             }
             Rename => {
-                fx.update(source, serde_json::json!({ "name": "Renamed" }))
-                    .await
+                update_status(&app, &tp, source, serde_json::json!({ "name": "Renamed" })).await
             }
             DeleteTo(category) => {
-                let target = fx.status("Target", category).await;
-                fx.delete(source, target).await
+                let target = status("Target", category).await;
+                app.delete_with_session(&format!(
+                    "/v1/tenants/{}/projects/{}/statuses/{source}?migrate_to_status_id={target}",
+                    tp.tenant_id, tp.project_id
+                ))
+                .await
+                .status()
             }
         };
         assert!(result.is_success(), "case {i}: {result}");
