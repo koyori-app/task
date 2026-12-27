@@ -349,11 +349,11 @@ const awareness = toRaw(props.awareness);
 const editor = useEditor({
   editable: !props.disabled,
   extensions: [
+    CollabSplit.configure({ awareness }),
     ...editorExtensions({ renderMarkdown: props.renderMarkdown, mentions: mentionSource }),
     Collaboration.configure({ document: doc, field: COLLAB_FIELD }),
     CollaborationCaret.configure({ provider: { awareness }, user: { ...props.user } }),
     RemotePointers.configure({ awareness }),
-    CollabSplit.configure({ awareness }),
     TaskRefDecorations.configure({ tenant: props.tenant, tasks: () => props.tasks }),
     SlashCommand,
     MentionSuggestion,

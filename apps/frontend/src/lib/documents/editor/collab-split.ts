@@ -6,9 +6,12 @@
  * 他の人のカーソルが分割の位置より後ろに多いときは、逆に後半の要素を残して前半を写す。
  * 受け手の側では、カーソルが指す字が残っていれば、Yjs の位置どおりにカーソルを置き直す
  * （y-tiptap は段落の文字列が変わると、前半の段落へカーソルを移す）。
+ *
+ * 拡張の配列の先頭に置く。候補の一覧・入力規則（``` など）・リストの Enter より後に通すため。
  */
 import { type Editor, Extension } from '@tiptap/core';
 import { Plugin, PluginKey, TextSelection } from '@tiptap/pm/state';
+import { canSplit } from '@tiptap/pm/transform';
 import { relativePositionToAbsolutePosition, ySyncPluginKey } from '@tiptap/y-tiptap';
 import type { Awareness } from 'y-protocols/awareness';
 import * as Y from 'yjs';
@@ -46,19 +49,24 @@ const absolute = (sync: Sync, position: Y.RelativePosition) =>
 
 /**
  * 他の人のカーソルの位置。awareness は更新より先に届くので、まだ届いていない字を指すことがある。
- * そのときは、その人の届いている最後の字で代える。その人の字が 1 つも届いていなければ、
- * カーソルのあるテキストの末尾で代える
+ * そのときは、その人の届いている最後の字で代える。その字がカーソルのあるテキストに無ければ、
+ * テキストの末尾で代える。届いているのに解決できない位置は null（数えない）
  */
 function remoteCursor(sync: Sync, head: unknown): number | null {
   const position = Y.createRelativePositionFromJSON(head);
   const at = absolute(sync, position);
   if (at !== null || !position.item) return at;
-  const known = Y.getState(sync.doc.store, position.item.client);
-  const substitute =
-    known === 0
-      ? { ...(head as object), item: null, assoc: 0 }
-      : { ...(head as object), item: { client: position.item.client, clock: known - 1 } };
-  return absolute(sync, Y.createRelativePositionFromJSON(substitute));
+  const { client, clock } = position.item;
+  const known = Y.getState(sync.doc.store, client);
+  if (known > clock) return null;
+  if (known > 0) {
+    const item = Y.createID(client, known - 1);
+    const last = Y.createRelativePositionFromJSON({ ...(head as object), item });
+    const text = Y.createAbsolutePositionFromRelativePosition(last, sync.doc)?.type;
+    if (text && Y.compareIDs(text._item?.id ?? null, position.type)) return absolute(sync, last);
+  }
+  const end = { ...(head as object), item: null, assoc: 0 };
+  return absolute(sync, Y.createRelativePositionFromJSON(end));
 }
 
 /** 後半の要素を残して分割する。条件に合わなければ何もせず false を返す（既存の Enter に任せる） */
@@ -70,6 +78,8 @@ function splitKeepingTail(editor: Editor, awareness: Awareness): boolean {
   const offset = $from.parentOffset;
   if (!sync || !empty || !block.isTextblock || block.type.spec.code) return false;
   if (offset === 0 || offset === block.content.size) return false;
+  // スキーマが許さない分割（段落 1 つの表のセルなど）を Yjs へ書くと、y-tiptap が親ごと消す
+  if (!canSplit(state.doc, $from.pos)) return false;
   for (let depth = $from.depth - 1; depth > 0; depth -= 1) {
     if (OWN_ENTER.includes($from.node(depth).type.name)) return false;
   }
@@ -153,11 +163,10 @@ function splitKeepingTail(editor: Editor, awareness: Awareness): boolean {
   return true;
 }
 
-/** 位置が指す字と、その字の入っている型が消されていなければ真 */
-function alive(doc: Y.Doc, position: Y.RelativePosition): boolean {
-  const decoded = Y.createAbsolutePositionFromRelativePosition(position, doc);
-  if (!decoded || decoded.type._item?.deleted) return false;
-  return !position.item || !Y.getItem(doc.store, position.item).deleted;
+/** 位置が、消されていない字に付いていれば真。テキストの先頭や行内の要素に付く位置は偽 */
+function onLivingChar(doc: Y.Doc, { item: id }: Y.RelativePosition): boolean {
+  const item = id && Y.getItem(doc.store, id);
+  return !!item && !item.deleted && item.content instanceof Y.ContentString;
 }
 
 export const CollabSplit = Extension.create<{ awareness: Awareness | null }>({
@@ -189,8 +198,10 @@ export const CollabSplit = Extension.create<{ awareness: Awareness | null }>({
           const before = sync?.binding.beforeTransactionSelection;
           if (!meta || meta.isUndoRedoOperation || !sync || !before) return null;
           if (!(state.selection instanceof TextSelection)) return null;
-          if (['all', 'node', 'nodeRange'].includes(before.type)) return null;
-          if (!alive(sync.doc, before.anchor) || !alive(sync.doc, before.head)) return null;
+          if (before.type !== 'text') return null;
+          if (!onLivingChar(sync.doc, before.anchor) || !onLivingChar(sync.doc, before.head)) {
+            return null;
+          }
           const anchor = absolute(sync, before.anchor);
           const head = absolute(sync, before.head);
           if (anchor === null || head === null) return null;

@@ -13,9 +13,9 @@ type Changes = { added: number[]; updated: number[]; removed: number[] };
 
 /**
  * 2 つのエディタを、更新を溜めてから届ける中継で結ぶ（届く前の同時編集を作る）。
- * awareness はすぐに届ける（実際も、更新より先に届く）
+ * awareness はすぐに届ける。`manual` は溜めて `deliverAwareness` で届け、本文との順を選ぶ
  */
-async function pair(markdown: string, linkAwareness = true) {
+async function pair(markdown: string, link: 'now' | 'manual' | 'none' = 'now') {
   const docs = [new Y.Doc(), new Y.Doc()] as const;
   Y.applyUpdate(docs[0], toInitialState(markdown));
   Y.applyUpdate(docs[1], Y.encodeStateAsUpdate(docs[0]));
@@ -26,12 +26,21 @@ async function pair(markdown: string, linkAwareness = true) {
     }),
   );
   const awarenesses = docs.map((doc) => new Awareness(doc));
-  if (linkAwareness) {
+  const awarenessQueues: [Uint8Array[], Uint8Array[]] = [[], []];
+  const deliverAwareness = (to: 0 | 1) => {
+    for (const update of awarenessQueues[to].splice(0)) {
+      applyAwarenessUpdate(awarenesses[to]!, update, 'relay');
+    }
+  };
+  if (link !== 'none') {
     awarenesses.forEach((awareness, i) =>
       awareness.on('update', ({ added, updated, removed }: Changes, origin: unknown) => {
         if (origin === 'relay') return;
-        const update = encodeAwarenessUpdate(awareness, [...added, ...updated, ...removed]);
-        applyAwarenessUpdate(awarenesses[1 - i]!, update, 'relay');
+        const to = i === 0 ? 1 : 0;
+        awarenessQueues[to].push(
+          encodeAwarenessUpdate(awareness, [...added, ...updated, ...removed]),
+        );
+        if (link === 'now') deliverAwareness(to);
       }),
     );
   }
@@ -73,7 +82,16 @@ async function pair(markdown: string, linkAwareness = true) {
     await new Promise((resolve) => setTimeout(resolve, 30));
     editors[1]!().view.focus();
   };
-  return { upper: editors[0]!, lower: editors[1]!, docs, awarenesses, deliver, relay, focusLower };
+  return {
+    upper: editors[0]!,
+    lower: editors[1]!,
+    docs,
+    awarenesses,
+    deliver,
+    deliverAwareness,
+    relay,
+    focusLower,
+  };
 }
 
 const texts = (editor: Editor) => {
@@ -85,6 +103,16 @@ const texts = (editor: Editor) => {
 /** 実際の打鍵と同じく、候補の一覧とキーマップを ProseMirror の順で通す */
 const press = (editor: Editor, key: string) =>
   editor.view.dom.dispatchEvent(new KeyboardEvent('keydown', { key, cancelable: true }));
+
+/** 文字列の先頭の位置 */
+const positionOf = (editor: Editor, text: string) => {
+  let found = -1;
+  editor.state.doc.descendants((node, pos) => {
+    const index = node.isText ? node.text!.indexOf(text) : -1;
+    if (found < 0 && index >= 0) found = pos + index;
+  });
+  return found;
+};
 
 const backspace = (editor: Editor) => {
   const { from } = editor.state.selection;
@@ -168,7 +196,10 @@ describe('DocumentEditor: 他の人が入力している段落の途中で改行
 
   it('他の人のカーソルが無い・前にあるときは、これまでどおり前半の要素を残す', async () => {
     for (const where of ['none', 'before'] as const) {
-      const { upper, docs, relay, focusLower } = await pair('あいうえお\n', where === 'before');
+      const { upper, docs, relay, focusLower } = await pair(
+        'あいうえお\n',
+        where === 'before' ? 'now' : 'none',
+      );
       if (where === 'before') await focusLower(2);
       const block = docs[0].getXmlFragment(COLLAB_FIELD).get(0);
       upper().commands.setTextSelection(4);
@@ -200,6 +231,108 @@ describe('DocumentEditor: 他の人が入力している段落の途中で改行
     await flushPromises();
     expect(code.upper().getJSON().content).toHaveLength(1);
     expect(code.upper().state.doc.textContent).toContain('\n');
+  });
+
+  it.each(['かきく', 'さしす'])('表のセルの途中の Enter は、セルを消さない: %s', async (text) => {
+    const { upper, lower, docs, relay, focusLower } = await pair(
+      '| かきく | b |\n| --- | --- |\n| さしす | d |\n',
+    );
+    const start = positionOf(lower(), text);
+    await focusLower(start + 3);
+    const before = upper().getJSON();
+    const table = docs[0].getXmlFragment(COLLAB_FIELD).get(0) as Y.XmlElement;
+    const cell = (table.get(text === 'かきく' ? 0 : 1) as Y.XmlElement).get(0) as Y.XmlElement;
+    upper().commands.setTextSelection(start + 1);
+    press(upper(), 'Enter');
+    relay();
+    await flushPromises();
+    expect(upper().getJSON()).toEqual(before);
+    expect(lower().getJSON()).toEqual(before);
+    expect(cell._item?.deleted).toBe(false);
+    expect(cell).toHaveLength(1);
+  });
+
+  it.each([
+    ['```', 'codeBlock', { language: null }],
+    ['```ts', 'codeBlock', { language: 'ts' }],
+    ['~~~', 'codeBlock', { language: null }],
+    ['~~~ts', 'codeBlock', { language: 'ts' }],
+    ['##', 'heading', { level: 2 }],
+    ['-', 'bulletList', {}],
+  ])('入力規則が受ける Enter は、変換に使う: %s', async (prefix, type, attrs) => {
+    const { upper, lower, relay, focusLower } = await pair('あいう\n');
+    await focusLower('end');
+    upper().chain().setTextSelection(1).insertContent(prefix).run();
+    relay();
+    await flushPromises();
+    await focusLower('end');
+    press(upper(), 'Enter');
+    relay();
+    await flushPromises();
+    expect(texts(upper())).toEqual(['あいう']);
+    const block = upper().state.doc.firstChild!;
+    expect(block.type.name).toBe(type);
+    expect(block.attrs).toMatchObject(attrs);
+    expect(lower().getJSON()).toEqual(upper().getJSON());
+  });
+
+  it.each([
+    ['awareness だけが届いている', false],
+    ['本文が先に届き、awareness も届いている', true],
+  ])('別の段落で打った人が移ってきて打っても、後半を残す: %s', async (_name, bodyFirst) => {
+    const { upper, lower, docs, deliver, deliverAwareness, relay, focusLower } = await pair(
+      '上\n\nあいうえお\n',
+      'manual',
+    );
+    await focusLower(2);
+    lower().commands.insertContent('x');
+    relay();
+    deliverAwareness(0);
+    await flushPromises();
+    const block = docs[0].getXmlFragment(COLLAB_FIELD).get(1);
+    await focusLower('end');
+    lower().commands.insertContent('y');
+    if (bodyFirst) deliver(0);
+    deliverAwareness(0);
+    upper().commands.setTextSelection(positionOf(upper(), 'うえお'));
+    press(upper(), 'Enter');
+    relay();
+    await flushPromises();
+    expect(docs[0].getXmlFragment(COLLAB_FIELD).get(2)).toBe(block);
+    expect(texts(upper())).toEqual(['上x', 'あい', 'うえおy']);
+    expect(lower().getJSON()).toEqual(upper().getJSON());
+  });
+
+  it('届いた後に消えて解決できない位置は、数えない', async () => {
+    const { upper, docs, awarenesses } = await pair('あいうえお\n', 'none');
+    const block = docs[0].getXmlFragment(COLLAB_FIELD).get(0) as Y.XmlElement;
+    // 他の人が作って消した段落の字（中身は回収済み）を指すカーソル
+    const other = new Y.Doc();
+    Y.applyUpdate(other, Y.encodeStateAsUpdate(docs[0]));
+    const gone = new Y.XmlElement('paragraph');
+    const text = new Y.XmlText('消');
+    gone.insert(0, [text]);
+    other.getXmlFragment(COLLAB_FIELD).insert(1, [gone]);
+    const { item } = Y.createRelativePositionFromTypeIndex(text, 1, -1);
+    other.getXmlFragment(COLLAB_FIELD).delete(1, 1);
+    // その人が最後に作った字は、この段落の末尾にある
+    const tail = other.getXmlFragment(COLLAB_FIELD).get(0) as Y.XmlElement;
+    (tail.get(0) as Y.XmlText).insert(5, 'x');
+    Y.applyUpdate(docs[0], Y.encodeStateAsUpdate(other), 'relay');
+    await flushPromises();
+    const remote = new Awareness(new Y.Doc());
+    const type = (block.get(0) as Y.XmlText)._item!.id;
+    const head = { type, tname: null, item, assoc: -1 };
+    remote.setLocalState({ cursor: { anchor: head, head } });
+    applyAwarenessUpdate(
+      awarenesses[0]!,
+      encodeAwarenessUpdate(remote, [remote.clientID]),
+      'relay',
+    );
+    upper().commands.setTextSelection(3);
+    press(upper(), 'Enter');
+    expect(texts(upper())).toEqual(['あい', 'うえおx']);
+    expect(docs[0].getXmlFragment(COLLAB_FIELD).get(0)).toBe(block);
   });
 
   it.each([
@@ -292,6 +425,21 @@ describe('DocumentEditor: 他の人が入力している段落の途中で改行
     expect(lower().state.selection.$from.parent.textContent).toBe('あいう');
   });
 
+  it('段落の先頭に居る人のカーソルは、前半の段落に留まる', async () => {
+    const { upper, lower, docs, awarenesses, relay, focusLower } = await pair('あいうえお\n');
+    await focusLower(1);
+    const text = (docs[0].getXmlFragment(COLLAB_FIELD).get(0) as Y.XmlElement).get(0) as Y.XmlText;
+    addRemoteCursor(awarenesses[0]!, text, 5);
+    addRemoteCursor(awarenesses[0]!, text, 5);
+    upper().commands.setTextSelection(3);
+    press(upper(), 'Enter');
+    relay();
+    await flushPromises();
+    expect(docs[0].getXmlFragment(COLLAB_FIELD).get(1)).toBe(text.parent);
+    lower().commands.insertContent('z');
+    expect(texts(lower())).toEqual(['zあい', 'うえお']);
+  });
+
   it('取り消しで戻るカーソルの位置は変えない', async () => {
     const { upper } = await pair('あいうえお\n');
     upper().commands.setTextSelection(4);
@@ -354,7 +502,7 @@ describe('DocumentEditor: 他の人が入力している段落の途中で改行
     const rand = rng(7);
     for (let round = 0; round < 25; round += 1) {
       const markdown = `${Array.from({ length: 2 + Math.floor(rand() * 4) }, () => pieces[Math.floor(rand() * pieces.length)]).join('')}\n`;
-      const solo = await pair(markdown, false);
+      const solo = await pair(markdown, 'none');
       const size = solo.upper().state.doc.firstChild!.content.size;
       const position = 2 + Math.floor(rand() * (size - 1));
       solo.upper().commands.setTextSelection(position);
