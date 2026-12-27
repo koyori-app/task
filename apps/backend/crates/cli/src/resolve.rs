@@ -69,6 +69,21 @@ pub(crate) fn restricted_token_error() -> CliError {
 }
 
 pub async fn resolve_project(api: &ApiClient, key_or_id: &str) -> Result<ProjectResponse> {
+    if api.is_anonymous() {
+        if is_uuid(key_or_id) {
+            return Err(CliError::validation(
+                "Anonymous mode needs the project key (UUIDs cannot be looked up without authentication)",
+            ));
+        }
+        let project: ProjectResponse = api
+            .get(
+                &["v1", "public", api.display_tenant(), "projects", key_or_id],
+                &[],
+            )
+            .await?;
+        api.set_resolved_tenant_id(project.tenant_id.to_string());
+        return Ok(project);
+    }
     if is_uuid(key_or_id) {
         return api
             .get(

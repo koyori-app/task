@@ -174,7 +174,7 @@ pub async fn summary<C: DbConn>(
     db: &C,
     target: ReactionTarget,
     emoji: &str,
-    viewer_id: Uuid,
+    viewer_id: Option<Uuid>,
 ) -> Result<ReactionSummary, AppError> {
     let db = db.conn();
     let rows = load_rows(
@@ -218,7 +218,7 @@ pub async fn users_of<C: DbConn>(
 pub async fn summaries_for_task<C: ConnectionTrait>(
     db: &C,
     task_id: Uuid,
-    viewer_id: Uuid,
+    viewer_id: Option<Uuid>,
 ) -> Result<Vec<ReactionSummary>, AppError> {
     Ok(summaries_for_tasks(db, &[task_id], viewer_id)
         .await?
@@ -232,7 +232,7 @@ pub async fn summaries_for_task<C: ConnectionTrait>(
 pub async fn summaries_for_tasks<C: ConnectionTrait>(
     db: &C,
     task_ids: &[Uuid],
-    viewer_id: Uuid,
+    viewer_id: Option<Uuid>,
 ) -> Result<HashMap<Uuid, Vec<ReactionSummary>>, AppError> {
     if task_ids.is_empty() {
         return Ok(HashMap::new());
@@ -285,7 +285,7 @@ pub async fn summaries_for_tasks<C: ConnectionTrait>(
 pub async fn summaries_for_comments<C: ConnectionTrait>(
     db: &C,
     task_id: Uuid,
-    viewer_id: Uuid,
+    viewer_id: Option<Uuid>,
 ) -> Result<HashMap<Uuid, Vec<ReactionSummary>>, AppError> {
     let rows = load_rows(
         db,
@@ -386,7 +386,7 @@ impl Draft {
 /// 1 対象の行（押した順）を絵文字ごとに畳む。絵文字の並びは最初に付いた順になる。
 fn aggregate<'a>(
     rows: impl IntoIterator<Item = &'a reactions::Model>,
-    viewer_id: Uuid,
+    viewer_id: Option<Uuid>,
 ) -> Vec<Draft> {
     let mut groups: Vec<(&str, Vec<Uuid>)> = Vec::new();
     for row in rows {
@@ -399,9 +399,9 @@ fn aggregate<'a>(
     groups
         .into_iter()
         .map(|(emoji, user_ids)| {
-            let reacted = user_ids.contains(&viewer_id);
-            let viewer = reacted.then_some(viewer_id);
-            let others = user_ids.iter().copied().filter(|id| *id != viewer_id);
+            let reacted = viewer_id.is_some_and(|viewer_id| user_ids.contains(&viewer_id));
+            let viewer = if reacted { viewer_id } else { None };
+            let others = user_ids.iter().copied().filter(|id| Some(*id) != viewer_id);
             Draft {
                 emoji: emoji.to_owned(),
                 count: user_ids.len() as u64,
@@ -436,7 +436,7 @@ mod tests {
     fn keeps_first_reacted_order_of_emoji() {
         let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
         let rows = [row("🎉", a), row("👍", a), row("🎉", b)];
-        let emojis: Vec<String> = aggregate(rows.iter(), a)
+        let emojis: Vec<String> = aggregate(rows.iter(), Some(a))
             .into_iter()
             .map(|d| d.emoji)
             .collect();
@@ -452,14 +452,14 @@ mod tests {
 
         // 本人は切られる位置（最後）にいても先頭に出る
         let viewer = *ids.last().unwrap();
-        let [draft] = <[Draft; 1]>::try_from(aggregate(rows.iter(), viewer)).unwrap();
+        let [draft] = <[Draft; 1]>::try_from(aggregate(rows.iter(), Some(viewer))).unwrap();
         assert_eq!(draft.count, ids.len() as u64);
         assert!(draft.reacted);
         assert_eq!(draft.shown[0], viewer);
         assert_eq!(draft.shown[1..], ids[..SUMMARY_USERS_LIMIT - 1]);
 
         // 押していない人が見ると押した順のまま
-        let [draft] = <[Draft; 1]>::try_from(aggregate(rows.iter(), Uuid::new_v4())).unwrap();
+        let [draft] = <[Draft; 1]>::try_from(aggregate(rows.iter(), Some(Uuid::new_v4()))).unwrap();
         assert!(!draft.reacted);
         assert_eq!(draft.shown, ids[..SUMMARY_USERS_LIMIT]);
     }

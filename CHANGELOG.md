@@ -2,6 +2,29 @@
 
 このファイルは git-cliff（cliff.toml）が生成する。手で編集しない。
 
+## [0.1.77](https://github.com/koyori-app/task/compare/v0.1.76...v0.1.77) - 2026-12-26
+
+レビュー指摘に助けを求める状態を追加し、PDF プレビューと共同編集を改善するとともに、Webhook 配信、Drive の共有、通知メールの不具合を修正する
+
+### 機能追加
+
+- **reviews**: レビュー指摘に助けを求める状態 help_wanted を足す ([TASK-854](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-854)) ([#1581](https://github.com/koyori-app/task/pull/1581))
+
+### 修正
+
+- **frontend**: 添付の PDF の preview を、隔離した iframe の pdf.js で描く ([TASK-868](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-868)) ([#1546](https://github.com/koyori-app/task/pull/1546))
+- **frontend**: /sw.js の応答を包み直さずに header を足す ([TASK-870](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-870)) ([#1547](https://github.com/koyori-app/task/pull/1547))
+- **backend**: 停止中の利用者へ通知メールを送らない ([TASK-855](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-855)) ([#1551](https://github.com/koyori-app/task/pull/1551))
+- **backend**: Drive の本体の配信のヘッダーとファイル名の検めを直す ([TASK-846](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-846)) ([#1548](https://github.com/koyori-app/task/pull/1548))
+- **backend**: 共有を持ち込む・持ち出すフォルダの移動で、プロジェクトのファイルが漏れないようにする ([TASK-867](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-867)) ([#1550](https://github.com/koyori-app/task/pull/1550))
+- **backend**: SSE に利用者ごとの同時接続の上限を設け、Redis の購読を process で共有する ([TASK-863](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-863)) ([#1552](https://github.com/koyori-app/task/pull/1552))
+- **backend**: Webhook の配信は、送る間に行ロックもトランザクションも持たない ([TASK-783](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-783)) ([#1553](https://github.com/koyori-app/task/pull/1553))
+- **backend**: 共同編集の更新を、本文に書き出せない大きな文書でも上限で畳む ([TASK-862](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-862)) ([#1555](https://github.com/koyori-app/task/pull/1555))
+- **scripts**: verify.sh を bash 3.2 でも最後まで回し、2FA のテストの待ち方を直す ([TASK-877](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-877))（[TASK-878](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-878) を解決） ([#1572](https://github.com/koyori-app/task/pull/1572))
+- **backend**: 予定・My Tasks・スプリント詳細・ダッシュボードで説明文を読まず、版の削除の監査ログにテナントを残す ([TASK-888](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-888))（[TASK-772](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-772) を解決） ([#1574](https://github.com/koyori-app/task/pull/1574))
+- **backend**: 終わったジョブの行を定期的に消し、古い enum の列に CHECK 制約を入れる ([TASK-849](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-849)) ([#1584](https://github.com/koyori-app/task/pull/1584))
+- **frontend**: 添付の PDF の viewer で、見えている頁と前後だけを描き、頁ごとの失敗をその頁に留める ([TASK-873](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-873)) ([#1554](https://github.com/koyori-app/task/pull/1554))
+- **test**: 同時の更新の試験の待ちの上限に、CI の負荷に耐える余裕を持たせる ([TASK-906](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-906)) ([#1590](https://github.com/koyori-app/task/pull/1590))
 ## [0.1.76](https://github.com/koyori-app/task/compare/v0.1.75...v0.1.76) - 2026-12-24
 
 画面の組みを新しいデザインに合わせて更新し、MCP の update_task で担当者を足し外しできるようにするとともに、認証・ログインまわりの抜けと API のエラー応答・Webhook・監査ログの不具合を直す

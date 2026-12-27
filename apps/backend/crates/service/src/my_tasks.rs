@@ -139,6 +139,9 @@ pub async fn get_or_create_personal_project(
             inherit_tenant_members: Set(true),
             default_status_id: Set(None),
             default_done_status_id: Set(None),
+            is_public: Set(false),
+            public_attachments: Set(false),
+            public_reviews: Set(false),
         };
 
         let model = match project.insert(&txn).await {
@@ -353,6 +356,10 @@ pub async fn list_my_tasks<C: DbConn>(
         query = query.filter(done_state_filter(done));
     }
 
+    // sea-query の Postgres バインダーは u64 を i64 へ unwrap で変換するので、越える値は先に弾く
+    if i64::try_from(q.offset).is_err() {
+        return Err(AppError::BadRequest);
+    }
     let limit = std::cmp::min(q.limit, 200);
     let total = query.clone().count(db).await?;
     let task_rows = query

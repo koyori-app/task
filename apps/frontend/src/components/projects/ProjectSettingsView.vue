@@ -4,6 +4,7 @@ import { type } from 'arktype';
 import { useQueryClient } from '@tanstack/vue-query';
 import {
   PhGear,
+  PhGlobe,
   PhKanban,
   PhPlugsConnected,
   PhShapes,
@@ -15,7 +16,7 @@ import {
 } from '@phosphor-icons/vue';
 import { navigate } from 'vike/client/router';
 import { usePageContext } from 'vike-vue/usePageContext';
-import { computed, onBeforeUnmount, ref, shallowRef, watch, type Component } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch, type Component } from 'vue';
 import { Button, Field, Input, NavList, SidebarLink, Textarea } from '@koyori-app/ui-vue';
 import DeleteProjectDialog from '@/components/sidebar/DeleteProjectDialog.vue';
 import CustomFieldsSection from '@/components/projects/CustomFieldsSection.vue';
@@ -26,7 +27,7 @@ import MembersSection from '@/components/projects/MembersSection.vue';
 import TaskTypesSection from '@/components/projects/TaskTypesSection.vue';
 import WebhooksSection from '@/components/projects/WebhooksSection.vue';
 import WorkflowStatusesEditor from '@/components/projects/WorkflowStatusesEditor.vue';
-import { apiClient, queryErrorStatus } from '@/lib/api-vue-query';
+import { apiClient, fetchClient, queryErrorStatus } from '@/lib/api-vue-query';
 import type { components } from '@/generated/api';
 
 type ProjectResponse = components['schemas']['ProjectResponse'];
@@ -39,6 +40,7 @@ const MAX_ICON_BYTES = 2 * 1024 * 1024;
 /** 設定セクション。残りは増分で追加 */
 type SettingsSection =
   | 'general'
+  | 'public'
   | 'members'
   | 'workflow'
   | 'labels'
@@ -109,6 +111,7 @@ const allSections: {
   danger?: boolean;
 }[] = [
   { key: 'general', label: '一般', icon: PhGear },
+  { key: 'public', label: '公開', icon: PhGlobe },
   { key: 'members', label: 'メンバー', icon: PhUsers },
   { key: 'workflow', label: 'ワークフロー', icon: PhKanban },
   { key: 'labels', label: 'ラベル', icon: PhTag },
@@ -121,26 +124,114 @@ const allSections: {
 
 // 削除は管理できる人にだけ出す。それ以外の節（ワークフロー・ラベルなど）は
 // API がプロジェクトに入れる人へ許しているので、入口は残す
-const sections = computed(() =>
-  props.canManage ? allSections : allSections.filter((section) => section.key !== 'danger'),
-);
+type PublicAccess = components['schemas']['ProjectPublicAccessResponse'];
+const publicAccess = ref<PublicAccess | null>(null);
+const publicAccessState = ref<'loading' | 'ok' | 'hidden' | 'error'>('loading');
+const publicSaving = ref(false);
+const publicError = ref<string | null>(null);
+
+async function loadPublicAccess() {
+  publicAccessState.value = 'loading';
+  publicError.value = null;
+  try {
+    const { data, error, response } = await fetchClient.GET(
+      '/v1/tenants/{tenant_id}/projects/{id}/public-access',
+      { params: { path: { tenant_id: props.tenantId, id: props.project.id } } },
+    );
+    if (response.status === 403) {
+      publicAccessState.value = 'hidden';
+      publicAccess.value = null;
+      return;
+    }
+    if (error || !data) {
+      publicAccessState.value = 'error';
+      return;
+    }
+    publicAccess.value = data;
+    publicAccessState.value = 'ok';
+  } catch {
+    publicAccessState.value = 'error';
+  }
+}
+
+async function savePublicAccess(
+  next: Partial<Pick<PublicAccess, 'is_public' | 'public_attachments' | 'public_reviews'>>,
+) {
+  if (!publicAccess.value || publicSaving.value) return;
+  publicSaving.value = true;
+  publicError.value = null;
+  try {
+    const { data, error } = await fetchClient.PUT(
+      '/v1/tenants/{tenant_id}/projects/{id}/public-access',
+      {
+        params: { path: { tenant_id: props.tenantId, id: props.project.id } },
+        body: {
+          is_public: next.is_public ?? publicAccess.value.is_public,
+          public_attachments: next.public_attachments ?? publicAccess.value.public_attachments,
+          public_reviews: next.public_reviews ?? publicAccess.value.public_reviews,
+        },
+      },
+    );
+    if (error || !data) throw error ?? new Error('failed');
+    publicAccess.value = data;
+  } catch {
+    publicError.value = '保存できませんでした。';
+  } finally {
+    publicSaving.value = false;
+  }
+}
+
+onMounted(() => {
+  if (props.project.is_personal) publicAccessState.value = 'hidden';
+});
+
+const activeSection = ref<SettingsSection>('general');
+
+const sections = computed(() => {
+  let list = props.canManage
+    ? allSections
+    : allSections.filter((section) => section.key !== 'danger');
+  if (
+    props.project.is_personal ||
+    publicAccessState.value === 'hidden' ||
+    // 最初の読み込み中は公開タブを出さない。公開の節を開いている間（?section=public・再試行）は残す
+    (publicAccessState.value === 'loading' && activeSection.value !== 'public')
+  ) {
+    list = list.filter((section) => section.key !== 'public');
+  }
+  return list;
+});
 
 /** `?section=` から初期表示セクションを決める（GitHub callback の戻り先が利用。#386） */
 function initialSection(): SettingsSection {
   const search = (pageContext as { urlParsed?: { search?: Record<string, string> } } | undefined)
     ?.urlParsed?.search;
   const requested = search?.section;
+  // 公開は読み込み中はタブに出さないが、?section=public で開いたなら読み込んで判定する
+  if (requested === 'public' && !props.project.is_personal) return 'public';
   return sections.value.some((section) => section.key === requested)
     ? (requested as SettingsSection)
     : 'general';
 }
 
-const activeSection = ref<SettingsSection>(initialSection());
+activeSection.value = initialSection();
 
 // 削除の節を開いたまま管理できなくなったら（権限の変更を取り込んだとき）一般へ戻す
 watch(sections, (next) => {
   if (!next.some((section) => section.key === activeSection.value)) activeSection.value = 'general';
 });
+
+// 読み込み中は公開タブを出さないため、設定を開いたときに管理用の値を先に読む
+// （権限の無い人には 403 で節を隠す）
+watch(
+  () => [props.project.id, props.project.is_personal] as const,
+  () => {
+    if (!props.project.is_personal && publicAccessState.value === 'loading') {
+      void loadPublicAccess();
+    }
+  },
+  { immediate: true },
+);
 
 const nonBlankName = type('string').narrow((name) => name.trim().length >= 1);
 
@@ -414,6 +505,75 @@ function onSectionClick(section: SettingsSection, event: MouseEvent) {
             </form.Subscribe>
           </div>
         </form>
+
+        <!-- 公開 -->
+        <div v-else-if="activeSection === 'public'">
+          <h2 class="mb-6 border-b pb-4 text-xl font-semibold">公開</h2>
+          <p v-if="publicAccessState === 'loading'" class="text-sm text-muted-foreground">
+            読み込み中…
+          </p>
+          <div v-else-if="publicAccessState === 'error'" class="flex items-center gap-2">
+            <p class="text-sm text-destructive">公開設定を読み込めませんでした。</p>
+            <Button variant="tertiary" label="再試行" @click="loadPublicAccess" />
+          </div>
+          <template v-else-if="publicAccess && publicAccessState === 'ok'">
+            <p class="mb-4 text-sm text-muted-foreground">
+              公開すると、プロジェクトのキーからタスク一覧・連番・詳細・コメントまで、アカウントの無い閲覧者が読めるようになります（連番で列挙できます）。添付も公開すると、このプロジェクトのタスクに添付されたファイルを読めます。レビューも公開すると、指摘・ラウンド・要約を読めます（旧レビューや本文に書かれたコードも含まれます）。表示制限を付けたタスク・コメントは公開されません。
+            </p>
+            <p
+              v-if="!publicAccess.allow_public_projects"
+              class="mb-4 rounded-md border p-3 text-sm text-muted-foreground"
+            >
+              テナントのオーナーが「インターネットへの公開を許可」を有効にしていないため、現在は公開されていません。許可すると、この設定に従ってそのまま再公開されます。
+            </p>
+            <div class="flex flex-col">
+              <div
+                v-for="item in [
+                  { key: 'is_public', label: '公開', desc: 'プロジェクトの読み取りを公開します。' },
+                  {
+                    key: 'public_attachments',
+                    label: '添付も公開',
+                    desc: 'このプロジェクトのタスクの添付ファイルを公開します。',
+                  },
+                  {
+                    key: 'public_reviews',
+                    label: 'レビューも公開',
+                    desc: 'PR レビューの指摘・ラウンド・要約を公開します。',
+                  },
+                ] as const"
+                :key="item.key"
+                class="flex items-start gap-3 border-b py-3"
+              >
+                <span class="min-w-0 flex-1 leading-snug">
+                  <span class="block text-sm font-medium">{{ item.label }}</span>
+                  <span class="block text-xs text-muted-foreground">{{ item.desc }}</span>
+                </span>
+                <button
+                  type="button"
+                  role="switch"
+                  :aria-checked="publicAccess[item.key]"
+                  :aria-label="item.label"
+                  :disabled="publicSaving"
+                  class="relative mt-0.5 h-5 w-9 shrink-0 rounded-full border transition-colors disabled:opacity-50"
+                  :class="
+                    publicAccess[item.key]
+                      ? 'border-primary bg-primary'
+                      : 'border-input bg-secondary'
+                  "
+                  @click="savePublicAccess({ [item.key]: !publicAccess[item.key] })"
+                >
+                  <span
+                    class="absolute top-px size-4 rounded-full bg-white transition-[left]"
+                    :class="publicAccess[item.key] ? 'left-[17px]' : 'left-px'"
+                  />
+                </button>
+              </div>
+            </div>
+            <p v-if="publicError" role="alert" class="mt-3 text-sm text-destructive">
+              {{ publicError }}
+            </p>
+          </template>
+        </div>
 
         <!-- メンバー -->
         <MembersSection

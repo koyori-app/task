@@ -92,15 +92,43 @@ struct CommitRow {
     html_url: String,
 }
 
-/// タスクに結ばれた PR・コミット・ブランチと、プロジェクトの今のリポジトリ
+/// プロジェクトの今の連携先のリポジトリの、そのプロジェクトの行（`forge_repositories`）の `id`。
+///
+/// コミットとブランチの行は、受けた連携ではなくリンク先タスクのプロジェクトに置く
+/// （`commits::apply_push`・`branches::apply_branch_created`）。そのため他のプロジェクトのリポジトリの
+/// コミットも、このプロジェクトの行に入る。プロジェクト自身のものはこの行だけで見分ける。
+/// shortcut: 連携先を替える前のリポジトリのコミット・ブランチは公開読み取りに出ない。過去の連携先を辿れる記録ができたら広げる
+pub(crate) async fn own_repository_id<C: ConnectionTrait>(
+    db: &C,
+    project_id: Uuid,
+) -> Result<Option<Uuid>, AppError> {
+    let Some(repo) = crate::forge::repository::current(db, project_id).await? else {
+        return Ok(None);
+    };
+    Ok(crate::forge::repository::find(db, project_id, &repo).await?)
+}
+
+/// タスクに結ばれた PR・コミット・ブランチと、プロジェクトの今のリポジトリ。
+///
+/// `public`（公開読み取り）なら、タスクのプロジェクトのリポジトリのものだけを返す。`KEY-N` は
+/// テナントの中で解決するので、同じテナントの非公開プロジェクトのリポジトリの PR やコミットも結び付く
 pub async fn get<C: DbConn>(
     db: &C,
     task: &tasks::Model,
     project_id: Uuid,
     can_read_review: bool,
+    public: bool,
 ) -> Result<TaskForgeResponse, AppError> {
     let db = db.conn();
-    let pull_requests = pull_requests(db, task, can_read_review, None).await?;
+    let mut pull_requests = pull_requests(db, task, can_read_review, None).await?;
+    // 公開でないときは使わない。公開で連携が無ければ NULL のまま、コミットもブランチも出さない
+    let own_repository = if public {
+        // PR の行は受けた連携のプロジェクトが持つ
+        pull_requests.retain(|pr| pr.project_id == task.project_id);
+        own_repository_id(db, task.project_id).await?
+    } else {
+        None
+    };
 
     let backend = db.get_database_backend();
     // コミットを含む PR はまとめて 1 本で引く（コミットごとに引かない）
@@ -112,8 +140,10 @@ pub async fn get<C: DbConn>(
              JOIN forge_pull_request_commits pc ON pc.commit_id = l.commit_id
              JOIN forge_pull_requests p ON p.id = pc.pull_request_id
              WHERE l.task_id = $1
+               AND (NOT $2 OR (pc.commit_id IN (SELECT id FROM forge_commits WHERE repository_id = $3)
+                               AND p.project_id = $4))
              ORDER BY p.number, p.id",
-            [task.id.into()],
+            [task.id.into(), public.into(), own_repository.into(), task.project_id.into()],
         ))
         .all(db)
         .await?,
@@ -125,9 +155,9 @@ pub async fn get<C: DbConn>(
          FROM forge_commits c
          JOIN forge_repositories r ON r.id = c.repository_id
          JOIN forge_commit_links l ON l.commit_id = c.id
-         WHERE l.task_id = $1
+         WHERE l.task_id = $1 AND (NOT $2 OR c.repository_id = $3)
          ORDER BY c.committed_at DESC, c.id DESC",
-        [task.id.into()],
+        [task.id.into(), public.into(), own_repository.into()],
     ))
     .all(db)
     .await?
@@ -159,15 +189,17 @@ pub async fn get<C: DbConn>(
     Ok(TaskForgeResponse {
         pull_requests,
         commits,
-        branches: branches(db, task.id).await?,
+        branches: branches(db, task.id, public.then_some(own_repository)).await?,
         repository,
         issue: crate::forge::issue_source::find_for_task(db, task.id).await?,
     })
 }
 
+/// `only_repository` が `Some` なら、そのリポジトリの行のブランチだけ（`Some(None)` なら無し）
 async fn branches<C: ConnectionTrait>(
     db: &C,
     task_id: Uuid,
+    only_repository: Option<Option<Uuid>>,
 ) -> Result<Vec<TaskForgeBranch>, AppError> {
     // ブランチを head にしている PR はまとめて 1 本で引く。同じ名前のブランチは別のリポジトリにも
     // ありうるので、リポジトリまで一致させる。PR の送り先だけでなく head のリポジトリも見る
@@ -197,6 +229,7 @@ async fn branches<C: ConnectionTrait>(
         .all(db)
         .await?
         .into_iter()
+        .filter(|(row, _)| only_repository.is_none_or(|id| id == Some(row.repository_id)))
         .map(|(row, repository)| {
             let repository = repository.ok_or_else(|| {
                 DbErr::Custom(format!(

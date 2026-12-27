@@ -62,6 +62,23 @@ impl ProjectResponse {
     }
 }
 
+/// プロジェクトの公開設定（管理用の取得と更新）。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ProjectPublicAccessResponse {
+    pub is_public: bool,
+    pub public_attachments: bool,
+    pub public_reviews: bool,
+    /// テナントが公開を許可しているか。false の間は上の 3 つが true でも公開されない
+    pub allow_public_projects: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ProjectPublicAccessRequest {
+    pub is_public: bool,
+    pub public_attachments: bool,
+    pub public_reviews: bool,
+}
+
 #[derive(Validate, Debug, Deserialize, ToSchema)]
 pub struct CreateProjectRequest {
     #[validate(length(min = 1))]
