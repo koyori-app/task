@@ -680,21 +680,58 @@ pub fn default_instance_name(url: &str) -> String {
         .to_string()
 }
 
-/// `names`（正規化した URL を鍵にした表示名）から `url` の名前を取り出す。無ければ既定の名前。
-/// 空の名前は設定の誤りとして返す。
-pub fn take_instance_name(
-    names: &mut HashMap<String, String>,
-    url: &str,
-    env_name: &str,
-) -> Result<String, anyhow::Error> {
-    let Some(name) = names.remove(url) else {
-        return Ok(default_instance_name(url));
-    };
-    let name = name.trim();
-    if name.is_empty() {
-        anyhow::bail!("{env_name}: name for {url} must not be empty");
+/// JSON の object を、重なった鍵も落とさずに書いた順で読む。
+struct JsonEntries(Vec<(String, String)>);
+
+impl<'de> Deserialize<'de> for JsonEntries {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Entries;
+        impl<'de> serde::de::Visitor<'de> for Entries {
+            type Value = JsonEntries;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object of strings")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<JsonEntries, A::Error> {
+                let mut entries = Vec::new();
+                while let Some(entry) = map.next_entry()? {
+                    entries.push(entry);
+                }
+                Ok(JsonEntries(entries))
+            }
+        }
+        deserializer.deserialize_map(Entries)
     }
-    Ok(name.to_string())
+}
+
+/// インスタンスの表示名（URL を鍵にした JSON）を、正規化した URL を鍵にして読む。
+/// 空の名前と、同じ URL を指す 2 つ目の鍵は設定の誤りとして返す。
+pub fn parse_instance_names(
+    env_name: &str,
+    raw: Option<&str>,
+) -> Result<HashMap<String, String>, anyhow::Error> {
+    let Some(raw) = raw else {
+        return Ok(HashMap::new());
+    };
+    let JsonEntries(entries) = serde_json::from_str(raw).map_err(|_| {
+        anyhow::anyhow!("{env_name} must be a JSON object of instance URL to display name")
+    })?;
+    let mut names = HashMap::new();
+    for (url, name) in entries {
+        let url = canonical_instance_url(&url)?;
+        let name = name.trim();
+        if name.is_empty() {
+            anyhow::bail!("{env_name}: name for {url} must not be empty");
+        }
+        if names.insert(url.clone(), name.to_string()).is_some() {
+            anyhow::bail!("{env_name} lists {url} more than once");
+        }
+    }
+    Ok(names)
 }
 
 #[derive(Deserialize)]
@@ -705,7 +742,7 @@ struct ClientCredentials {
 
 /// URL をキーにした JSON の上書きを、`canonical` で正規化した URL のキーで読む。
 /// 資格情報を含みうるので、serde の誤り（入力の一部を含みうる）は出さない
-pub fn parse_instance_overrides<T: serde::de::DeserializeOwned>(
+fn parse_instance_overrides<T: serde::de::DeserializeOwned>(
     name: &str,
     raw: Option<&str>,
     canonical: fn(&str) -> Result<String, anyhow::Error>,
@@ -739,7 +776,7 @@ pub struct ForgejoEnv<'a> {
 /// `FORGEJO_BOT_TOKEN`）を、URL ごとの JSON（`OAUTH_FORGEJO_INSTANCE_CREDENTIALS`、
 /// `FORGEJO_INSTANCE_BOT_TOKENS`）で上書きできる。どちらかが欠けたインスタンスや、
 /// 一覧に無いインスタンスの上書きは設定の誤りとして起動を止める。
-/// 表示名（`OAUTH_FORGEJO_INSTANCE_NAMES`）も URL ごとの JSON で、空の名前と一覧に無い URL は止める。
+/// 表示名（`OAUTH_FORGEJO_INSTANCE_NAMES`）も URL ごとの JSON で、空の名前・重なった URL・一覧に無い URL は止める。
 pub fn parse_forgejo_instances(
     env: &ForgejoEnv<'_>,
 ) -> Result<Vec<ForgejoInstanceSettings>, anyhow::Error> {
@@ -753,11 +790,7 @@ pub fn parse_forgejo_instances(
         env.instance_bot_tokens,
         canonical_instance_url,
     )?;
-    let mut names: HashMap<String, String> = parse_instance_overrides(
-        "OAUTH_FORGEJO_INSTANCE_NAMES",
-        env.instance_names,
-        canonical_instance_url,
-    )?;
+    let mut names = parse_instance_names("OAUTH_FORGEJO_INSTANCE_NAMES", env.instance_names)?;
     let shared_credentials = env.client_id.zip(env.client_secret);
 
     let mut instances: Vec<ForgejoInstanceSettings> = Vec::new();
@@ -791,7 +824,9 @@ pub fn parse_forgejo_instances(
                     "no bot token for Forgejo instance {url}: set FORGEJO_BOT_TOKEN or FORGEJO_INSTANCE_BOT_TOKENS"
                 )
             })?;
-        let name = take_instance_name(&mut names, &url, "OAUTH_FORGEJO_INSTANCE_NAMES")?;
+        let name = names
+            .remove(&url)
+            .unwrap_or_else(|| default_instance_name(&url));
         instances.push(ForgejoInstanceSettings {
             url,
             name,
@@ -1167,6 +1202,10 @@ mod tests {
         for names in [
             r#"{"https://a.example.com": "  "}"#,
             r#"{"https://c.example.com": "C"}"#,
+            // 正規化すると同じ URL になる鍵（綴り違い、同じ綴り、片方が空）
+            r#"{"https://a.example.com": "A", "https://A.example.com/": "B"}"#,
+            r#"{"https://a.example.com": "A", "https://a.example.com": "B"}"#,
+            r#"{"https://a.example.com": "", "https://a.example.com": "A"}"#,
             "not json",
         ] {
             let mut env = forgejo_env("https://a.example.com");

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use auth_core::provider::ProviderConfig;
 pub use common::settings::canonical_instance_url;
-use common::settings::{ForgejoSettings, parse_instance_overrides, take_instance_name};
+use common::settings::{ForgejoSettings, default_instance_name, parse_instance_names};
 use serde::Deserialize;
 
 #[derive(Clone, Debug)]
@@ -338,8 +338,8 @@ fn pair_config(client_id: Option<String>, client_secret: Option<String>) -> Opti
 ///   `{"<url>": {"client_id": "…", "client_secret": "…"}}`）。その instance だけ既定に代える
 /// - `names`: `OAUTH_GITLAB_SELFHOSTED_INSTANCE_NAMES`（JSON の `{"<url>": "表示名"}`）
 ///
-/// 資格情報の無い instance や、一覧に無い instance の資格情報・表示名、空の表示名は設定の誤りとして
-/// 起動を止める。
+/// 資格情報の無い instance や、一覧に無い instance の資格情報・表示名、空の表示名、
+/// 同じ instance への 2 つ目の表示名は設定の誤りとして起動を止める。
 pub fn parse_gitlab_selfhosted_instances(
     urls: Option<&str>,
     shared: Option<ProviderConfig>,
@@ -365,11 +365,7 @@ pub fn parse_gitlab_selfhosted_instances(
         }
     }
 
-    let mut names: HashMap<String, String> = parse_instance_overrides(
-        "OAUTH_GITLAB_SELFHOSTED_INSTANCE_NAMES",
-        names,
-        canonical_instance_url,
-    )?;
+    let mut names = parse_instance_names("OAUTH_GITLAB_SELFHOSTED_INSTANCE_NAMES", names)?;
 
     let mut instances: Vec<GitlabSelfHostedInstance> = Vec::new();
     for raw in urls
@@ -390,7 +386,9 @@ pub fn parse_gitlab_selfhosted_instances(
                     "no OAuth client credentials for GitLab self-hosted instance {url}: set OAUTH_GITLAB_SELFHOSTED_CLIENT_ID/SECRET or OAUTH_GITLAB_SELFHOSTED_INSTANCE_CREDENTIALS"
                 )
             })?;
-        let name = take_instance_name(&mut names, &url, "OAUTH_GITLAB_SELFHOSTED_INSTANCE_NAMES")?;
+        let name = names
+            .remove(&url)
+            .unwrap_or_else(|| default_instance_name(&url));
         instances.push(GitlabSelfHostedInstance {
             url,
             name,
@@ -637,6 +635,10 @@ mod tests {
         for names in [
             r#"{"https://a.example.com": "  "}"#,
             r#"{"https://c.example.com": "C"}"#,
+            // 正規化すると同じ URL になる鍵（綴り違い、同じ綴り、片方が空）
+            r#"{"https://a.example.com": "A", "https://A.example.com/": "B"}"#,
+            r#"{"https://a.example.com": "A", "https://a.example.com": "B"}"#,
+            r#"{"https://a.example.com": "", "https://a.example.com": "A"}"#,
             "not json",
         ] {
             let err = parse_gitlab_selfhosted_instances(

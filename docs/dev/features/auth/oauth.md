@@ -94,7 +94,7 @@ self-hosted は GitLab.com と違い、OAuth エンドポイントがインス�
 
 client の資格情報は既定で `OAUTH_GITLAB_SELFHOSTED_CLIENT_ID` / `OAUTH_GITLAB_SELFHOSTED_CLIENT_SECRET` を一覧の全ての instance に使い、`OAUTH_GITLAB_SELFHOSTED_INSTANCE_CREDENTIALS` で instance ごとに上書きできる。資格情報の無い instance や、一覧に無い instance の資格情報は設定の誤りとして起動を止める。
 
-画面に出す名前は `OAUTH_GITLAB_SELFHOSTED_INSTANCE_NAMES` で instance ごとに決める。設定の無い instance は、URL から scheme を除いたもの（`gitlab.example.org`）が名前になる。空の名前と、一覧に無い instance の名前は設定の誤りとして起動を止める。
+画面に出す名前は `OAUTH_GITLAB_SELFHOSTED_INSTANCE_NAMES` で instance ごとに決める。設定の無い instance は、URL から scheme を除いたもの（`gitlab.example.org`）が名前になる。空の名前、同じ instance を指す 2 つ目の名前（鍵の綴りが違っても、形を揃えて同じ URL になるもの）、一覧に無い instance の名前は、設定の誤りとして起動を止める。
 
 `GET /v1/auth/oauth/providers` は、許可の一覧の instance ごとに 1 件を `instance_url` と `display_name` つきで返す。画面はその名前のボタンを出し、開始するときに `instance_url` をそのまま渡す。利用者に URL は入力させない。
 
@@ -312,7 +312,7 @@ flowchart TD
 | トークンの漏洩 | `access_token` / `refresh_token` は AES-256-GCM で暗号化して保存する。鍵は `OAUTH_ENCRYPTION_KEY` から HKDF で導出する。API の応答では返さない |
 | メールの偽装 | プロバイダーのメールが一致しても自動マージしない。セッションなしのときは `409` を返す |
 | オープンリダイレクト | `redirect_after` を相対パスに限り、組み立て時に同一 origin を確かめる |
-| SSRF | self-hosted と Forgejo は運用者の許可の一覧に限り、URL 検証も通す。汎用 OIDC の issuer も同じ URL 検証を通す。Forgejo への通信（トークンの交換・利用者の情報）はリダイレクトを追わない |
+| SSRF | self-hosted と Forgejo は運用者の許可の一覧に限り、URL 検証も通す。汎用 OIDC の issuer も同じ URL 検証を通す。self-hosted と Forgejo への通信（トークンの交換と更新・利用者の情報）はリダイレクトを追わない |
 | Forgejo のトークンの漏洩 | Forgejo のトークンにはスコープが無く、漏れるとそのアカウントで何でもできる。保存は暗号化した形だけで、使うのは PR の承認と変更要求の投稿だけである。保存をやめたい利用者は連携を解除する。ただし最後の認証手段なら解除できない |
 | `provider_user_id` の衝突 | 接続は `provider` を含む複合 UNIQUE で識別するので、プロバイダーをまたいで ID が同じでも別の接続になる |
 | 最後の認証手段の削除 | 解除前にパスワード・ログイン用の連携の件数・パスキーの件数を確かめる |
