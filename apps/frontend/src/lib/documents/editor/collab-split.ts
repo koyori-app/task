@@ -1,0 +1,205 @@
+/**
+ * 共同編集で、段落の途中の Enter が他の人の入力を壊さないようにする（TASK-669）。
+ *
+ * y-tiptap は段落を分割すると前半の要素を残し、後半を新しい要素へ写す。後半で入力している人が
+ * 居ると、その人の同時の削除は写しに効かず（消した字が残る）、同時の入力は前半の末尾へ入る。
+ * 他の人のカーソルが分割の位置より後ろに多いときは、逆に後半の要素を残して前半を写す。
+ * 受け手の側では、カーソルが指す字が残っていれば、Yjs の位置どおりにカーソルを置き直す
+ * （y-tiptap は段落の文字列が変わると、前半の段落へカーソルを移す）。
+ */
+import { type Editor, Extension } from '@tiptap/core';
+import { Plugin, PluginKey, TextSelection } from '@tiptap/pm/state';
+import { relativePositionToAbsolutePosition, ySyncPluginKey } from '@tiptap/y-tiptap';
+import type { Awareness } from 'y-protocols/awareness';
+import * as Y from 'yjs';
+
+type Delta = { insert: string; attributes?: Record<string, unknown> }[];
+type Sync = {
+  doc: Y.Doc;
+  type: Y.XmlFragment;
+  binding: {
+    mapping: Map<unknown, unknown>;
+    beforeTransactionSelection: {
+      type: string;
+      anchor: Y.RelativePosition;
+      head: Y.RelativePosition;
+    } | null;
+  };
+};
+
+/** Enter を既存の処理（リストの項目の分割）に任せる親 */
+const OWN_ENTER = ['listItem', 'taskItem'];
+
+function headOfDelta(delta: Delta, length: number): Delta {
+  const head: Delta = [];
+  let rest = length;
+  for (const op of delta) {
+    if (rest <= 0) break;
+    head.push({ ...op, insert: op.insert.slice(0, rest) });
+    rest -= op.insert.length;
+  }
+  return head;
+}
+
+const absolute = (sync: Sync, position: Y.RelativePosition) =>
+  relativePositionToAbsolutePosition(sync.doc, sync.type, position, sync.binding.mapping as never);
+
+/**
+ * 他の人のカーソルの位置。awareness は更新より先に届くので、まだ届いていない字を指すことがある。
+ * そのときは、その人の届いている最後の字で代える。その人の字が 1 つも届いていなければ、
+ * カーソルのあるテキストの末尾で代える
+ */
+function remoteCursor(sync: Sync, head: unknown): number | null {
+  const position = Y.createRelativePositionFromJSON(head);
+  const at = absolute(sync, position);
+  if (at !== null || !position.item) return at;
+  const known = Y.getState(sync.doc.store, position.item.client);
+  const substitute =
+    known === 0
+      ? { ...(head as object), item: null, assoc: 0 }
+      : { ...(head as object), item: { client: position.item.client, clock: known - 1 } };
+  return absolute(sync, Y.createRelativePositionFromJSON(substitute));
+}
+
+/** 後半の要素を残して分割する。条件に合わなければ何もせず false を返す（既存の Enter に任せる） */
+function splitKeepingTail(editor: Editor, awareness: Awareness): boolean {
+  const { state, view } = editor;
+  const { $from, empty } = state.selection;
+  const block = $from.parent;
+  const sync = ySyncPluginKey.getState(state) as Sync | undefined;
+  const offset = $from.parentOffset;
+  if (!sync || !empty || !block.isTextblock || block.type.spec.code) return false;
+  if (offset === 0 || offset === block.content.size) return false;
+  for (let depth = $from.depth - 1; depth > 0; depth -= 1) {
+    if (OWN_ENTER.includes($from.node(depth).type.name)) return false;
+  }
+  let inline = true;
+  block.forEach((node) => {
+    if (!node.isText && node.nodeSize !== 1) inline = false;
+  });
+  if (!inline) return false;
+
+  let after = 0;
+  let before = 0;
+  for (const [clientId, remote] of awareness.getStates()) {
+    const head = (remote as { cursor?: { head?: unknown } }).cursor?.head;
+    if (clientId === awareness.clientID || !head) continue;
+    const at = remoteCursor(sync, head);
+    if (at === null || at < $from.start() || at > $from.end()) continue;
+    if (at < $from.pos) before += 1;
+    else after += 1;
+  }
+  if (after <= before) return false;
+
+  let parent: Y.XmlFragment = sync.type;
+  for (let depth = 0; depth < $from.depth - 1; depth += 1) {
+    const next = parent.get($from.index(depth));
+    if (!(next instanceof Y.XmlElement)) return false;
+    parent = next;
+  }
+  const index = $from.index($from.depth - 1);
+  const yBlock = parent.get(index);
+  if (!(yBlock instanceof Y.XmlElement) || yBlock.nodeName !== block.type.name) return false;
+  const ySize = yBlock
+    .toArray()
+    .reduce((sum, child) => sum + (child instanceof Y.XmlText ? child.length : 1), 0);
+  if (ySize !== block.content.size) return false;
+
+  // 前半の写しを作る。丸ごと前半に入る子は複製し、位置をまたぐテキストは頭だけを写す
+  const head: (Y.XmlElement | Y.XmlText)[] = [];
+  let rest = offset;
+  let whole = 0;
+  let textCut = 0;
+  for (const child of yBlock.toArray()) {
+    if (rest === 0) break;
+    if (!(child instanceof Y.XmlText) && !(child instanceof Y.XmlElement)) return false;
+    const size = child instanceof Y.XmlText ? child.length : 1;
+    if (size <= rest) {
+      head.push(child.clone());
+      whole += 1;
+      rest -= size;
+      continue;
+    }
+    if (!(child instanceof Y.XmlText)) return false;
+    const part = new Y.XmlText();
+    part.applyDelta(headOfDelta(child.toDelta() as Delta, rest));
+    head.push(part);
+    textCut = rest;
+    rest = 0;
+  }
+  if (rest !== 0) return false;
+
+  // origin を y-tiptap のものにして、取り消しの対象にする。結び付けが PM の文書を描き直す
+  sync.doc.transact(() => {
+    const element = new Y.XmlElement(yBlock.nodeName);
+    for (const [key, value] of Object.entries(yBlock.getAttributes())) {
+      element.setAttribute(key, value as string);
+    }
+    element.insert(0, head);
+    if (textCut > 0) (yBlock.get(whole) as Y.XmlText).delete(0, textCut);
+    if (whole > 0) yBlock.delete(0, whole);
+    parent.insert(index, [element]);
+  }, ySyncPluginKey);
+
+  // カーソルの左の字は前半へ写して消したので、y-tiptap は前半の末尾へ戻す。通常の分割と同じく、
+  // 後半の先頭へ置き、次に打つ字の装飾も引き継ぐ
+  const { splittableMarks } = editor.extensionManager;
+  const marks = (state.storedMarks ?? $from.marks()).filter((mark) =>
+    splittableMarks.includes(mark.type.name),
+  );
+  const { tr } = view.state;
+  tr.setSelection(TextSelection.create(tr.doc, $from.pos + 2));
+  view.dispatch(tr.ensureMarks(marks).scrollIntoView());
+  return true;
+}
+
+/** 位置が指す字と、その字の入っている型が消されていなければ真 */
+function alive(doc: Y.Doc, position: Y.RelativePosition): boolean {
+  const decoded = Y.createAbsolutePositionFromRelativePosition(position, doc);
+  if (!decoded || decoded.type._item?.deleted) return false;
+  return !position.item || !Y.getItem(doc.store, position.item).deleted;
+}
+
+export const CollabSplit = Extension.create<{ awareness: Awareness | null }>({
+  name: 'collabSplit',
+  addOptions: () => ({ awareness: null }),
+  addKeyboardShortcuts() {
+    return {
+      Enter: () =>
+        !!this.options.awareness &&
+        this.editor.isEditable &&
+        !this.editor.view.composing &&
+        splitKeepingTail(this.editor, this.options.awareness),
+    };
+  },
+  addProseMirrorPlugins() {
+    return [
+      new Plugin({
+        key: new PluginKey('collabSplitSelection'),
+        appendTransaction(transactions, _old, state) {
+          const meta = transactions
+            .map(
+              (tr) =>
+                tr.getMeta(ySyncPluginKey) as
+                  | { isChangeOrigin?: boolean; isUndoRedoOperation?: boolean }
+                  | undefined,
+            )
+            .find((value) => value?.isChangeOrigin);
+          const sync = ySyncPluginKey.getState(state) as Sync | undefined;
+          const before = sync?.binding.beforeTransactionSelection;
+          if (!meta || meta.isUndoRedoOperation || !sync || !before) return null;
+          if (!(state.selection instanceof TextSelection)) return null;
+          if (['all', 'node', 'nodeRange'].includes(before.type)) return null;
+          if (!alive(sync.doc, before.anchor) || !alive(sync.doc, before.head)) return null;
+          const anchor = absolute(sync, before.anchor);
+          const head = absolute(sync, before.head);
+          if (anchor === null || head === null) return null;
+          if (anchor === state.selection.anchor && head === state.selection.head) return null;
+          return state.tr.setSelection(
+            TextSelection.between(state.doc.resolve(anchor), state.doc.resolve(head)),
+          );
+        },
+      }),
+    ];
+  },
+});

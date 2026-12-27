@@ -61,6 +61,7 @@ import type { CollabUser } from '@/composables/useDocumentCollab';
 import type { UploadedFile } from '@/lib/drive-upload';
 import { COLLAB_FIELD } from '@/lib/documents/editor/codec';
 import { RemotePointers } from '@/lib/documents/editor/collab-pointer';
+import { CollabSplit } from '@/lib/documents/editor/collab-split';
 import { docToMarkdown, markdownToDoc } from '@/lib/documents/editor/markdown';
 import { createMentionSource } from '@/lib/documents/editor/mention';
 import { LinkOpen } from '@/lib/documents/editor/link-open';
@@ -352,6 +353,7 @@ const editor = useEditor({
     Collaboration.configure({ document: doc, field: COLLAB_FIELD }),
     CollaborationCaret.configure({ provider: { awareness }, user: { ...props.user } }),
     RemotePointers.configure({ awareness }),
+    CollabSplit.configure({ awareness }),
     TaskRefDecorations.configure({ tenant: props.tenant, tasks: () => props.tasks }),
     SlashCommand,
     MentionSuggestion,
