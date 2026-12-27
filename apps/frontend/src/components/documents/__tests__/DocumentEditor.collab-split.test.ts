@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { Awareness, applyAwarenessUpdate, encodeAwarenessUpdate } from 'y-protocols/awareness';
 import * as Y from 'yjs';
 
+import { markerOf } from '@/lib/comment-mention';
 import { COLLAB_FIELD, toInitialState } from '@/lib/documents/editor/codec';
 import DocumentEditor from '../DocumentEditor.vue';
 
@@ -97,6 +98,22 @@ async function pair(markdown: string, link: 'now' | 'manual' | 'none' = 'now') {
 const texts = (editor: Editor) => {
   const blocks: string[] = [];
   editor.state.doc.forEach((node) => blocks.push(node.textContent));
+  return blocks;
+};
+
+const MENTION = markerOf('00000000-0000-4000-8000-000000000001');
+const IMAGE = '![図](https://example.com/a.png)';
+
+/** 段落ごとの中身。画像は「画」、メンションは「@」で表す */
+const inlines = (editor: Editor) => {
+  const blocks: string[] = [];
+  editor.state.doc.forEach((block) => {
+    let text = '';
+    block.forEach((node) => {
+      text += node.isText ? node.text : node.type.name === 'image' ? '画' : '@';
+    });
+    blocks.push(text);
+  });
   return blocks;
 };
 
@@ -438,6 +455,73 @@ describe('DocumentEditor: 他の人が入力している段落の途中で改行
     expect(docs[0].getXmlFragment(COLLAB_FIELD).get(1)).toBe(text.parent);
     lower().commands.insertContent('z');
     expect(texts(lower())).toEqual(['zあい', 'うえお']);
+  });
+
+  // 段落の中の位置は 1 から数える
+  it.each([
+    ['メンションの直後（後ろに字）', `あいう${MENTION}えお\n`, 5, 2, ['あ', 'いう@zえお']],
+    ['メンションの直後（後ろに字）', `あいう${MENTION}えお\n`, 5, 6, ['あいう@zえ', 'お']],
+    ['メンションの直後（段落の末尾）', `あいう${MENTION}\n`, 5, 2, ['あ', 'いう@z']],
+    ['画像の直後（後ろに字）', `あいう${IMAGE}えお\n`, 5, 2, ['あ', 'いう画zえお']],
+    ['画像の直後（後ろに字）', `あいう${IMAGE}えお\n`, 5, 6, ['あいう画zえ', 'お']],
+    ['画像の直後（段落の末尾）', `あいう${IMAGE}\n`, 5, 2, ['あ', 'いう画z']],
+    ['行内の要素の直前で分割', `あいう${IMAGE}えお\n`, 5, 4, ['あいう', '画zえお']],
+    ['行内の要素 2 つの間', `あいう${IMAGE}${MENTION}えお\n`, 5, 2, ['あ', 'いう画z@えお']],
+    ['行内の要素 2 つの間', `あいう${IMAGE}${MENTION}えお\n`, 5, 7, ['あいう画z@え', 'お']],
+  ])(
+    '行内の要素の直後に居る人の続きの入力は、その要素の直後に入る: %s %s %i %i',
+    async (_name, markdown, caret, split, expected) => {
+      const { upper, lower, relay, focusLower } = await pair(markdown);
+      await focusLower(caret);
+      upper().commands.setTextSelection(split);
+      press(upper(), 'Enter');
+      relay();
+      await flushPromises();
+      lower().commands.insertContent('z');
+      relay();
+      await flushPromises();
+      expect(inlines(lower())).toEqual(expected);
+      expect(inlines(upper())).toEqual(expected);
+    },
+  );
+
+  it('打ち込んだ直後のメンションでも、続きの入力はその直後に入る', async () => {
+    const { upper, lower, relay, focusLower } = await pair('あいう\n');
+    await focusLower('end');
+    lower().commands.insertContent('x');
+    lower().commands.insertContent({
+      type: 'mention',
+      attrs: { id: '00000000-0000-4000-8000-000000000001' },
+    });
+    relay();
+    await flushPromises();
+    lower().view.focus();
+    upper().commands.setTextSelection(2);
+    press(upper(), 'Enter');
+    relay();
+    await flushPromises();
+    lower().commands.insertContent('z');
+    relay();
+    await flushPromises();
+    expect(inlines(lower())).toEqual(['あ', 'いうx@z']);
+    expect(inlines(upper())).toEqual(['あ', 'いうx@z']);
+  });
+
+  it('前半が残って左の要素が写されたときは、前半の同じ見た目の要素へカーソルを移さない', async () => {
+    // awareness が無いので、前半が元の要素のまま残る
+    const { upper, lower, docs, relay, focusLower } = await pair(
+      `${MENTION.repeat(3)}あ${MENTION}\n`,
+      'none',
+    );
+    await focusLower('end');
+    const block = docs[0].getXmlFragment(COLLAB_FIELD).get(0);
+    upper().commands.setTextSelection(4);
+    press(upper(), 'Enter');
+    relay();
+    await flushPromises();
+    expect(docs[0].getXmlFragment(COLLAB_FIELD).get(0)).toBe(block);
+    lower().commands.insertContent('z');
+    expect(inlines(lower())).toEqual(['@@@', 'あ@z']);
   });
 
   it('取り消しで戻るカーソルの位置は変えない', async () => {

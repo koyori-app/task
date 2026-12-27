@@ -4,12 +4,13 @@
  * y-tiptap は段落を分割すると前半の要素を残し、後半を新しい要素へ写す。後半で入力している人が
  * 居ると、その人の同時の削除は写しに効かず（消した字が残る）、同時の入力は前半の末尾へ入る。
  * 他の人のカーソルが分割の位置より後ろに多いときは、逆に後半の要素を残して前半を写す。
- * 受け手の側では、カーソルが指す字が残っていれば、Yjs の位置どおりにカーソルを置き直す
+ * 受け手の側では、カーソルの左の字か行内の要素が残っていれば、Yjs の位置どおりにカーソルを置き直す
  * （y-tiptap は段落の文字列が変わると、前半の段落へカーソルを移す）。
  *
  * 拡張の配列の先頭に置く。候補の一覧・入力規則（``` など）・リストの Enter より後に通すため。
  */
 import { type Editor, Extension } from '@tiptap/core';
+import type { ResolvedPos } from '@tiptap/pm/model';
 import { Plugin, PluginKey, TextSelection } from '@tiptap/pm/state';
 import { canSplit } from '@tiptap/pm/transform';
 import { relativePositionToAbsolutePosition, ySyncPluginKey } from '@tiptap/y-tiptap';
@@ -163,7 +164,7 @@ function splitKeepingTail(editor: Editor, awareness: Awareness): boolean {
   return true;
 }
 
-/** 位置が、消されていない字に付いていれば真。テキストの先頭や行内の要素に付く位置は偽 */
+/** 位置が、消されていない字に付いていれば真。段落の先頭や行内の要素の直後の位置は偽 */
 function onLivingChar(doc: Y.Doc, { item: id }: Y.RelativePosition): boolean {
   const item = id && Y.getItem(doc.store, id);
   return !!item && !item.deleted && item.content instanceof Y.ContentString;
@@ -185,7 +186,7 @@ export const CollabSplit = Extension.create<{ awareness: Awareness | null }>({
     return [
       new Plugin({
         key: new PluginKey('collabSplitSelection'),
-        appendTransaction(transactions, _old, state) {
+        appendTransaction(transactions, old, state) {
           const meta = transactions
             .map(
               (tr) =>
@@ -199,11 +200,16 @@ export const CollabSplit = Extension.create<{ awareness: Awareness | null }>({
           if (!meta || meta.isUndoRedoOperation || !sync || !before) return null;
           if (!(state.selection instanceof TextSelection)) return null;
           if (before.type !== 'text') return null;
-          if (!onLivingChar(sync.doc, before.anchor) || !onLivingChar(sync.doc, before.head)) {
-            return null;
-          }
-          const anchor = absolute(sync, before.anchor);
-          const head = absolute(sync, before.head);
+          // 行内の要素の直後の位置は、左の要素を指さない。結び付けは残った Yjs の要素に同じ PM の
+          // ノードを使い回し、写しには新しいノードを作るので、左のノードが同一かで見分ける
+          const kept = (position: Y.RelativePosition, $was: ResolvedPos) => {
+            const at = absolute(sync, position);
+            if (at === null || onLivingChar(sync.doc, position)) return at;
+            const left = $was.nodeBefore;
+            return left && !left.isText && state.doc.resolve(at).nodeBefore === left ? at : null;
+          };
+          const anchor = kept(before.anchor, old.selection.$anchor);
+          const head = kept(before.head, old.selection.$head);
           if (anchor === null || head === null) return null;
           if (anchor === state.selection.anchor && head === state.selection.head) return null;
           return state.tr.setSelection(
