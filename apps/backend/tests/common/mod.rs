@@ -702,6 +702,18 @@ pub struct MockGitLabUser {
 struct MockOAuthState {
     user: Arc<Mutex<MockGitLabUser>>,
     hits: Arc<MockOAuthHits>,
+    redirect: MockRedirect,
+}
+
+/// 307 で転送する口（path）と転送先の base URL。
+type MockRedirect = Arc<Mutex<Option<(&'static str, String)>>>;
+
+impl MockOAuthState {
+    fn redirect_for(&self, path: &str) -> Option<axum::response::Response> {
+        let redirect = self.redirect.lock().expect("mock oauth redirect lock");
+        let (from, base) = redirect.as_ref()?;
+        (*from == path).then(|| Redirect::temporary(&format!("{base}{path}")).into_response())
+    }
 }
 
 /// mock の各口が叩かれた回数。許可していない instance に要求が届かぬことを数えて確かめる。
@@ -745,6 +757,7 @@ pub struct MockOAuthHandle {
     pub base_url: String,
     pub hits: Arc<MockOAuthHits>,
     user: Arc<Mutex<MockGitLabUser>>,
+    redirect: MockRedirect,
 }
 
 impl MockOAuthHandle {
@@ -754,7 +767,9 @@ impl MockOAuthHandle {
         let state = MockOAuthState {
             user: user.clone(),
             hits: hits.clone(),
+            redirect: MockRedirect::default(),
         };
+        let redirect = state.redirect.clone();
 
         let router = Router::new()
             .route("/oauth/authorize", get(authorize))
@@ -776,7 +791,14 @@ impl MockOAuthHandle {
             base_url: format!("http://{addr}"),
             hits,
             user,
+            redirect,
         }
+    }
+
+    /// `path` の口を、`base_url` の同じ path へ 307 で転送させる（`None` で元の応答に戻す）。
+    pub fn set_redirect(&self, redirect: Option<(&'static str, &str)>) {
+        *self.redirect.lock().expect("mock oauth redirect lock") =
+            redirect.map(|(path, base_url)| (path, base_url.to_string()));
     }
 
     pub fn set_user(&self, user: MockGitLabUser) {
@@ -805,6 +827,9 @@ async fn token(State(state): State<MockOAuthState>) -> impl IntoResponse {
         .hits
         .token
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if let Some(redirect) = state.redirect_for("/oauth/token") {
+        return redirect;
+    }
     (
         StatusCode::OK,
         Json(TokenResponseBody {
@@ -812,6 +837,7 @@ async fn token(State(state): State<MockOAuthState>) -> impl IntoResponse {
             token_type: "Bearer",
         }),
     )
+        .into_response()
 }
 
 async fn userinfo(State(state): State<MockOAuthState>) -> impl IntoResponse {
@@ -819,6 +845,9 @@ async fn userinfo(State(state): State<MockOAuthState>) -> impl IntoResponse {
         .hits
         .userinfo
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if let Some(redirect) = state.redirect_for("/api/v4/user") {
+        return redirect;
+    }
     let user = state.user.lock().expect("mock oauth user lock").clone();
     let confirmed_at = user
         .email
@@ -831,6 +860,7 @@ async fn userinfo(State(state): State<MockOAuthState>) -> impl IntoResponse {
         confirmed_at,
         avatar_url: None,
     })
+    .into_response()
 }
 
 /// 試験が読む `AppState`。`db` だけは生の接続を見せる（試験は SeaORM を直に呼ぶ）。
