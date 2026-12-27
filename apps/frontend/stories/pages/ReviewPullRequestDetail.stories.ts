@@ -80,7 +80,7 @@ export const Default: Story = {
     await expect(canvas.getByRole('tree', { name: '指摘のあるファイル' })).toBeInTheDocument();
     await expect(canvas.getByText('ファイル · 5')).toBeInTheDocument();
 
-    // 選んだ行だけが開き、操作は左に 2 つ、右に取り下げ
+    // 選んだ行だけが開き、操作は左に 3 つ、右に取り下げ
     const row = await selectedRow(canvasElement);
     await expect(row.getByRole('button', { name: '修正に着手する' })).toBeInTheDocument();
     await expect(row.getByRole('button', { name: '修正した' })).toBeInTheDocument();
@@ -148,6 +148,42 @@ export const RejectForm: Story = {
     await expect(confirm).toBeDisabled();
     await user.type(form.getByRole('textbox', { name: /理由/ }), '仕様どおりの挙動だった');
     await expect(confirm).toBeEnabled();
+  },
+};
+
+export const HelpForm: Story = {
+  name: '「助けを求める…」の入力欄（理由は必須）',
+  beforeEach: mockReviewFetch(),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const user = userEvent.setup();
+    const row = await selectedRow(canvasElement);
+    await user.click(row.getByRole('button', { name: '助けを求める…' }));
+
+    const form = within(await canvas.findByTestId('finding-form-help'));
+    const confirm = form.getByRole('button', { name: '助けを求める' });
+    await expect(confirm).toBeDisabled();
+    await user.type(form.getByRole('textbox', { name: /理由/ }), '手元で再現できない');
+    await expect(confirm).toBeEnabled();
+  },
+};
+
+export const HelpWanted: Story = {
+  name: '助けを求めている指摘',
+  args: {
+    initialUrlState: { ...DEFAULT_REVIEW_DETAIL_URL_STATE, finding: 'f-query-field' },
+  },
+  beforeEach: mockReviewFetch(),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(
+      canvas.findByRole('button', { name: '修正を再開する' }),
+    ).resolves.toBeInTheDocument();
+    await expect(canvas.getByRole('button', { name: '助けの要請を取り消す' })).toBeInTheDocument();
+    // 絞り込みのメニューにも同じ語があるので、選んだ行の中で見る
+    await expect(
+      canvasElement.querySelector('[data-testid="finding-row"][data-selected]'),
+    ).toHaveTextContent('Help wanted');
   },
 };
 

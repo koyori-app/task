@@ -12,7 +12,8 @@ use common::cache::redis::RedisConnection;
 use futures::{Stream, StreamExt};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    EntityTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait, prelude::Uuid,
+    EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
+    prelude::Uuid,
 };
 use serde::{Deserialize, Serialize};
 use yrs::updates::decoder::Decode;
@@ -30,6 +31,11 @@ pub const MAX_UPDATE_BYTES: usize = 512 << 10;
 pub const MAX_STATE_BYTES: usize = 8 << 20;
 /// awareness 1 回の上限
 pub const MAX_AWARENESS_BYTES: usize = 16 << 10;
+/// 畳まずに預かる更新の件数の上限。届きそうなら、新しい更新を預かる前に畳む。
+/// 状態の取得が読む更新の行も、この数までになる
+pub const MAX_PENDING_UPDATES: u64 = 256;
+/// 畳まずに預かる更新の大きさの上限（バイト）。超えそうなら、新しい更新を預かる前に畳む
+pub const MAX_PENDING_BYTES: i64 = 1 << 20;
 
 /// 「状態 + まだ畳んでいない更新」を 1 つに合わせたもの
 #[derive(Debug, Clone)]
@@ -122,6 +128,35 @@ async fn pending_updates<C: ConnectionTrait>(
         .collect())
 }
 
+async fn pending_count<C: ConnectionTrait>(conn: &C, file_id: Uuid) -> Result<u64, AppError> {
+    Ok(drive_file_collab_updates::Entity::find()
+        .filter(drive_file_collab_updates::Column::FileId.eq(file_id))
+        .count(conn)
+        .await?)
+}
+
+/// 畳んでいない更新を状態へ畳み、畳んだ行を返す。行の排他ロックの内側から呼ぶ。
+/// Markdown への書き出しの成否とは関わらない（大きな文書でも畳む）
+async fn compact_locked<C: ConnectionTrait>(
+    txn: &C,
+    row: drive_file_collab::Model,
+) -> Result<drive_file_collab::Model, AppError> {
+    let updates = pending_updates(txn, row.file_id).await?;
+    if updates.is_empty() {
+        return Ok(row);
+    }
+    let state = merge(&row.state, &updates)?;
+    drive_file_collab_updates::Entity::delete_many()
+        .filter(drive_file_collab_updates::Column::FileId.eq(row.file_id))
+        .exec(txn)
+        .await?;
+    let mut active: drive_file_collab::ActiveModel = row.into();
+    active.state = Set(state);
+    active.pending_bytes = Set(0);
+    active.updated_at = Set(Utc::now().into());
+    Ok(active.update(txn).await?)
+}
+
 async fn compose<C: ConnectionTrait>(
     conn: &C,
     row: drive_file_collab::Model,
@@ -142,6 +177,19 @@ pub async fn load(
     file_id: Uuid,
 ) -> Result<Option<CollabState>, AppError> {
     let db = db.conn();
+    // 件数の上限より前に溜まった更新（上限を設ける前の行）は、読む前に畳む。
+    // 以後は預かる時に畳むので、取得が読む行は上限までになる
+    if pending_count(db, file_id).await? > MAX_PENDING_UPDATES {
+        let txn = db.begin().await?;
+        if let Some(row) = drive_file_collab::Entity::find_by_id(file_id)
+            .lock_exclusive()
+            .one(&txn)
+            .await?
+        {
+            compact_locked(&txn, row).await?;
+        }
+        txn.commit().await?;
+    }
     let txn = db.begin().await?;
     // 畳む処理（行の排他ロック）と同時に読むと、古い状態と消えた後の更新を組み合わせてしまう
     let Some(row) = drive_file_collab::Entity::find_by_id(file_id)
@@ -239,7 +287,19 @@ pub async fn append_update<C: ConnectionTrait>(
     validate_update(&update)?;
     let row = lock_row(txn, file_id, epoch).await?;
     let raise = check_schema(&row, schema)?;
-    let total = row.state.len() as i64 + row.pending_bytes + update.len() as i64;
+    // 畳まずに預かる件数か大きさが上限に届く、または合計の上限に届くなら、預かる前に畳む。
+    // flush（Markdown への書き出し）が通らない大きな文書や、flush しない口からの更新でも溜まらない
+    let incoming = update.len() as i64;
+    let row = if row.pending_bytes > 0
+        && (pending_count(txn, file_id).await? >= MAX_PENDING_UPDATES
+            || row.pending_bytes + incoming > MAX_PENDING_BYTES
+            || row.state.len() as i64 + row.pending_bytes + incoming > MAX_STATE_BYTES as i64)
+    {
+        compact_locked(txn, row).await?
+    } else {
+        row
+    };
+    let total = row.state.len() as i64 + row.pending_bytes + incoming;
     if total > MAX_STATE_BYTES as i64 {
         return Err(AppError::ContentTooLarge);
     }
@@ -277,20 +337,7 @@ pub async fn compact(
     let db = db.conn();
     let txn = db.begin().await?;
     let row = lock_row(&txn, file_id, epoch).await?;
-    let updates = pending_updates(&txn, file_id).await?;
-    if updates.is_empty() {
-        return Ok(());
-    }
-    let state = merge(&row.state, &updates)?;
-    drive_file_collab_updates::Entity::delete_many()
-        .filter(drive_file_collab_updates::Column::FileId.eq(file_id))
-        .exec(&txn)
-        .await?;
-    let mut active: drive_file_collab::ActiveModel = row.into();
-    active.state = Set(state);
-    active.pending_bytes = Set(0);
-    active.updated_at = Set(Utc::now().into());
-    active.update(&txn).await?;
+    compact_locked(&txn, row).await?;
     txn.commit().await?;
     Ok(())
 }
@@ -451,6 +498,9 @@ pub async fn discard<C: ConnectionTrait>(txn: &C, file_id: Uuid) -> Result<bool,
     Ok(res.rows_affected > 0)
 }
 
+/// このモジュールのチャンネルの型。[`crate::sse::SseHub`] がこの型で購読する。
+pub const CHANNEL_PATTERN: &str = "drive-collab:*";
+
 fn channel(file_id: Uuid) -> String {
     format!("drive-collab:{file_id}")
 }
@@ -474,20 +524,16 @@ pub async fn publish(
 }
 
 /// 購読を済ませてから返す。返った後の発行は取りこぼさない。
+/// Redis の購読は process で共有する（[`crate::sse::SseHub`]）。
 /// Redis との接続が切れるとストリームは終わる（再購読はしない）。
 pub async fn subscribe(
-    redis: &RedisConnection,
+    hub: &crate::sse::SseHub,
     file_id: Uuid,
 ) -> anyhow::Result<impl Stream<Item = CollabEvent> + Send + use<>> {
-    let mut pubsub = redis.conn.factory().get_async_pubsub().await?;
-    pubsub.subscribe(channel(file_id)).await?;
-    Ok(pubsub.into_on_message().filter_map(|msg| {
-        ready(
-            msg.get_payload::<String>()
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok()),
-        )
-    }))
+    Ok(hub
+        .subscribe(channel(file_id))
+        .await?
+        .filter_map(|payload| ready(serde_json::from_str(&payload).ok())))
 }
 
 #[cfg(test)]

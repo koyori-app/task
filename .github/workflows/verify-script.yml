@@ -1,0 +1,38 @@
+name: Verify Script
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/verify.sh'
+      - 'scripts/verify.test.sh'
+      - '.github/workflows/verify-script.yml'
+  pull_request:
+    paths:
+      - 'scripts/verify.sh'
+      - 'scripts/verify.test.sh'
+      - '.github/workflows/verify-script.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  self-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Self-test on the runner's bash
+        run: bash scripts/verify.test.sh
+
+      # macOS の既定の bash と同じ版。Alpine なので、BSD 系コマンドとの差は見ない
+      - name: Self-test on bash 3.2
+        run: docker run --rm -v "$PWD":/w -w /w bash:3.2.57 bash scripts/verify.test.sh

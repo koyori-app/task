@@ -19,7 +19,7 @@ pub async fn run(context: &Context, command: SprintsCommand, output: OutputOptio
             // 検証せず素通しすると、綴りを外したまま絞り込みが効かない結果が返る
             let status = status.as_deref().map(parse_sprint_status).transpose()?;
             let project = context.project(project)?;
-            let api = &context.connect().await?;
+            let api = &context.connect_read_project().await?;
             let project = resolve_project(api, &project).await?;
             let query = status
                 .map(|status| vec![("status", status)])
@@ -31,7 +31,7 @@ pub async fn run(context: &Context, command: SprintsCommand, output: OutputOptio
         }
         SprintsCommand::Show { id, project } => {
             let project = context.project(project)?;
-            let api = &context.connect().await?;
+            let api = &context.connect_read_project().await?;
             let project = resolve_project(api, &project).await?;
             let detail: SprintDetail = api
                 .get(&borrow(&sprint_path(api, project.id, &id)), &[])
@@ -66,7 +66,7 @@ pub async fn run(context: &Context, command: SprintsCommand, output: OutputOptio
         }
         SprintsCommand::Burndown { id, project } => {
             let project = context.project(project)?;
-            let api = &context.connect().await?;
+            let api = &context.connect_read_project().await?;
             let project = resolve_project(api, &project).await?;
             let sprint_id = resolve_sprint_id(api, project.id, &id).await?;
             let detail: SprintDetail = api

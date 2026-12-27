@@ -23,8 +23,15 @@ export function transitionedFinding(
   const fixedBy = to === 'fixed' ? viewer.id : finding.fixed_by;
   const blocksMerge = finding.severity === 'high' || finding.severity === 'medium';
   const next: Record<FindingState, FindingState[]> = {
-    open: ['fixing', 'fixed', ...(blocksMerge ? [] : (['deferred'] as const)), 'rejected'],
-    fixing: ['open', 'fixed'],
+    open: [
+      'fixing',
+      'help_wanted',
+      'fixed',
+      ...(blocksMerge ? [] : (['deferred'] as const)),
+      'rejected',
+    ],
+    fixing: ['open', 'help_wanted', 'fixed'],
+    help_wanted: ['open', 'fixing', 'fixed'],
     fixed: [...(fixedBy === viewer.id ? [] : (['verified'] as const)), 'open'],
     deferred: ['open'],
     rejected: ['open'],

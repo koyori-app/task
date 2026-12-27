@@ -504,6 +504,7 @@ async fn deleting_revision_records_full_audit_row() {
     assert_eq!(
         audit.metadata,
         Some(json!({
+            "tenant_id": fx.tp.tenant_id,
             "task_id": task,
             "project_id": fx.tp.project_id,
             "revision_created_at": revision.created_at,

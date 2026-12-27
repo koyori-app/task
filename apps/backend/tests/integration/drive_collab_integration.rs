@@ -1111,3 +1111,133 @@ async fn deleting_file_removes_collab_rows() {
 
     fx.cleanup(&[]).await;
 }
+
+// ---- 更新の畳み（大きな文書・flush しない口・上限より前に溜まった行） ----
+
+/// 更新を順に当てた文書の状態ベクトル
+fn state_vector_of(updates: &[&[u8]]) -> StateVector {
+    let doc = Doc::new();
+    {
+        let mut txn = doc.transact_mut();
+        for update in updates {
+            txn.apply_update(Update::decode_v1(update).unwrap())
+                .unwrap();
+        }
+    }
+    doc.transact().state_vector()
+}
+
+async fn collab_state(client: &Client) -> (Vec<u8>, Value) {
+    let collab = client.collab().await["collab"].clone();
+    let state = STANDARD.decode(collab["state"].as_str().unwrap()).unwrap();
+    (state, collab)
+}
+
+/// 1 MiB を超えるまで書き足しても、flush せずに更新は畳まれ、畳まない行は上限に収まる。
+/// 畳んだ後の状態は、全ての更新をそのまま当てた文書と同じ。
+/// 1 MiB を超える Markdown の flush は 413 でも、その前に状態を畳む。
+#[tokio::test]
+#[serial_test::serial(drive)]
+async fn large_document_is_compacted_without_flush_and_keeps_its_content() {
+    let fx = Fixture::new("base\n").await;
+    let a = fx.owner().await;
+    let base = full_state(&base_doc());
+    let epoch = a.open(&base).await;
+    let limit = service::drive_collab::MAX_PENDING_UPDATES;
+
+    let text = "あ".repeat(700);
+    let mut updates = vec![base.clone()];
+    let mut seq = 0;
+    for client in 0..600u64 {
+        let update = paragraph_update(&base, 1000 + client, &format!("{client} {text}"));
+        seq = a.update_ok(&epoch, &update).await;
+        updates.push(update);
+        // 状態の取得が読む行も、この数までになる
+        let rows = update_rows(&fx.app, fx.file_id).await;
+        assert!(rows <= limit, "{client} 件目で畳まない行が {rows} 件");
+    }
+    let total: usize = updates.iter().map(Vec::len).sum();
+    assert!(total > 1 << 20, "書き足した更新は 1 MiB を超える: {total}");
+
+    let all: Vec<&[u8]> = updates.iter().map(Vec::as_slice).collect();
+    let expected_xml = xml_of(&all);
+    let expected_sv = state_vector_of(&all);
+    let (state, collab) = collab_state(&a).await;
+    assert_eq!(collab["seq"], 600);
+    assert_eq!(xml_of(&[&state]), expected_xml, "畳んでも中身は変わらない");
+    assert_eq!(
+        state_vector_of(&[&state]),
+        expected_sv,
+        "状態ベクトルも同じ"
+    );
+
+    // 本文に書き出せない大きさの flush でも、状態は畳む
+    assert!(
+        update_rows(&fx.app, fx.file_id).await > 0,
+        "対照: flush の前は畳んでいない行がある"
+    );
+    let big = "x".repeat((1 << 20) + 1);
+    let res = a.flush(&epoch, 1, seq, &big).await;
+    assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        update_rows(&fx.app, fx.file_id).await,
+        0,
+        "413 の flush の前に畳む"
+    );
+    let (state, _) = collab_state(&a).await;
+    assert_eq!(xml_of(&[&state]), expected_xml);
+    assert_eq!(state_vector_of(&[&state]), expected_sv);
+
+    fx.cleanup(&[]).await;
+}
+
+/// 上限を設ける前に溜まった行は、状態の取得で畳まれ、中身は変わらない。
+#[tokio::test]
+#[serial_test::serial(drive)]
+async fn updates_piled_up_before_the_limit_are_compacted_on_read() {
+    let fx = Fixture::new("base\n").await;
+    let a = fx.owner().await;
+    let base = full_state(&base_doc());
+    let epoch = a.open(&base).await;
+    let file_id = fx.file_id;
+
+    // 上限を設ける前の形: 畳まれない行が上限を超えて並ぶ
+    let mut updates = vec![base.clone()];
+    let mut pending = 0i64;
+    for seq in 1..=600i64 {
+        let update = paragraph_update(&base, 5000 + seq as u64, &format!("old {seq}"));
+        pending += update.len() as i64;
+        drive_file_collab_updates::ActiveModel {
+            file_id: Set(file_id),
+            seq: Set(seq),
+            update: Set(update.clone()),
+        }
+        .insert(&fx.app.state.db)
+        .await
+        .unwrap();
+        updates.push(update);
+    }
+    let row = drive_file_collab::Entity::find_by_id(file_id)
+        .one(&fx.app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut active: drive_file_collab::ActiveModel = row.into();
+    active.seq = Set(600);
+    active.pending_bytes = Set(pending);
+    active.update(&fx.app.state.db).await.unwrap();
+    assert_eq!(update_rows(&fx.app, file_id).await, 600);
+
+    let all: Vec<&[u8]> = updates.iter().map(Vec::as_slice).collect();
+    let (state, collab) = collab_state(&a).await;
+    assert_eq!(collab["seq"], 600);
+    assert_eq!(update_rows(&fx.app, file_id).await, 0, "取得の前に畳む");
+    assert_eq!(xml_of(&[&state]), xml_of(&all));
+    assert_eq!(state_vector_of(&[&state]), state_vector_of(&all));
+
+    // 畳んだ後も、同じ世代のまま続けて更新できる
+    let next = paragraph_update(&state, 9000, "after");
+    assert_eq!(a.update_ok(&epoch, &next).await, 601);
+
+    fx.cleanup(&[]).await;
+}

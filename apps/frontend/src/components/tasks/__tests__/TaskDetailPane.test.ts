@@ -28,6 +28,15 @@ const task: TaskDetail = {
 };
 
 const confirmDelete = vi.fn();
+const deleteErrorRef = ref<string | null>(null);
+const dismissDeleteError = vi.fn(() => {
+  deleteErrorRef.value = null;
+});
+const saveFailuresRef = ref<{ field: string; message: string }[]>([]);
+const dismissSaveFailure = vi.fn((field: string) => {
+  saveFailuresRef.value = saveFailuresRef.value.filter((failure) => failure.field !== field);
+});
+const notFoundRef = ref(false);
 const onChangeParent = vi.fn();
 const onSaveDescription = vi.fn();
 const savedFieldRef = ref<string | null>(null);
@@ -65,7 +74,7 @@ vi.mock('@/composables/useTaskDetail', () => ({
       fieldErrors: ref({}),
       savedField: savedFieldRef,
       isLoading: computed(() => false),
-      isNotFound: computed(() => false),
+      isNotFound: notFoundRef,
       isError: computed(() => false),
       onStatusChange: vi.fn(),
       onSaveTitle: vi.fn(),
@@ -74,7 +83,10 @@ vi.mock('@/composables/useTaskDetail', () => ({
       onSaveSoftDeadline: vi.fn(),
       onSaveHardDeadline: vi.fn(),
       onSaveLabels: vi.fn(),
-      deleteError: ref(null),
+      deleteError: deleteErrorRef,
+      dismissDeleteError,
+      saveFailures: saveFailuresRef,
+      dismissSaveFailure,
       deletePending: computed(() => false),
       confirmDelete,
     };
@@ -84,6 +96,7 @@ vi.mock('@/composables/useTaskDetail', () => ({
 import TaskDetailPane from '../TaskDetailPane.vue';
 import TaskDescriptionHistory from '../TaskDescriptionHistory.vue';
 import TaskBlockingPanel from '../TaskBlockingPanel.vue';
+import TaskDetailHub from '../TaskDetailHub.vue';
 import TaskSubtaskPanel from '../TaskSubtaskPanel.vue';
 import { failEndpoints } from '@/test-setup/failing-endpoints';
 
@@ -120,6 +133,11 @@ function mountPane() {
 describe('TaskDetailPane', () => {
   beforeEach(() => {
     confirmDelete.mockReset();
+    deleteErrorRef.value = null;
+    dismissDeleteError.mockClear();
+    saveFailuresRef.value = [];
+    dismissSaveFailure.mockClear();
+    notFoundRef.value = false;
     capturedParams = null;
     savedFieldRef.value = null;
     task.description = null;
@@ -420,6 +438,133 @@ describe('TaskDetailPane', () => {
       history.vm.$emit('restore', '');
       expect(onSaveDescription).toHaveBeenCalledWith(null, { preserveWhitespace: true });
     });
+  });
+
+  it.each([
+    ['別のタスク', { taskId: 'ENG-43' }],
+    ['別のテナントの同じ表示 ID のタスク', { tenantDisplayId: 'other' }],
+  ])('%sへ移ったら、開いていた削除の確認ダイアログを閉じる', async (_, moved) => {
+    const wrapper = mountPane();
+    const dialog = wrapper.get<HTMLDialogElement>(
+      'dialog[aria-labelledby="delete-task-pane-dialog-title"]',
+    ).element;
+    dialog.open = true;
+
+    await wrapper.setProps(moved);
+    expect(dialog.open).toBe(false);
+  });
+
+  describe('削除の失敗', () => {
+    const message = 'タスクの削除に失敗しました';
+
+    /** 帯と確認ダイアログのそれぞれに失敗が出ているか */
+    function mountWithFailure() {
+      const wrapper = mountPane();
+      const dialog = wrapper.get<HTMLDialogElement>(
+        'dialog[aria-labelledby="delete-task-pane-dialog-title"]',
+      );
+      return {
+        wrapper,
+        dialog,
+        banner: () =>
+          wrapper.findAll('[role="alert"]').some((alert) => alert.text().includes(message)),
+        open: async () => {
+          wrapper.getComponent(TaskDetailHub).vm.$emit('delete-request');
+          await nextTick();
+        },
+      };
+    }
+
+    it('確認ダイアログを開いていなくても帯に出し、閉じると消す', async () => {
+      const { wrapper, banner } = mountWithFailure();
+      expect(banner()).toBe(false);
+
+      deleteErrorRef.value = message;
+      await nextTick();
+      expect(banner()).toBe(true);
+      await wrapper.get('button[aria-label="削除の失敗を閉じる"]').trigger('click');
+      expect(dismissDeleteError).toHaveBeenCalledTimes(1);
+      expect(banner()).toBe(false);
+    });
+
+    it('詳細を描かない間（見つからないなど）は帯を出さない', async () => {
+      deleteErrorRef.value = message;
+      const { banner } = mountWithFailure();
+      expect(banner()).toBe(true);
+      notFoundRef.value = true;
+      await nextTick();
+      expect(banner()).toBe(false);
+    });
+
+    type Dialog = ReturnType<typeof mountWithFailure>['dialog'];
+    it.each([
+      [
+        'キャンセル',
+        (dialog: Dialog) =>
+          dialog
+            .findAll('button')
+            .find((b) => b.text() === 'キャンセル')!
+            .trigger('click'),
+      ],
+      ['Esc', (dialog: Dialog) => dialog.trigger('cancel')],
+    ])('確認を開いている間は中だけに出し、%sで閉じると消す', async (_, close) => {
+      deleteErrorRef.value = message;
+      const { dialog, banner, open } = mountWithFailure();
+      await open();
+      expect(dialog.element.open).toBe(true);
+      expect(banner()).toBe(false);
+      expect(dialog.text()).toContain(message);
+      expect(dismissDeleteError).not.toHaveBeenCalled();
+
+      await close(dialog);
+      expect(dialog.element.open).toBe(false);
+      expect(dismissDeleteError).toHaveBeenCalledTimes(1);
+      expect(banner()).toBe(false);
+    });
+
+    it('別のタスクへ移って確認が閉じただけでは消さない', async () => {
+      deleteErrorRef.value = message;
+      const { wrapper, dialog, banner, open } = mountWithFailure();
+      await open();
+      await wrapper.setProps({ taskId: 'ENG-43' });
+      await flushPromises();
+      expect(dialog.element.open).toBe(false);
+      expect(dismissDeleteError).not.toHaveBeenCalled();
+
+      await wrapper.setProps({ taskId: 'ENG-42' });
+      expect(banner()).toBe(true);
+    });
+
+    it('確認を開いたまま詳細の描画が替わって戻っても、帯に出す', async () => {
+      deleteErrorRef.value = message;
+      const { banner, open } = mountWithFailure();
+      await open();
+      notFoundRef.value = true;
+      await flushPromises();
+      notFoundRef.value = false;
+      await flushPromises();
+      expect(banner()).toBe(true);
+    });
+  });
+
+  // 見ていない間に届いた保存の失敗（useTaskDetail の saveFailures）。置き場へ載せる流れは composable の試験が見る
+  it('見ていない間に届いた保存の失敗を欄ごとに帯で出し、閉じるとその欄の分を消す', async () => {
+    saveFailuresRef.value = [
+      { field: 'title', message: 'タイトルの更新に失敗しました' },
+      { field: 'priority', message: '優先度の更新に失敗しました' },
+    ];
+    const wrapper = mountPane();
+    await flushPromises();
+    const alerts = () => wrapper.findAll('[role="alert"]').map((alert) => alert.text());
+    // Alert は読み上げ用の「エラー」を頭に付ける
+    expect(alerts()).toEqual([
+      'エラータイトルの更新に失敗しました',
+      'エラー優先度の更新に失敗しました',
+    ]);
+
+    await wrapper.findAll('button[aria-label="保存の失敗を閉じる"]')[0].trigger('click');
+    expect(dismissSaveFailure).toHaveBeenCalledExactlyOnceWith('title');
+    expect(alerts()).toEqual(['エラー優先度の更新に失敗しました']);
   });
 
   it('削除成功（onAfterDelete）でペインを閉じる', async () => {

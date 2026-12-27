@@ -11,12 +11,18 @@ use payload::sprints::*;
 use payload::tasks::TaskResponse;
 use sea_orm::sea_query::LockType;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    EntityTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait, prelude::Uuid,
+    ActiveModelTrait,
+    ActiveValue::Set,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, FromQueryResult, QueryFilter,
+    QueryOrder, QuerySelect, Select, TransactionTrait,
+    prelude::{DateTimeWithTimeZone, Uuid},
 };
 
+/// スプリントの期間（終了日 − 開始日）の上限。スケジュール API の範囲と同じ
+const MAX_SPRINT_DAYS: i64 = 92;
+
 fn validate_date_range(start: NaiveDate, end: NaiveDate) -> Result<(), AppError> {
-    if start > end {
+    if start > end || (end - start).num_days() > MAX_SPRINT_DAYS {
         return Err(AppError::BadRequest);
     }
     Ok(())
@@ -64,9 +70,30 @@ async fn done_status_ids<C: ConnectionTrait>(
         .collect())
 }
 
+/// 件数とバーンダウンに要る列
+#[derive(FromQueryResult)]
+struct SprintTaskRow {
+    status_id: Uuid,
+    created_at: DateTimeWithTimeZone,
+    completed_at: Option<DateTimeWithTimeZone>,
+}
+
+/// スプリントのタスクから `SprintTaskRow` の列だけを選ぶ（説明文などは読まない）
+fn sprint_task_select(sprint_id: Uuid) -> Select<tasks::Entity> {
+    tasks::Entity::find()
+        .select_only()
+        .columns([
+            tasks::Column::StatusId,
+            tasks::Column::CreatedAt,
+            tasks::Column::CompletedAt,
+        ])
+        .filter(tasks::Column::SprintId.eq(sprint_id))
+        .filter(tasks::Column::DeletedAt.is_null())
+}
+
 fn build_burndown(
     sprint: &sprints::Model,
-    sprint_tasks: &[tasks::Model],
+    sprint_tasks: &[SprintTaskRow],
     done_statuses: &HashSet<Uuid>,
 ) -> Vec<BurndownPoint> {
     let today = chrono::Utc::now().date_naive();
@@ -87,7 +114,10 @@ fn build_burndown(
         .count();
     let span_days = (sprint.end_date - sprint.start_date).num_days();
     let mut points = Vec::new();
-    let mut cursor = sprint.start_date;
+    // 上限より長い既存のスプリントでは、直近の日だけを返す
+    let mut cursor = end_cap
+        .checked_sub_signed(chrono::Duration::days(MAX_SPRINT_DAYS))
+        .map_or(sprint.start_date, |d| d.max(sprint.start_date));
 
     while cursor <= end_cap {
         let day_offset = (cursor - sprint.start_date).num_days();
@@ -130,13 +160,14 @@ fn build_burndown(
 async fn build_sprint_detail<C: ConnectionTrait>(
     db: &C,
     sprint: sprints::Model,
+    public: bool,
 ) -> Result<SprintDetail, AppError> {
     let done_statuses = done_status_ids(db, sprint.project_id).await?;
-    let sprint_tasks = tasks::Entity::find()
-        .filter(tasks::Column::SprintId.eq(sprint.id))
-        .filter(tasks::Column::DeletedAt.is_null())
-        .all(db)
-        .await?;
+    let mut query = sprint_task_select(sprint.id);
+    if public {
+        query = query.filter(tasks::Column::MembersOnly.eq(false));
+    }
+    let sprint_tasks = query.into_model::<SprintTaskRow>().all(db).await?;
 
     let total = sprint_tasks.len();
     let done = sprint_tasks
@@ -204,10 +235,11 @@ pub async fn get_sprint_detail<C: DbConn>(
     db: &C,
     project_id: Uuid,
     id: Uuid,
+    read: &crate::access::ProjectRead,
 ) -> Result<SprintDetail, AppError> {
     let db = db.conn();
     let sprint = load_sprint(db, project_id, id).await?;
-    build_sprint_detail(db, sprint).await
+    build_sprint_detail(db, sprint, read.is_public()).await
 }
 
 /// planning のスプリントを更新する
@@ -230,9 +262,12 @@ pub async fn update_sprint(
         return Err(AppError::Conflict);
     }
 
-    let start = payload.start_date.unwrap_or(sprint.start_date);
-    let end = payload.end_date.unwrap_or(sprint.end_date);
-    validate_date_range(start, end)?;
+    // 日付を送らない更新は、上限より長い既存のスプリントでも通す
+    if payload.start_date.is_some() || payload.end_date.is_some() {
+        let start = payload.start_date.unwrap_or(sprint.start_date);
+        let end = payload.end_date.unwrap_or(sprint.end_date);
+        validate_date_range(start, end)?;
+    }
 
     let mut active: sprints::ActiveModel = sprint.into();
     if let Some(v) = payload.name {
@@ -468,4 +503,23 @@ pub async fn assign_tasks_to_sprint(
 
     txn.commit().await?;
     crate::task_responses::build_task_responses(db, updated).await
+}
+
+#[cfg(test)]
+mod tests {
+    use sea_orm::{DbBackend, QueryTrait};
+
+    use super::*;
+
+    #[test]
+    fn sprint_task_select_reads_only_the_columns_for_counts_and_burndown() {
+        let sql = sprint_task_select(Uuid::new_v4())
+            .build(DbBackend::Postgres)
+            .sql;
+        for column in [r#""status_id""#, r#""created_at""#, r#""completed_at""#] {
+            assert!(sql.contains(column), "{sql}");
+        }
+        assert!(!sql.contains(r#""description""#), "{sql}");
+        assert!(!sql.contains(r#""title""#), "{sql}");
+    }
 }

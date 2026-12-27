@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mount, flushPromises, DOMWrapper, enableAutoUnmount } from '@vue/test-utils';
-import { VueQueryPlugin, QueryClient } from '@tanstack/vue-query';
+import { VueQueryPlugin, QueryClient, onlineManager } from '@tanstack/vue-query';
+import { OpenApiVueQueryError } from '@koyori-app/openapi-vue-query';
 
 // 一覧は queryOptions を差し替えて本物の useQuery に流す（WorkflowStatusesEditor.test.ts と同じ形）。
 // useQuery の戻りごと差し替えると、コンポーネントが options を props に追従させているかを
@@ -41,6 +42,7 @@ import type { components } from '@/generated/api';
 type CustomFieldResponse = components['schemas']['ProjectCustomFieldResponse'];
 
 enableAutoUnmount(afterEach);
+afterEach(() => onlineManager.setOnline(true));
 
 const TENANT_UUID = '11111111-1111-1111-1111-111111111111';
 const PROJECT_UUID = '00000000-0000-4000-8000-000000000010';
@@ -111,6 +113,30 @@ function nameInput() {
   const el = document.body.querySelector<HTMLInputElement>('#name');
   if (!el) throw new Error('input #name not found');
   return new DOMWrapper(el);
+}
+
+function optionInputs() {
+  return [
+    ...document.body.querySelectorAll<HTMLInputElement>(
+      'dialog[open] input[aria-label^="選択肢 "]',
+    ),
+  ];
+}
+
+async function setOptionLabel(index: number, label: string) {
+  await new DOMWrapper(optionInputs()[index]).setValue(label);
+}
+
+async function openEditDialog(name: string) {
+  mountSection();
+  await flushPromises();
+  ariaButton(`${name} を編集`).click();
+  await flushPromises();
+}
+
+async function submitDialog() {
+  await dialogForm().trigger('submit');
+  await flushPromises();
 }
 
 function dialogForm() {
@@ -255,25 +281,18 @@ describe('CustomFieldsSection', () => {
     expect(document.body.querySelector('dialog[open]')).toBeNull();
   });
 
-  it('編集(select): 既存の選択肢をプリフィルし、options 込みで PATCH する', async () => {
+  it('編集(select): 既存の選択肢を行に出し、足した行を options の末尾に付けて PATCH する', async () => {
     updateMutateAsync.mockResolvedValue({});
-    mountSection();
-    await flushPromises();
-
-    ariaButton('優先度 を編集').click();
-    await flushPromises();
+    await openEditDialog('優先度');
 
     // 型セレクトは出ない（編集で型変更不可）
     expect(document.body.querySelector('#custom-field-type')).toBeNull();
-    // 既存の選択肢がテキストへ復元される
-    const optionsTextarea = document.body.querySelector<HTMLTextAreaElement>('#optionsText');
-    expect(optionsTextarea).not.toBeNull();
-    expect(optionsTextarea!.value).toBe('高');
+    expect(optionInputs().map((input) => input.value)).toEqual(['高']);
 
-    // 選択肢を追加して保存
-    await new DOMWrapper(optionsTextarea!).setValue('高\n中');
-    await dialogForm().trigger('submit');
+    bodyButton('選択肢を追加').click();
     await flushPromises();
+    await setOptionLabel(1, '中');
+    await submitDialog();
 
     expect(updateMutateAsync).toHaveBeenCalledWith({
       params: {
@@ -294,38 +313,36 @@ describe('CustomFieldsSection', () => {
     expect(document.body.querySelector('dialog[open]')).toBeNull();
   });
 
-  it('編集(select): 選択肢を空にすると送信せずエラーを表示する', async () => {
-    mountSection();
-    await flushPromises();
+  it('編集(select): 全部の行を外すと送信せずエラーを表示する', async () => {
+    await openEditDialog('優先度');
 
-    ariaButton('優先度 を編集').click();
-    await flushPromises();
-
-    const optionsTextarea = document.body.querySelector<HTMLTextAreaElement>('#optionsText');
-    await new DOMWrapper(optionsTextarea!).setValue('   ');
-    await dialogForm().trigger('submit');
-    await flushPromises();
+    ariaButton('選択肢「高」を外す').click();
+    await submitDialog();
 
     expect(updateMutateAsync).not.toHaveBeenCalled();
     expect(document.body.textContent).toContain('選択肢を1行に1つ以上入力してください');
   });
 
-  it('編集(select): 名前だけ変えたときは options を送らない（既存の label を壊さない）', async () => {
+  it('編集(select): 表示名を空にすると送信せずエラーを表示する', async () => {
+    await openEditDialog('優先度');
+
+    await setOptionLabel(0, '   ');
+    await submitDialog();
+
+    expect(updateMutateAsync).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain('選択肢の表示名を入力してください');
+  });
+
+  it('編集(select): 名前だけ変えたときは options を送らない', async () => {
     updateMutateAsync.mockResolvedValue({});
-    mountSection();
-    await flushPromises();
+    await openEditDialog('難易度');
 
-    ariaButton('難易度 を編集').click();
-    await flushPromises();
+    // 行は表示名を編集し、表示名と違う value は補足として出す
+    expect(optionInputs().map((input) => input.value)).toEqual(['優先度：高', '低め']);
+    expect(document.body.querySelector('dialog[open] [title="値: high"]')).not.toBeNull();
 
-    // 編集 UI は value のみを行として表示する
-    const optionsTextarea = document.body.querySelector<HTMLTextAreaElement>('#optionsText');
-    expect(optionsTextarea!.value).toBe('high\nlow');
-
-    // 選択肢に触れず名前だけ変更する
     await nameInput().setValue('むずかしさ');
-    await dialogForm().trigger('submit');
-    await flushPromises();
+    await submitDialog();
 
     expect(updateMutateAsync).toHaveBeenCalledWith({
       params: {
@@ -337,28 +354,184 @@ describe('CustomFieldsSection', () => {
       },
       body: { name: 'むずかしさ' },
     });
-    // options を送らない＝backend 側の既存 label がそのまま残る
-    expect(updateMutateAsync.mock.calls[0][0].body).not.toHaveProperty('options');
   });
 
-  it('編集(select): 選択肢を追加しても既存 option の label は value で上書きされない', async () => {
+  it('編集(select): 表示名を書き換えても value は元のまま PATCH する', async () => {
     updateMutateAsync.mockResolvedValue({});
-    mountSection();
-    await flushPromises();
+    await openEditDialog('難易度');
 
-    ariaButton('難易度 を編集').click();
-    await flushPromises();
+    await setOptionLabel(0, '最優先');
+    await submitDialog();
 
-    const optionsTextarea = document.body.querySelector<HTMLTextAreaElement>('#optionsText');
-    await new DOMWrapper(optionsTextarea!).setValue('high\nlow\nmid');
-    await dialogForm().trigger('submit');
+    expect(updateMutateAsync.mock.calls[0][0].body.options).toEqual([
+      { label: '最優先', value: 'high' },
+      { label: '低め', value: 'low' },
+    ]);
+  });
+
+  it('編集(select): 行を下へ動かすと順だけ変えて PATCH する', async () => {
+    updateMutateAsync.mockResolvedValue({});
+    await openEditDialog('難易度');
+
+    expect(ariaButton('選択肢「優先度：高」を上へ').disabled).toBe(true);
+    expect(ariaButton('選択肢「低め」を下へ').disabled).toBe(true);
+
+    ariaButton('選択肢「優先度：高」を下へ').click();
+    await submitDialog();
+
+    expect(updateMutateAsync.mock.calls[0][0].body.options).toEqual([
+      { label: '低め', value: 'low' },
+      { label: '優先度：高', value: 'high' },
+    ]);
+  });
+
+  it('編集(select): 動かして元へ戻したら options を送らない', async () => {
+    updateMutateAsync.mockResolvedValue({});
+    await openEditDialog('難易度');
+
+    ariaButton('選択肢「優先度：高」を下へ').click();
     await flushPromises();
+    ariaButton('選択肢「優先度：高」を上へ').click();
+    await submitDialog();
+
+    expect(updateMutateAsync.mock.calls[0][0].body).toEqual({ name: '難易度' });
+  });
+
+  it('編集(select): 足した行が既存の value と重なれば送信せず、相手の表示名を出す', async () => {
+    await openEditDialog('難易度');
+
+    bodyButton('選択肢を追加').click();
+    await flushPromises();
+    await setOptionLabel(2, 'high');
+    await submitDialog();
+
+    expect(updateMutateAsync).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain('「優先度：高」と同じ値の選択肢がすでにあります');
+  });
+
+  it('編集(select): 行を外して保存するとその value の無い options を送って閉じる', async () => {
+    updateMutateAsync.mockResolvedValue({});
+    await openEditDialog('難易度');
+
+    ariaButton('選択肢「低め」を外す').click();
+    await submitDialog();
 
     expect(updateMutateAsync.mock.calls[0][0].body.options).toEqual([
       { label: '優先度：高', value: 'high' },
-      { label: '低め', value: 'low' },
-      { label: 'mid', value: 'mid' },
     ]);
+    expect(document.body.querySelector('dialog[open]')).toBeNull();
+  });
+
+  it('編集(select): 使用中の選択肢の 409 はサーバーの文言を出し、行を保って一覧を取り直す', async () => {
+    const message = '使用中の選択肢は外せません（低め: 2 件）';
+    updateMutateAsync.mockRejectedValue(
+      new OpenApiVueQueryError({ message }, new Response(null, { status: 409 })),
+    );
+    await openEditDialog('難易度');
+    expect(listQueryFn).toHaveBeenCalledTimes(1);
+
+    ariaButton('選択肢「低め」を外す').click();
+    await submitDialog();
+
+    expect(document.body.querySelector('dialog[open] [role="alert"]')?.textContent).toBe(message);
+    expect(optionInputs().map((input) => input.value)).toEqual(['優先度：高']);
+    expect(listQueryFn).toHaveBeenCalledTimes(2);
+  });
+
+  it('編集(select): 409 の後は一覧の取り直しが済むまで編集を開けず、開くと最新の行が出る', async () => {
+    updateMutateAsync.mockRejectedValue(
+      new OpenApiVueQueryError(
+        { message: '使用中の選択肢は外せません（中: 1 件）' },
+        new Response(null, { status: 409 }),
+      ),
+    );
+    await openEditDialog('優先度');
+    const { promise, resolve } = Promise.withResolvers<unknown>();
+    listQueryFn.mockReturnValue(promise);
+
+    await setOptionLabel(0, '最優先');
+    await submitDialog();
+    bodyButton('キャンセル').click();
+    await flushPromises();
+    expect(document.body.querySelector('dialog[open]')).toBeNull();
+    expect(ariaButton('優先度 を編集').disabled).toBe(true);
+
+    // 別の人が「中」を足していた
+    const options = [
+      { label: '高', value: '高' },
+      { label: '中', value: '中' },
+    ];
+    resolve({ fields: [{ ...sampleFields[1], options }] });
+    await flushPromises();
+    ariaButton('優先度 を編集').click();
+    await flushPromises();
+    expect(optionInputs().map((input) => input.value)).toEqual(['高', '中']);
+  });
+
+  it('編集(select): 409 の後の取り直しが通信断で止まっている間も編集を開けない', async () => {
+    updateMutateAsync.mockImplementation(async () => {
+      onlineManager.setOnline(false);
+      throw new OpenApiVueQueryError(
+        { message: '使用中の選択肢は外せません（中: 1 件）' },
+        new Response(null, { status: 409 }),
+      );
+    });
+    await openEditDialog('優先度');
+    const options = [
+      { label: '高', value: '高' },
+      { label: '中', value: '中' },
+    ];
+    listQueryFn.mockResolvedValue({ fields: [{ ...sampleFields[1], options }] });
+
+    await setOptionLabel(0, '最優先');
+    await submitDialog();
+    bodyButton('キャンセル').click();
+    await flushPromises();
+    expect(listQueryFn).toHaveBeenCalledTimes(1);
+    expect(ariaButton('優先度 を編集').disabled).toBe(true);
+
+    onlineManager.setOnline(true);
+    await flushPromises();
+    expect(listQueryFn).toHaveBeenCalledTimes(2);
+    ariaButton('優先度 を編集').click();
+    await flushPromises();
+    expect(optionInputs().map((input) => input.value)).toEqual(['高', '中']);
+  });
+
+  it('編集(select): 表示名の前後の空白だけを除いたときも options を送る', async () => {
+    updateMutateAsync.mockResolvedValue({});
+    const options = [
+      { label: ' M ', value: 'm' },
+      { label: ' L ', value: 'l' },
+    ];
+    listQueryFn.mockResolvedValue({ fields: [{ ...sampleFields[1], options }] });
+    await openEditDialog('優先度');
+
+    await setOptionLabel(0, 'M');
+    await submitDialog();
+
+    expect(updateMutateAsync.mock.calls[0][0].body.options).toEqual([
+      { label: 'M', value: 'm' },
+      { label: ' L ', value: 'l' },
+    ]);
+  });
+
+  it.each([
+    [
+      '名前の重複の 409',
+      new OpenApiVueQueryError({ message: 'conflict' }, new Response(null, { status: 409 })),
+    ],
+    ['通信の失敗', new Error('boom')],
+  ])('編集失敗: %s は固定の文言を出す', async (_name, error) => {
+    updateMutateAsync.mockRejectedValue(error);
+    await openEditDialog('難易度');
+
+    await nameInput().setValue('優先度');
+    await submitDialog();
+
+    expect(document.body.querySelector('dialog[open] [role="alert"]')?.textContent).toBe(
+      'カスタムフィールドを更新できませんでした',
+    );
   });
 
   it('削除: 確認ダイアログを経て DELETE を送る', async () => {
