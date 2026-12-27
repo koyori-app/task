@@ -5,6 +5,7 @@ import { Awareness } from 'y-protocols/awareness';
 import * as Y from 'yjs';
 
 import { pendingExternal } from '@/composables/useExternalLinkGuard';
+import type { MentionCandidate } from '@/lib/comment-mention';
 import { toInitialState } from '@/lib/documents/editor/codec';
 import DocumentEditor from '../DocumentEditor.vue';
 
@@ -18,7 +19,11 @@ type Exposed = {
 
 function mountEditor(
   doc: Y.Doc,
-  props: Partial<{ disabled: boolean; uploadFile: ReturnType<typeof vi.fn> }> = {},
+  props: Partial<{
+    disabled: boolean;
+    uploadFile: ReturnType<typeof vi.fn>;
+    mentionCandidates: MentionCandidate[];
+  }> = {},
 ) {
   const wrapper = mount(DocumentEditor, {
     attachTo: document.body,
@@ -30,6 +35,7 @@ function mountEditor(
       uploadFile: props.uploadFile as never,
       tenant: 'acme',
       tasks: [],
+      mentionCandidates: props.mentionCandidates,
     },
   });
   const dom = () =>
@@ -85,6 +91,116 @@ describe('DocumentEditor', () => {
     expect(counts).not.toContain(0);
     expect(first.exposed.getMarkdown()).toContain('追記上');
     expect(selectedLabel()).toBe(chosen);
+  });
+
+  describe('候補のメニューの Tab', () => {
+    const options = () => [...document.body.querySelectorAll('[role="option"]')];
+    const selectedIndex = () =>
+      options().findIndex((option) => option.getAttribute('aria-selected') === 'true');
+
+    /** 文書の最後の文字の後に text を打ち、候補のメニューを開く */
+    async function openMenu(
+      markdown: string,
+      text: string,
+      props: Parameters<typeof mountEditor>[1] = {},
+    ) {
+      const mounted = mountEditor(docOf(markdown), props);
+      await flushPromises();
+      const editor = mounted.editor();
+      let end = 1;
+      editor.state.doc.descendants((node, pos) => {
+        if (node.isText) end = pos + node.nodeSize;
+      });
+      editor.chain().focus().setTextSelection(end).insertContent(text).run();
+      await flushPromises();
+      expect(options().length).toBeGreaterThan(1);
+      expect(selectedIndex()).toBe(0);
+      const press = async (key: string, init: KeyboardEventInit = {}) => {
+        const event = new KeyboardEvent('keydown', {
+          key,
+          bubbles: true,
+          cancelable: true,
+          ...init,
+        });
+        editor.view.dom.dispatchEvent(event);
+        await flushPromises();
+        return event.defaultPrevented;
+      };
+      return { ...mounted, press };
+    }
+
+    it('Tab で次、Shift+Tab で前の候補へ動き、端では反対側へ回る', async () => {
+      const { press } = await openMenu('本文\n', ' /');
+      expect(await press('Tab')).toBe(true);
+      expect(selectedIndex()).toBe(1);
+      expect(await press('Tab', { shiftKey: true })).toBe(true);
+      expect(selectedIndex()).toBe(0);
+      await press('Tab', { shiftKey: true });
+      expect(selectedIndex()).toBe(options().length - 1);
+      await press('Tab');
+      expect(selectedIndex()).toBe(0);
+    });
+
+    it.each([
+      ['リストの項目', '- a\n- b\n'],
+      ['表の最後のセル', '| a | b |\n| - | - |\n| c | d |\n'],
+    ])('%sでも候補だけが動き、文書とカーソルは変わらない', async (_, markdown) => {
+      const { editor, press } = await openMenu(markdown, ' /');
+      const before = editor().state;
+      expect(await press('Tab')).toBe(true);
+      expect(selectedIndex()).toBe(1);
+      expect(await press('Tab', { shiftKey: true })).toBe(true);
+      expect(selectedIndex()).toBe(0);
+      expect(editor().getJSON()).toEqual(before.doc.toJSON());
+      expect(editor().state.selection.toJSON()).toEqual(before.selection.toJSON());
+    });
+
+    it('該当する候補が無い間の Tab は、フォーカスも文書も動かさない', async () => {
+      const { editor, press } = await openMenu('- a\n- b\n', ' /');
+      editor().commands.insertContent('該当しない語');
+      await flushPromises();
+      expect(options()).toHaveLength(0);
+      const before = editor().getJSON();
+      expect(await press('Tab')).toBe(true);
+      expect(editor().getJSON()).toEqual(before);
+    });
+
+    it('変換中と修飾キー付きの Tab では動かない', async () => {
+      const { press } = await openMenu('本文\n', ' /');
+      for (const init of [
+        { isComposing: true },
+        { ctrlKey: true },
+        { metaKey: true },
+        { altKey: true },
+      ]) {
+        await press('Tab', init);
+        expect(selectedIndex()).toBe(0);
+      }
+      await press('Tab');
+      expect(selectedIndex()).toBe(1);
+    });
+
+    it('Tab で選んだ候補が Enter で入る', async () => {
+      const { exposed, press } = await openMenu('本文\n', ' /');
+      await press('Tab');
+      expect(options()[1]!.textContent).toContain('見出し 2');
+      await press('Enter');
+      expect(options()).toHaveLength(0);
+      expect(exposed.getMarkdown()).toMatch(/^## 本文/);
+    });
+
+    it('`@` の候補も Tab で動く', async () => {
+      const { exposed, press } = await openMenu('本文\n', ' @', {
+        mentionCandidates: [
+          { id: '11111111-1111-4111-8111-111111111111', username: 'hanako' },
+          { id: '22222222-2222-4222-8222-222222222222', username: 'taro' },
+        ],
+      });
+      expect(await press('Tab')).toBe(true);
+      expect(selectedIndex()).toBe(1);
+      await press('Enter');
+      expect(exposed.getMarkdown()).toContain('<@22222222-2222-4222-8222-222222222222>');
+    });
   });
 
   it('同じ文書に結んだ 2 つのエディタで、片方の入力がもう片方に出る', async () => {

@@ -121,6 +121,22 @@ type MenuState<T> = {
   clientRect: (() => DOMRect | null) | null;
 };
 
+/** 選択を動かすキーなら移動の向き（1 = 次、-1 = 前）、違えば 0 */
+function menuStep(event: KeyboardEvent): 1 | -1 | 0 {
+  if (event.key === 'ArrowDown') return 1;
+  if (event.key === 'ArrowUp') return -1;
+  // 変換中の Tab は IME が変換候補の移動に使う。修飾キー付きの Tab はブラウザーや OS の操作
+  if (
+    event.key === 'Tab' &&
+    !event.isComposing &&
+    !event.ctrlKey &&
+    !event.metaKey &&
+    !event.altKey
+  )
+    return event.shiftKey ? -1 : 1;
+  return 0;
+}
+
 function suggestionMenu<T>(state: ShallowRef<MenuState<T> | null>, selected: Ref<number>) {
   return () => {
     let query: string | null = null;
@@ -155,9 +171,9 @@ function suggestionMenu<T>(state: ShallowRef<MenuState<T> | null>, selected: Ref
         const current = state.value;
         if (!current) return false;
         const count = current.items.length;
-        if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        const step = menuStep(event);
+        if (step !== 0) {
           if (count === 0) return true;
-          const step = event.key === 'ArrowDown' ? 1 : -1;
           selected.value = (selected.value + step + count) % count;
           return true;
         }
