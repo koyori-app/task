@@ -623,6 +623,7 @@ async fn delete_user_is_atomic() {
             updated_at: Set(chrono::Utc::now().into()),
             completed_at: Set(None),
             deleted_at: Set(None),
+            members_only: Set(false),
         }
         .insert(&app.state.db)
         .await
