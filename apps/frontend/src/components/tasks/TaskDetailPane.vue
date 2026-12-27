@@ -129,6 +129,11 @@ const {
   confirmDelete,
   saveFailures,
   dismissSaveFailure,
+  canManageVisibility,
+  visibilityPending,
+  visibilityError,
+  dismissVisibilityError,
+  setTaskVisibility,
 } = useTaskDetail({
   tenantDisplayId: () => props.tenantDisplayId,
   projectKey: () => props.projectKey,
@@ -167,9 +172,11 @@ const {
   dismissReplyError,
   clearUpdateError,
   clearDeleteError,
+  clearVisibilityError,
   submitComment,
   updateComment,
   deleteComment,
+  setCommentVisibility,
 } = useTaskComments({
   tenantId,
   projectId,
@@ -473,6 +480,24 @@ function onDeleteDialogCancel(event: Event) {
           />
         </template>
         <template #sidebar-actions>
+          <label
+            v-if="canManageVisibility"
+            class="flex items-center gap-1 text-xs text-muted-foreground"
+          >
+            <input
+              type="checkbox"
+              :checked="displayTask?.members_only ?? false"
+              :disabled="visibilityPending"
+              aria-label="このタスクをメンバーのみにする"
+              @change="setTaskVisibility(!(displayTask?.members_only ?? false))"
+            />
+            メンバーのみ
+          </label>
+          <span
+            v-else-if="displayTask?.members_only"
+            class="rounded border px-1 text-xs text-muted-foreground"
+            >メンバーのみ</span
+          >
           <TaskActivityFilter v-if="!activityThreadId" v-model="activityFilter" />
         </template>
         <template #sidebar>
@@ -512,6 +537,8 @@ function onDeleteDialogCancel(event: Event) {
             :on-dismiss-reply-error="dismissReplyError"
             :on-clear-update-error="clearUpdateError"
             :on-clear-delete-error="clearDeleteError"
+            :on-set-comment-visibility="setCommentVisibility"
+            :on-clear-visibility-error="clearVisibilityError"
           >
           </TaskComments>
         </template>
@@ -555,6 +582,13 @@ function onDeleteDialogCancel(event: Event) {
             :message="deleteError"
             dismiss-label="削除の失敗を閉じる"
             :on-dismiss="dismissDeleteError"
+          />
+          <Alert
+            v-if="visibilityError"
+            class="mx-4 lg:mx-6"
+            :message="visibilityError"
+            dismiss-label="表示制限の変更の失敗を閉じる"
+            :on-dismiss="dismissVisibilityError"
           />
           <Alert
             v-for="failure in saveFailures"

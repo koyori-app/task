@@ -66,7 +66,7 @@ pub async fn add_task_reaction(
     let target = ReactionTarget::Task(task_id);
     reactions::add(&state.db, task_id, target, auth.user_id, &emoji).await?;
     Ok(Json(
-        reactions::summary(&state.db, target, &emoji, auth.user_id).await?,
+        reactions::summary(&state.db, target, &emoji, Some(auth.user_id)).await?,
     ))
 }
 
@@ -103,7 +103,7 @@ pub async fn remove_task_reaction(
     let target = ReactionTarget::Task(task_id);
     reactions::remove(&state.db, target, auth.user_id, &emoji).await?;
     Ok(Json(
-        reactions::summary(&state.db, target, &emoji, auth.user_id).await?,
+        reactions::summary(&state.db, target, &emoji, Some(auth.user_id)).await?,
     ))
 }
 
@@ -176,7 +176,7 @@ pub async fn add_comment_reaction(
     let target = ReactionTarget::Comment(cid);
     reactions::add(&state.db, task_id, target, auth.user_id, &emoji).await?;
     Ok(Json(
-        reactions::summary(&state.db, target, &emoji, auth.user_id).await?,
+        reactions::summary(&state.db, target, &emoji, Some(auth.user_id)).await?,
     ))
 }
 
@@ -219,7 +219,7 @@ pub async fn remove_comment_reaction(
         return Ok(Json(ReactionSummary::empty(emoji)));
     }
     Ok(Json(
-        reactions::summary(&state.db, target, &emoji, auth.user_id).await?,
+        reactions::summary(&state.db, target, &emoji, Some(auth.user_id)).await?,
     ))
 }
 
