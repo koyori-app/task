@@ -293,6 +293,8 @@ function providerHint(provider: OAuthProvider): string {
 
 /** 「連携する」と再認証の後の再開が共に通る。 */
 async function onLink(provider: OAuthProvider, resumed = false) {
+  // 移るのを中断した前回の「連携へ進みます」を残さない
+  flash.value = null;
   const instanceUrl = provider.instance_url ?? undefined;
   // ログインに使える連携を足すには、直近の本人確認が要る。全画面で移る前に問い、要れば先に確かめる
   // （連携専用のプロバイダーは再認証の手段にならないので要らない）

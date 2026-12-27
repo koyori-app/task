@@ -1278,6 +1278,27 @@ describe('AuthMethodsSection の本人確認', () => {
     expect(assignSpy.mock.calls).toEqual([[selfHostedStart(INSTANCE_URL)]]);
   });
 
+  it('移るのを中断した後の押し直しに失敗すれば、前の進む通知を残さない', async () => {
+    const state: MockState = {
+      connections: [connection()],
+      providers: [instance(INSTANCE_URL, '社内 GitLab')],
+    };
+    stubFetch(state);
+    markSelfHostedResume();
+    // 移動が起きず、画面がそのまま残る（読み込みの中止・ブラウザーの「戻る」）
+    vi.spyOn(window.location, 'assign').mockImplementation(() => {});
+    const wrapper = mountSection(true);
+    await flushPromises();
+    expect(wrapper.text()).toContain('連携へ進みます');
+
+    state.reauth = { status: 500 };
+    clickBodyButton('連携する');
+    await flushPromises();
+
+    expect(wrapper.text()).toContain('本人確認の状態を確かめられませんでした。');
+    expect(wrapper.text()).not.toContain('連携へ進みます');
+  });
+
   it('再開で開いた本人確認を取り消せば、進む通知を出さず、押し直せる', async () => {
     const state: MockState = {
       connections: [connection()],
