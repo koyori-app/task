@@ -9,11 +9,12 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::error::{AppError, ServerError};
-use crate::extractors::AuthUser;
+use crate::extractors::{AuthUser, ReadCredentials};
 use crate::openapi::{BadInputErrors, CrudErrors, InvalidInputError};
 use entity::tasks;
 use payload::task_query::*;
 use payload::tasks::*;
+use service::access::ReadKind;
 use service::task_responses::{
     build_task_detail_response, build_task_detail_responses, build_task_response,
 };
@@ -50,15 +51,21 @@ pub(crate) async fn resolve_task(
 )]
 pub async fn list_tasks(
     State(state): State<AppState>,
-    auth: AuthUser,
+    credentials: ReadCredentials,
     Path((tenant_id, project_id)): Path<(Uuid, Uuid)>,
     Query(q): Query<ListTasksQuery>,
 ) -> Result<Response, AppError> {
-    auth.require_scope(entity::scopes::Scope::ReadTask)?;
-    auth.ensure_tenant_access(&state, tenant_id, Some(project_id))
+    let read = credentials
+        .authorize_read(
+            &state,
+            tenant_id,
+            project_id,
+            entity::scopes::Scope::ReadTask,
+            ReadKind::Standard,
+        )
         .await?;
 
-    match service::task_list::list_tasks(&state.db, project_id, auth.user_id, q).await? {
+    match service::task_list::list_tasks(&state.db, project_id, &read, q).await? {
         Ok(list) => Ok(Json(list).into_response()),
         Err(errors) => Ok((
             StatusCode::BAD_REQUEST,
@@ -170,15 +177,76 @@ pub async fn bulk_create_tasks(
 )]
 pub async fn get_task(
     State(state): State<AppState>,
-    auth: AuthUser,
+    credentials: ReadCredentials,
     Path((tenant_id, project_id, id)): Path<(Uuid, Uuid, String)>,
 ) -> Result<Json<TaskDetailResponse>, AppError> {
-    auth.require_scope(entity::scopes::Scope::ReadTask)?;
+    let read = credentials
+        .authorize_read(
+            &state,
+            tenant_id,
+            project_id,
+            entity::scopes::Scope::ReadTask,
+            ReadKind::Standard,
+        )
+        .await?;
+    let task = service::tasks::resolve_read_task(&state.db, &read, &id).await?;
+    let mut response = service::task_responses::build_task_detail_response_read(
+        &state.db,
+        project_id,
+        task.clone(),
+        &read,
+    )
+    .await?;
+    if let Some(user_id) = read.user_id() {
+        response.can_manage_visibility = Some(
+            service::tasks::can_manage_task_visibility(
+                &state.db, tenant_id, project_id, &task, user_id,
+            )
+            .await?,
+        );
+    }
+    Ok(Json(response))
+}
+
+#[axum::debug_handler]
+#[utoipa::path(
+    put,
+    path = "/{id}/visibility",
+    tag = "Tasks",
+    summary = "タスクの表示制限を切り替える",
+    description = "タスクの作成者かプロジェクトの Admin 以上が切り替えられる。メンバーのみにすると、公開読み取りのゲストには 404 になる。",
+    params(
+        ("tenant_id" = Uuid, Path, description = "テナントID"),
+        ("project_id" = Uuid, Path, description = "プロジェクトID"),
+        ("id" = String, Path, description = "タスクID"),
+    ),
+    request_body = Visibility,
+    responses(
+        (status = 200, description = "更新後の表示制限", body = Visibility),
+        CrudErrors,
+    )
+)]
+pub async fn set_task_visibility(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((tenant_id, project_id, id)): Path<(Uuid, Uuid, String)>,
+    Json(payload): Json<Visibility>,
+) -> Result<Json<Visibility>, AppError> {
+    auth.require_scope(entity::scopes::Scope::WriteTask)?;
     auth.ensure_tenant_access(&state, tenant_id, Some(project_id))
         .await?;
     let task = resolve_task(&state, tenant_id, project_id, &id).await?;
     Ok(Json(
-        build_task_detail_response(&state.db, project_id, task, auth.user_id).await?,
+        service::public_access::set_visibility(
+            &state.db,
+            auth.access_subject(),
+            tenant_id,
+            project_id,
+            task.id,
+            None,
+            payload,
+        )
+        .await?,
     ))
 }
 
@@ -221,9 +289,21 @@ pub async fn get_task_by_display_ids(
         find_task_by_display_ids(&state, &auth, &display_id, &project_key, &id)
             .await
             .map_err(hide_existence)?;
+    let mut detail =
+        build_task_detail_response(&state.db, project_id, task.clone(), auth.user_id).await?;
+    detail.can_manage_visibility = Some(
+        service::tasks::can_manage_task_visibility(
+            &state.db,
+            tenant_id,
+            project_id,
+            &task,
+            auth.user_id,
+        )
+        .await?,
+    );
     Ok(Json(TaskByDisplayIdsResponse {
         tenant_id,
-        task: build_task_detail_response(&state.db, project_id, task, auth.user_id).await?,
+        task: detail,
     }))
 }
 
@@ -410,13 +490,19 @@ pub async fn unarchive_task(
 )]
 pub async fn list_assignees(
     State(state): State<AppState>,
-    auth: AuthUser,
+    credentials: ReadCredentials,
     Path((tenant_id, project_id, id)): Path<(Uuid, Uuid, String)>,
 ) -> Result<Json<Vec<TaskAssigneeResponse>>, AppError> {
-    auth.require_scope(entity::scopes::Scope::ReadTask)?;
-    auth.ensure_tenant_access(&state, tenant_id, Some(project_id))
+    let read = credentials
+        .authorize_read(
+            &state,
+            tenant_id,
+            project_id,
+            entity::scopes::Scope::ReadTask,
+            ReadKind::Standard,
+        )
         .await?;
-    let task = resolve_task(&state, tenant_id, project_id, &id).await?;
+    let task = service::tasks::resolve_read_task(&state.db, &read, &id).await?;
     let assignees = service::task_assignees::list(&state.db, task.id).await?;
     Ok(Json(assignees.into_iter().map(Into::into).collect()))
 }
@@ -631,15 +717,21 @@ pub async fn reopen_assignee(
 )]
 pub async fn list_relations(
     State(state): State<AppState>,
-    auth: AuthUser,
+    credentials: ReadCredentials,
     Path((tenant_id, project_id, id)): Path<(Uuid, Uuid, String)>,
 ) -> Result<Json<TaskRelationsResponse>, AppError> {
-    auth.require_scope(entity::scopes::Scope::ReadTask)?;
-    auth.ensure_tenant_access(&state, tenant_id, Some(project_id))
+    let read = credentials
+        .authorize_read(
+            &state,
+            tenant_id,
+            project_id,
+            entity::scopes::Scope::ReadTask,
+            ReadKind::Standard,
+        )
         .await?;
-    let task = resolve_task(&state, tenant_id, project_id, &id).await?;
+    let task = service::tasks::resolve_read_task(&state.db, &read, &id).await?;
     Ok(Json(
-        service::task_relations::list(&state.db, project_id, &task).await?,
+        service::task_relations::list(&state.db, project_id, &task, &read).await?,
     ))
 }
 

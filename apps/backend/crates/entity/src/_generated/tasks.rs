@@ -40,6 +40,7 @@ pub struct Model {
     pub planned_start_on: Option<Date>,
     pub require_all_assignees_done: bool,
     pub task_type_id: Option<Uuid>,
+    pub members_only: bool,
     #[sea_orm(has_many)]
     pub forge_branch_links: HasMany<super::forge_branch_links::Entity>,
     #[sea_orm(has_many)]

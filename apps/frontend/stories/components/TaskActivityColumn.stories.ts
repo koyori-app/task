@@ -140,8 +140,10 @@ export const SubmitFailures: Story = {
 const operationFailure = {
   updating: false,
   deleting: false,
+  visibilityPending: false,
   updateError: null,
   deleteError: null,
+  visibilityError: null,
 };
 
 export const EditDeleteFailures: Story = {

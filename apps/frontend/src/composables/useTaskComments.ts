@@ -2,6 +2,7 @@ import { computed, type MaybeRefOrGetter, toValue } from 'vue';
 import { useQuery, useQueryClient } from '@tanstack/vue-query';
 
 import { fetchClient, apiClient, queryErrorStatus } from '@/lib/api-vue-query';
+import { collectPages } from '@/lib/cursor-pages';
 import type { components } from '@/generated/api';
 import { useMutationPendingFor } from '@/composables/useMutationPendingFor';
 import { useOperationStates } from '@/composables/useOperationStates';
@@ -12,6 +13,8 @@ export const LIST_COMMENTS_PATH =
   '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/comments' as const;
 const COMMENT_PATH =
   '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/comments/{cid}' as const;
+const COMMENT_VISIBILITY_PATH =
+  '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/comments/{cid}/visibility' as const;
 
 export type CommentThread = components['schemas']['CommentThread'];
 export type CommentReply = components['schemas']['CommentReply'];
@@ -51,12 +54,14 @@ export interface UseTaskCommentsParams {
   taskId: MaybeRefOrGetter<string>;
 }
 
-/** 1 つのコメントの編集・削除の処理中と失敗の文言 */
+/** 1 つのコメントの編集・削除・表示制限の変更の処理中と失敗の文言 */
 export type CommentOperation = {
   updating: boolean;
   deleting: boolean;
+  visibilityPending: boolean;
   updateError: string | null;
   deleteError: string | null;
+  visibilityError: string | null;
 };
 
 function deleteFailureMessage(error: unknown) {
@@ -90,8 +95,8 @@ export function useTaskComments(params: UseTaskCommentsParams) {
     return state?.status === 'failed' ? apiErrorMessage(state.error, summary) : null;
   }
 
-  /** 編集・削除の宛先。コメントごとに分ける */
-  function commentKey(kind: 'update' | 'delete', commentId: string) {
+  /** 編集・削除・表示制限の変更の宛先。コメントごとに分ける */
+  function commentKey(kind: 'update' | 'delete' | 'visibility', commentId: string) {
     const scope = forgeOperationScope(tenantId.value, projectId.value, taskId.value);
     return `${scope}comment/${kind}/${commentId}/`;
   }
@@ -116,18 +121,27 @@ export function useTaskComments(params: UseTaskCommentsParams) {
   const commentsQuery = useQuery({
     queryKey: commentsQueryKey,
     queryFn: async ({ signal }) => {
-      const { data, error } = await fetchClient.GET(LIST_COMMENTS_PATH, {
-        params: {
-          path: {
-            tenant_id: tenantId.value!,
-            project_id: projectId.value!,
-            id: taskId.value,
+      const pages = await collectPages(async (cursor) => {
+        const { data, error, response } = await fetchClient.GET(LIST_COMMENTS_PATH, {
+          params: {
+            path: {
+              tenant_id: tenantId.value!,
+              project_id: projectId.value!,
+              id: taskId.value,
+            },
+            query: cursor ? { cursor } : {},
           },
-        },
-        signal,
-      });
-      if (error) throw error;
-      return data;
+          signal,
+        });
+        if (error) throw error;
+        return { data: data!, response };
+      }, signal);
+      const comments = pages.flatMap((page) => page.comments);
+      const mentions: Record<string, MentionedUser> = {};
+      for (const page of pages) {
+        for (const [id, user] of Object.entries(page.mentions ?? {})) mentions[id] = user;
+      }
+      return { comments, mentions };
     },
     enabled: computed(() => !!tenantId.value && !!projectId.value && !!taskId.value),
   });
@@ -142,6 +156,9 @@ export function useTaskComments(params: UseTaskCommentsParams) {
     networkMode: 'always',
   });
   const deleteCommentMutation = apiClient.useMutation('delete', COMMENT_PATH, {
+    networkMode: 'always',
+  });
+  const setCommentVisibilityMutation = apiClient.useMutation('put', COMMENT_VISIBILITY_PATH, {
     networkMode: 'always',
   });
 
@@ -174,7 +191,7 @@ export function useTaskComments(params: UseTaskCommentsParams) {
   }
 
   /**
-   * 編集・削除の処理中と失敗（コメントの ID → 状態）。何も無いコメントは入れない。
+   * 編集・削除・表示制限の変更の処理中と失敗（コメントの ID → 状態）。何も無いコメントは入れない。
    * 一覧に無いコメントの分は出さない。失敗は、利用者が閉じるかやり直すまで残す
    */
   const commentOperations = computed(() => {
@@ -186,15 +203,21 @@ export function useTaskComments(params: UseTaskCommentsParams) {
     for (const id of ids) {
       const update = operations.state(commentKey('update', id));
       const remove = operations.state(commentKey('delete', id));
-      if (!update && !remove) continue;
+      const visibility = operations.state(commentKey('visibility', id));
+      if (!update && !remove && !visibility) continue;
       found[id] = {
         updating: update?.status === 'pending',
         deleting: remove?.status === 'pending',
+        visibilityPending: visibility?.status === 'pending',
         updateError:
           update?.status === 'failed'
             ? apiErrorMessage(update.error, 'コメントを更新できませんでした')
             : null,
         deleteError: remove?.status === 'failed' ? deleteFailureMessage(remove.error) : null,
+        visibilityError:
+          visibility?.status === 'failed'
+            ? apiErrorMessage(visibility.error, '表示制限を変更できませんでした')
+            : null,
       };
     }
     return found;
@@ -210,11 +233,20 @@ export function useTaskComments(params: UseTaskCommentsParams) {
     operations.dismiss(commentKey('delete', commentId));
   }
 
+  /** 閉じるボタンで、そのコメントの表示制限の変更の失敗表示を消す */
+  function clearVisibilityError(commentId: string) {
+    operations.dismiss(commentKey('visibility', commentId));
+  }
+
   /**
    * 投稿。parentCommentId を渡すとそのスレッドへの返信になる。
    * 成功で true（呼び出し側が下書きを消してよい）、失敗で false（下書きを残す）。
    */
-  async function submitComment(body: string, parentCommentId?: string | null): Promise<boolean> {
+  async function submitComment(
+    body: string,
+    parentCommentId?: string | null,
+    membersOnly?: boolean,
+  ): Promise<boolean> {
     if (!tenantId.value || !projectId.value || !taskId.value) return false;
     // ペイン切替などで unmount しても完走した結果を対象タスクのキャッシュへ書けるよう、
     // query key は開始時点で固定する（useTaskDetail.mutateTask と同じ理由）
@@ -223,7 +255,11 @@ export function useTaskComments(params: UseTaskCommentsParams) {
     await operations.run(submitKey(parentCommentId), async () => {
       await createCommentMutation.mutateAsync({
         params: { path: taskPathParams() },
-        body: { body, parent_comment_id: parentCommentId ?? null },
+        body: {
+          body,
+          parent_comment_id: parentCommentId ?? null,
+          members_only: membersOnly ?? false,
+        },
       });
       posted = true;
       // 作成レスポンス（TaskCommentResponse）は一覧のスレッド形と型が違い
@@ -266,6 +302,26 @@ export function useTaskComments(params: UseTaskCommentsParams) {
     return updated;
   }
 
+  /**
+   * コメントの表示制限を切り替える。成功で true、失敗と、同じコメントの応答待ちで false。
+   * 失敗は宛先ごとに残るので、応答までに別のタスクへ移っても、戻ればそのコメントに出る
+   */
+  async function setCommentVisibility(commentId: string, membersOnly: boolean): Promise<boolean> {
+    if (!tenantId.value || !projectId.value || !taskId.value) return false;
+    const queryKey = commentsQueryKey.value;
+    const path = { ...taskPathParams(), cid: commentId };
+    let changed = false;
+    await operations.run(commentKey('visibility', commentId), async () => {
+      await setCommentVisibilityMutation.mutateAsync({
+        params: { path },
+        body: { members_only: membersOnly },
+      });
+      changed = true;
+      await invalidateAfterCommentMutation(queryKey);
+    });
+    return changed;
+  }
+
   /** 削除。成功で true、失敗と、同じコメントの応答待ちで false。 */
   async function deleteComment(commentId: string): Promise<boolean> {
     if (!tenantId.value || !projectId.value || !taskId.value) return false;
@@ -300,8 +356,10 @@ export function useTaskComments(params: UseTaskCommentsParams) {
     dismissReplyError,
     clearUpdateError,
     clearDeleteError,
+    clearVisibilityError,
     submitComment,
     updateComment,
     deleteComment,
+    setCommentVisibility,
   };
 }

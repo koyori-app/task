@@ -18,7 +18,12 @@ pub fn mask_mentions(column: &str) -> String {
 pub fn ilike_pattern(text: &str) -> String {
     format!("%{}%", common::db::escape_like(text))
 }
-pub fn text_condition(text: &ResolvedText, scope: SearchScope) -> Condition {
+pub fn text_condition(text: &ResolvedText, scope: SearchScope, public: bool) -> Condition {
+    let comment_visible = if public {
+        " AND c.members_only = false AND (c.parent_comment_id IS NULL OR EXISTS (SELECT 1 FROM task_comments p WHERE p.id = c.parent_comment_id AND p.members_only = false))"
+    } else {
+        ""
+    };
     let mut any = Condition::any();
     let pattern = ilike_pattern(&text.text);
     // 印の置き換えに使う U+0001 を含む語は、説明とコメントでは印の位置にしか当たらないので当てない
@@ -36,7 +41,7 @@ pub fn text_condition(text: &ResolvedText, scope: SearchScope) -> Condition {
         (
             scope.comment && masked,
             format!(
-                "EXISTS (SELECT 1 FROM task_comments c WHERE c.task_id = tasks.id AND c.deleted_at IS NULL AND {} ILIKE $1 ESCAPE '\\')",
+                "EXISTS (SELECT 1 FROM task_comments c WHERE c.task_id = tasks.id AND c.deleted_at IS NULL{comment_visible} AND {} ILIKE $1 ESCAPE '\\')",
                 mask_mentions("c.body")
             ),
         ),
@@ -54,15 +59,20 @@ pub fn text_condition(text: &ResolvedText, scope: SearchScope) -> Condition {
             ));
         }
         if scope.comment {
-            any = any.add(Expr::cust_with_values("EXISTS (SELECT 1 FROM task_comments c WHERE c.task_id = tasks.id AND c.deleted_at IS NULL AND c.body LIKE $1)", [pattern]));
+            any = any.add(Expr::cust_with_values(format!("EXISTS (SELECT 1 FROM task_comments c WHERE c.task_id = tasks.id AND c.deleted_at IS NULL{comment_visible} AND c.body LIKE $1)"), [pattern]));
         }
     }
     any
 }
-pub fn condition(resolved: &ResolvedTaskQuery, timezone: &str) -> Condition {
+pub fn condition(resolved: &ResolvedTaskQuery, timezone: &str, public: bool) -> Condition {
     let mut all = Condition::all();
+    let visible_blocker = if public {
+        " AND o.members_only = false"
+    } else {
+        ""
+    };
     for t in &resolved.texts {
-        let term = text_condition(t, resolved.scope);
+        let term = text_condition(t, resolved.scope, public);
         all = all.add(if t.negated { term.not() } else { term });
     }
     for f in &resolved.filters {
@@ -95,7 +105,13 @@ pub fn condition(resolved: &ResolvedTaskQuery, timezone: &str) -> Condition {
                     "NOT EXISTS (SELECT 1 FROM task_labels l WHERE l.task_id = tasks.id)",
                 )),
                 FilterValue::Subtask => {
-                    Condition::all().add(tasks::Column::ParentTaskId.is_not_null())
+                    if public {
+                        Condition::all().add(Expr::cust(
+                            "tasks.parent_task_id IS NOT NULL AND EXISTS (SELECT 1 FROM tasks p WHERE p.id = tasks.parent_task_id AND p.project_id = tasks.project_id AND p.deleted_at IS NULL AND p.members_only = false)",
+                        ))
+                    } else {
+                        Condition::all().add(tasks::Column::ParentTaskId.is_not_null())
+                    }
                 }
                 FilterValue::Due(values) => {
                     let due = crate::deadline_filter::due_date_sql("tasks");
@@ -112,7 +128,7 @@ pub fn condition(resolved: &ResolvedTaskQuery, timezone: &str) -> Condition {
                 }
                 // 自分も相手も未完了・未削除・非アーカイブで、相手が同じプロジェクトのときだけ数える。
                 // task_responses の blockers / blocking_count と同じ定義。否定は NOT EXISTS になる。
-                FilterValue::Blocked => Condition::all().add(Expr::cust(
+                FilterValue::Blocked => Condition::all().add(Expr::cust(format!(
                     "EXISTS (SELECT 1 FROM task_relations r \
                      JOIN project_statuses ts ON ts.id = tasks.status_id \
                      JOIN tasks o ON o.id = r.blocker_task_id \
@@ -120,9 +136,9 @@ pub fn condition(resolved: &ResolvedTaskQuery, timezone: &str) -> Condition {
                      WHERE r.blocked_task_id = tasks.id AND ts.category <> 'done' \
                      AND tasks.is_archived = false AND tasks.deleted_at IS NULL \
                      AND o.project_id = tasks.project_id AND o.deleted_at IS NULL \
-                     AND o.is_archived = false AND os.category <> 'done')",
-                )),
-                FilterValue::Blocking => Condition::all().add(Expr::cust(
+                     AND o.is_archived = false AND os.category <> 'done'{visible_blocker})"
+                ))),
+                FilterValue::Blocking => Condition::all().add(Expr::cust(format!(
                     "EXISTS (SELECT 1 FROM task_relations r \
                      JOIN project_statuses ts ON ts.id = tasks.status_id \
                      JOIN tasks o ON o.id = r.blocked_task_id \
@@ -130,8 +146,8 @@ pub fn condition(resolved: &ResolvedTaskQuery, timezone: &str) -> Condition {
                      WHERE r.blocker_task_id = tasks.id AND ts.category <> 'done' \
                      AND tasks.is_archived = false AND tasks.deleted_at IS NULL \
                      AND o.project_id = tasks.project_id AND o.deleted_at IS NULL \
-                     AND o.is_archived = false AND os.category <> 'done')",
-                )),
+                     AND o.is_archived = false AND os.category <> 'done'{visible_blocker})"
+                ))),
                 FilterValue::Names(_) => unreachable!("names are resolved first"),
             },
         };
