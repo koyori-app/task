@@ -34,7 +34,7 @@ import {
   Trash2,
 } from '@lucide/vue';
 import { Button } from '@koyori-app/ui-vue';
-import { type Editor, Extension, getMarkRange, type Range } from '@tiptap/core';
+import { type Editor, Extension, type Range } from '@tiptap/core';
 import { Collaboration } from '@tiptap/extension-collaboration';
 import { CollaborationCaret } from '@tiptap/extension-collaboration-caret';
 import DragHandle from '@tiptap/extension-drag-handle-vue-3';
@@ -86,6 +86,7 @@ import {
   applyEmbedChoice,
   EMBED_CHOICES,
   EmbedPaste,
+  embedPasteKey,
   type EmbedChoice,
   type EmbedPasteState,
 } from '@/lib/documents/editor/embed-paste';
@@ -191,25 +192,7 @@ function suggestionMenu<T>(state: ShallowRef<MenuState<T> | null>, selected: Ref
   };
 }
 
-/** pos の文字が、URL をそのまま文字にしたリンクの、URL の部分にあるか */
-function isInUrlText(state: EditorState, pos: number): boolean {
-  const type = state.schema.marks.link!;
-  const $pos = state.doc.resolve(pos);
-  const mark = type.isInSet($pos.nodeAfter?.marks ?? []);
-  const link = mark && getMarkRange($pos, type, mark.attrs);
-  if (!link) return false;
-  const urls = [String(mark.attrs.href)];
-  try {
-    urls.push(decodeURIComponent(urls[0]!));
-  } catch {
-    // `%` の並びが壊れた URL は、そのままの形だけで比べる
-  }
-  // リンクの直後に打った文字もリンクに入るので、pos までの文字が URL の先頭と同じかで見分ける
-  const text = state.doc.textBetween(link.from, pos + 1);
-  return urls.some((url) => url.startsWith(text) || url.replace(/^\w+:\/\//, '').startsWith(text));
-}
-
-// 変換中の日本語入力と、コードの中では開かない。貼った URL の中の `@` でも開かない
+// 変換中の日本語入力と、コードの中では開かない。URL を貼ったときのメニューが出ている間も開かない
 const allowSuggestion = ({
   editor: target,
   state,
@@ -221,7 +204,7 @@ const allowSuggestion = ({
 }) =>
   !target.view.composing &&
   !state.doc.resolve(range.from).parent.type.spec.code &&
-  !isInUrlText(state, range.from);
+  !embedPasteKey.getState(state);
 
 const slash = shallowRef<MenuState<SlashItem> | null>(null);
 const slashSelected = ref(0);
@@ -293,8 +276,10 @@ const MentionSuggestion = Extension.create({
 
 // 読み上げる文字。同名の候補へ移っても変わるように、位置を添える
 const menuSelection = computed(() => {
-  const menu = slash.value ?? mention.value;
-  const index = slash.value ? slashSelected.value : mentionSelected.value;
+  // `/(@` のように両方が開いているときは、候補がある側を読む
+  const [menu, index] = slash.value?.items.length
+    ? [slash.value, slashSelected.value]
+    : [mention.value, mentionSelected.value];
   const item = menu?.items[index];
   return menu && item ? `${item.label}（${index + 1} / ${menu.items.length}）` : '';
 });

@@ -198,9 +198,9 @@ describe('DocumentEditor', () => {
       expect(await press('Tab', { shiftKey: true })).toBe(false);
     });
 
-    /** 段落の末尾に埋め込める URL を貼り、貼り付けのメニューを開く */
-    async function pasteUrl(url: string) {
-      const mounted = mountEditor(docOf('本文\n'), { mentionCandidates });
+    /** 文書の先頭の段落の末尾に埋め込める URL を貼り、貼り付けのメニューを開く */
+    async function pasteUrl(url: string, markdown = '本文\n') {
+      const mounted = mountEditor(docOf(markdown), { mentionCandidates });
       await flushPromises();
       const { editor } = mounted;
       const { view } = editor();
@@ -208,42 +208,79 @@ describe('DocumentEditor', () => {
         files: [],
         getData: (type: string) => (type === 'text/plain' ? url : ''),
       };
-      editor().commands.setTextSelection(3);
+      editor().commands.setTextSelection(view.state.doc.child(0).nodeSize - 1);
       view.someProp('handlePaste', (handle) =>
         handle(view, { clipboardData } as unknown as ClipboardEvent, view.state.doc.slice(0, 0)),
       );
       await flushPromises();
+      const live = mounted.wrapper.get('[data-menu-selection]');
+      // 貼り付けのメニューだけが出て、URL の中の `@` の候補は出ない
       expect(options()).toHaveLength(2);
       expect(options()[1]!.textContent).toContain('リンクのまま');
-      return mounted;
+      expect(live.text()).toBe('');
+      /** 実際のキー操作と同じく、Shift を伴うキーは Shift の keydown から送る */
+      const press = async (key: string, shiftKey = false) => {
+        const send = (k: string) => {
+          const event = new KeyboardEvent('keydown', {
+            key: k,
+            shiftKey,
+            bubbles: true,
+            cancelable: true,
+          });
+          view.dom.dispatchEvent(event);
+          return event.defaultPrevented;
+        };
+        if (shiftKey) {
+          send('Shift');
+          await flushPromises();
+        }
+        const prevented = send(key);
+        await flushPromises();
+        return prevented;
+      };
+      const pasteMenuOpen = () =>
+        options().some((option) => option.textContent!.includes('リンクのまま'));
+      return { ...mounted, live, press, pasteMenuOpen };
     }
 
+    const MENTION_URL = 'https://www.figma.com/design/demo/Mockup-(@hana';
+
     it.each([
-      ['該当する候補が無い', '(@ana)', false],
-      ['該当する候補が無い', '(@ana)', true],
-      ['候補に当たる', '(@hana', false],
-      ['候補に当たる', '(@hana', true],
+      ['本文\n', false],
+      ['本文\n', true],
+      [`[資料](<${MENTION_URL}>)\n`, false],
+      [`[資料](<${MENTION_URL}>)\n`, true],
     ])(
-      '貼った URL の中の `@` が%s（%s）とき、候補を読み上げず Tab を素通しする（Shift: %s）',
-      async (_, tail, shiftKey) => {
-        const { wrapper, editor } = await pasteUrl(
-          `https://www.figma.com/design/demo/Mockup-${tail}`,
-        );
-        const live = wrapper.get('[data-menu-selection]');
-        expect(live.text()).toBe('');
-        const event = new KeyboardEvent('keydown', {
-          key: 'Tab',
-          shiftKey,
-          bubbles: true,
-          cancelable: true,
-        });
-        editor().view.dom.dispatchEvent(event);
-        await flushPromises();
-        expect(options()).toHaveLength(0);
-        expect(live.text()).toBe('');
-        expect(event.defaultPrevented).toBe(false);
+      '`@` を含む URL を貼った直後の Tab は、メニューを閉じて素通しする（%s Shift: %s）',
+      async (markdown, shiftKey) => {
+        const { editor, press, pasteMenuOpen } = await pasteUrl(MENTION_URL, markdown);
+        const before = editor().getJSON();
+        expect(await press('Tab', shiftKey)).toBe(false);
+        expect(pasteMenuOpen()).toBe(false);
+        // 閉じた後に出た候補も、この 1 打では動かない
+        expect(selectedIndex()).toBeLessThanOrEqual(0);
+        expect(editor().getJSON()).toEqual(before);
       },
     );
+
+    it('`@` を含む URL を貼った直後の Enter は埋め込みを入れる', async () => {
+      const { editor, press } = await pasteUrl(MENTION_URL);
+      expect(await press('Enter')).toBe(true);
+      expect(options()).toHaveLength(0);
+      const nodes = editor().getJSON().content!;
+      expect(nodes.find((node) => node.type === 'embed')?.attrs?.url).toBe(MENTION_URL);
+      expect(JSON.stringify(nodes)).not.toContain('"mention"');
+    });
+
+    it('`@` を含む URL を貼った直後の矢印は貼り付けのメニューを動かし、Esc はリンクのまま閉じる', async () => {
+      const { editor, live, press, pasteMenuOpen } = await pasteUrl(MENTION_URL);
+      expect(await press('ArrowDown')).toBe(true);
+      expect(selectedIndex()).toBe(1);
+      expect(live.text()).toBe('');
+      expect(await press('Escape')).toBe(true);
+      expect(pasteMenuOpen()).toBe(false);
+      expect(editor().getText()).toBe(`本文${MENTION_URL}`);
+    });
 
     it.each(['@', ' @', '（@'])('貼った URL の直後に打った `%s` では候補を開く', async (typed) => {
       const { wrapper, editor } = await pasteUrl('https://www.figma.com/design/demo/Mockup');
@@ -272,53 +309,26 @@ describe('DocumentEditor', () => {
       expect(options()).toHaveLength(mentionCandidates.length);
     });
 
-    it('URL でないリンクの文字の中の `@` では候補を開く', async () => {
-      const { editor } = mountEditor(docOf('[資料 @hana](https://example.com/@hana)\n'), {
-        mentionCandidates,
-      });
+    it.each([
+      ['[資料 @hana](https://example.com/@hana)', 'hanako（1 / 1）'],
+      ['[/h1](/help/editor)', '見出し 1（1 / 1）'],
+    ])('リンクの文字 %s の中でも候補を開く', async (markdown, label) => {
+      const { wrapper, editor } = mountEditor(docOf(`${markdown}\n`), { mentionCandidates });
       await flushPromises();
-      editor().commands.setTextSelection(9);
+      editor().commands.setTextSelection(editor().state.doc.child(0).nodeSize - 1);
       await flushPromises();
       expect(options()).toHaveLength(1);
+      expect(wrapper.get('[data-menu-selection]').text()).toBe(label);
     });
 
-    it.each(['https://example.com/a/(@hana', 'https://example.com/資料/（@hana'])(
-      '埋め込めない URL（%s）を貼ったとき、中の `@` では候補を開かず Tab を素通しする',
-      async (url) => {
-        const { wrapper, editor } = mountEditor(docOf('本文\n'), { mentionCandidates });
-        await flushPromises();
-        editor().commands.setTextSelection(3);
-        editor().view.pasteText(url, {
-          clipboardData: { getData: (type: string) => (type === 'text/plain' ? url : '') },
-        } as unknown as ClipboardEvent);
-        await flushPromises();
-        expect(editor().getAttributes('link').href).toBe(url);
-        expect(options()).toHaveLength(0);
-        expect(wrapper.get('[data-menu-selection]').text()).toBe('');
-        for (const shiftKey of [false, true]) {
-          const event = new KeyboardEvent('keydown', {
-            key: 'Tab',
-            shiftKey,
-            bubbles: true,
-            cancelable: true,
-          });
-          editor().view.dom.dispatchEvent(event);
-          expect(event.defaultPrevented).toBe(false);
-        }
-      },
-    );
-
-    it.each([
-      ['https://example.com/資料/（@hana', 'https://example.com/%E8%B3%87%E6%96%99/%EF%BC%88@hana'],
-      ['www.example.com/(@hana', 'http://www.example.com/%28@hana'],
-      ['https://example.com/%zz/(@hana', 'https://example.com/%zz/(@hana'],
-    ])('文字が %s、リンク先が %s でも、URL の中の `@` では候補を開かない', async (text, href) => {
-      const { editor } = mountEditor(docOf(`[${text}](<${href}>)\n`), { mentionCandidates });
-      await flushPromises();
-      editor().commands.setTextSelection(text.length + 1);
-      await flushPromises();
-      expect(editor().getAttributes('link').href).toBe(href);
-      expect(options()).toHaveLength(0);
+    it('`/` が 0 件で `@` に候補があるときは、`@` の候補を読み上げる', async () => {
+      const { wrapper, press } = await openMenu('', '/(@', { mentionCandidates });
+      const live = wrapper.get('[data-menu-selection]');
+      expect(live.text()).toBe('hanako（1 / 2）');
+      await press('Tab');
+      expect(live.text()).toBe('taro（2 / 2）');
+      await press('Tab', { shiftKey: true });
+      expect(live.text()).toBe('hanako（1 / 2）');
     });
 
     it('同名の候補へ移っても読み上げの文字が変わる', async () => {
