@@ -254,16 +254,71 @@ describe('DocumentEditor', () => {
       expect(wrapper.get('[data-menu-selection]').text()).toBe('hanako（1 / 2）');
     });
 
-    it('本文にあるリンクの後に空白を挟んで打った `@` では候補を開く', async () => {
-      const { editor } = mountEditor(docOf('[資料](https://example.com/a)\n'), {
+    it.each([
+      ['[資料](https://example.com/a)', ' @'],
+      ['[資料](https://example.com/a)', '（@'],
+      ['[資料](https://example.com/a)', '(@'],
+      ['https://example.com/a', '（@'],
+      ['https://example.com/a', '(@'],
+      ['https://example.com/(@hana', '（@'],
+      ['[@hanako](https://example.com/@hanako)', '（@'],
+    ])('本文にあるリンク %s の直後に打った `%s` では候補を開く', async (markdown, typed) => {
+      const { editor } = mountEditor(docOf(`${markdown}\n`), { mentionCandidates });
+      await flushPromises();
+      const { view } = editor();
+      editor().commands.setTextSelection(view.state.doc.child(0).nodeSize - 1);
+      for (const char of typed) view.dispatch(view.state.tr.insertText(char));
+      await flushPromises();
+      expect(options()).toHaveLength(mentionCandidates.length);
+    });
+
+    it('URL でないリンクの文字の中の `@` では候補を開く', async () => {
+      const { editor } = mountEditor(docOf('[資料 @hana](https://example.com/@hana)\n'), {
         mentionCandidates,
       });
       await flushPromises();
-      const { view } = editor();
-      editor().commands.setTextSelection(3);
-      for (const char of ' @') view.dispatch(view.state.tr.insertText(char));
+      editor().commands.setTextSelection(9);
       await flushPromises();
-      expect(options()).toHaveLength(mentionCandidates.length);
+      expect(options()).toHaveLength(1);
+    });
+
+    it.each(['https://example.com/a/(@hana', 'https://example.com/資料/（@hana'])(
+      '埋め込めない URL（%s）を貼ったとき、中の `@` では候補を開かず Tab を素通しする',
+      async (url) => {
+        const { wrapper, editor } = mountEditor(docOf('本文\n'), { mentionCandidates });
+        await flushPromises();
+        editor().commands.setTextSelection(3);
+        editor().view.pasteText(url, {
+          clipboardData: { getData: (type: string) => (type === 'text/plain' ? url : '') },
+        } as unknown as ClipboardEvent);
+        await flushPromises();
+        expect(editor().getAttributes('link').href).toBe(url);
+        expect(options()).toHaveLength(0);
+        expect(wrapper.get('[data-menu-selection]').text()).toBe('');
+        for (const shiftKey of [false, true]) {
+          const event = new KeyboardEvent('keydown', {
+            key: 'Tab',
+            shiftKey,
+            bubbles: true,
+            cancelable: true,
+          });
+          editor().view.dom.dispatchEvent(event);
+          expect(event.defaultPrevented).toBe(false);
+        }
+      },
+    );
+
+    it.each([
+      ['https://example.com/資料/（@hana', 'https://example.com/%E8%B3%87%E6%96%99/%EF%BC%88@hana'],
+      ['www.example.com/(@hana', 'http://www.example.com/%28@hana'],
+      ['https://example.com/%zz/(@hana', 'https://example.com/%zz/(@hana'],
+    ])('文字が %s、リンク先が %s でも、URL の中の `@` では候補を開かない', async (text, href) => {
+      const { editor } = mountEditor(docOf(`[${text}](<${href}>)\n`), { mentionCandidates });
+      await flushPromises();
+      editor().commands.setTextSelection(text.length + 1);
+      await flushPromises();
+      expect(editor().getAttributes('link').href).toBe(href);
+      expect(options()).toHaveLength(0);
     });
 
     it('同名の候補へ移っても読み上げの文字が変わる', async () => {

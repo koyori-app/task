@@ -34,7 +34,7 @@ import {
   Trash2,
 } from '@lucide/vue';
 import { Button } from '@koyori-app/ui-vue';
-import { type Editor, Extension, type Range } from '@tiptap/core';
+import { type Editor, Extension, getMarkRange, type Range } from '@tiptap/core';
 import { Collaboration } from '@tiptap/extension-collaboration';
 import { CollaborationCaret } from '@tiptap/extension-collaboration-caret';
 import DragHandle from '@tiptap/extension-drag-handle-vue-3';
@@ -191,7 +191,25 @@ function suggestionMenu<T>(state: ShallowRef<MenuState<T> | null>, selected: Ref
   };
 }
 
-// 変換中の日本語入力と、コードの中では開かない。リンクの中も、貼った URL の `@` で開かないように除く
+/** pos の文字が、URL をそのまま文字にしたリンクの、URL の部分にあるか */
+function isInUrlText(state: EditorState, pos: number): boolean {
+  const type = state.schema.marks.link!;
+  const $pos = state.doc.resolve(pos);
+  const mark = type.isInSet($pos.nodeAfter?.marks ?? []);
+  const link = mark && getMarkRange($pos, type, mark.attrs);
+  if (!link) return false;
+  const urls = [String(mark.attrs.href)];
+  try {
+    urls.push(decodeURIComponent(urls[0]!));
+  } catch {
+    // `%` の並びが壊れた URL は、そのままの形だけで比べる
+  }
+  // リンクの直後に打った文字もリンクに入るので、pos までの文字が URL の先頭と同じかで見分ける
+  const text = state.doc.textBetween(link.from, pos + 1);
+  return urls.some((url) => url.startsWith(text) || url.replace(/^\w+:\/\//, '').startsWith(text));
+}
+
+// 変換中の日本語入力と、コードの中では開かない。貼った URL の中の `@` でも開かない
 const allowSuggestion = ({
   editor: target,
   state,
@@ -203,7 +221,7 @@ const allowSuggestion = ({
 }) =>
   !target.view.composing &&
   !state.doc.resolve(range.from).parent.type.spec.code &&
-  !state.doc.rangeHasMark(range.from, range.from + 1, state.schema.marks.link!);
+  !isInUrlText(state, range.from);
 
 const slash = shallowRef<MenuState<SlashItem> | null>(null);
 const slashSelected = ref(0);
