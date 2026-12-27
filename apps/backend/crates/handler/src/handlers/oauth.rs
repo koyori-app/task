@@ -48,7 +48,7 @@ const OAUTH_PENDING_PROVIDER_KEY: &str = "oauth_pending_provider";
         ("provider" = String, Path, description = "github | gitlab | gitlab_selfhosted | forgejo | google | oidc"),
         ("redirect_after" = Option<String>, Query, description = "ログイン後のフロント相対パス"),
         ("error_redirect_after" = Option<String>, Query, description = "プロバイダーエラー時の戻り先（OAuth ボタンのあるページ）"),
-        ("instance_url" = Option<String>, Query, description = "GitLab self-hosted インスタンス URL"),
+        ("instance_url" = Option<String>, Query, description = "運用者が許した self-hosted の instance の URL（`/oauth/providers` の `instance_url`）"),
         ("reauth" = Option<bool>, Query, description = "true なら、ログイン済みの利用者が既に結んだ連携で本人確認する（パスキーの追加と削除の再認証）。連携は足さない。ログインできるプロバイダーに限る")
     ),
     responses(
@@ -464,16 +464,16 @@ async fn finish_oauth_reauth(
     Ok(Redirect::temporary(&frontend_redirect))
 }
 
-/// discovery で列挙する OAuth プロバイダー slug と、self-hosted インスタンス URL 入力の要否。
-const OAUTH_PROVIDER_SLUGS: [(&str, bool); 8] = [
-    ("github", false),
-    ("gitlab", false),
-    ("gitlab_selfhosted", true),
-    (FORGEJO_PROVIDER, true),
-    ("google", false),
-    ("oidc", false),
-    (GITHUB_APP_PROVIDER, false),
-    (DISCORD_PROVIDER, false),
+/// discovery で列挙する OAuth プロバイダー slug。
+const OAUTH_PROVIDER_SLUGS: [&str; 8] = [
+    "github",
+    "gitlab",
+    "gitlab_selfhosted",
+    FORGEJO_PROVIDER,
+    "google",
+    "oidc",
+    GITHUB_APP_PROVIDER,
+    DISCORD_PROVIDER,
 ];
 
 #[axum::debug_handler]
@@ -489,15 +489,28 @@ const OAUTH_PROVIDER_SLUGS: [(&str, bool); 8] = [
 pub async fn list_providers(State(state): State<AppState>) -> Json<OAuthProvidersResponse> {
     let settings = &state.oauth_settings;
     let providers = OAUTH_PROVIDER_SLUGS
-        .iter()
-        .filter(|(slug, _)| settings.is_provider_configured(slug))
-        .filter_map(|(slug, requires_instance_url)| {
-            Some(OAuthProviderItem {
-                provider: (*slug).to_string(),
-                connection_provider: settings.db_provider_key(slug)?,
-                requires_instance_url: *requires_instance_url,
-                sign_in: OAuthSettings::is_sign_in_provider(slug),
-            })
+        .into_iter()
+        .filter(|slug| settings.is_provider_configured(slug))
+        .filter_map(|slug| Some((slug, settings.db_provider_key(slug)?)))
+        .flat_map(|(slug, connection_provider)| {
+            let entries = if OAuthSettings::is_self_hosted_provider(slug) {
+                settings
+                    .self_hosted_instances(slug)
+                    .into_iter()
+                    .map(|(url, name)| (Some(url.to_string()), Some(name.to_string())))
+                    .collect()
+            } else {
+                vec![(None, None)]
+            };
+            entries
+                .into_iter()
+                .map(move |(instance_url, display_name)| OAuthProviderItem {
+                    provider: slug.to_string(),
+                    connection_provider: connection_provider.clone(),
+                    instance_url,
+                    display_name,
+                    sign_in: OAuthSettings::is_sign_in_provider(slug),
+                })
         })
         .collect();
 
@@ -550,7 +563,7 @@ pub async fn list_connections(
     summary = "OAuth 連携解除",
     params(
         ("provider" = String, Path, description = "プロバイダー slug または DB provider キー"),
-        ("instance_url" = Option<String>, Query, description = "GitLab self-hosted インスタンス URL")
+        ("instance_url" = Option<String>, Query, description = "運用者が許した self-hosted の instance の URL（`/oauth/providers` の `instance_url`）")
     ),
     responses(
         (status = 204, description = "連携を解除しました"),

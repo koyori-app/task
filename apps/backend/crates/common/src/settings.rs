@@ -35,6 +35,8 @@ pub struct GithubAppSettings {
 pub struct ForgejoInstanceSettings {
     /// 正規化したインスタンスの URL（[`canonical_instance_url`]）。パスを持てる
     pub url: String,
+    /// 画面に出す名前（`OAUTH_FORGEJO_INSTANCE_NAMES`。未設定なら [`default_instance_name`]）
+    pub name: String,
     /// このインスタンスに登録した OAuth2 アプリ
     pub client_id: String,
     pub client_secret: String,
@@ -47,6 +49,7 @@ impl std::fmt::Debug for ForgejoInstanceSettings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ForgejoInstanceSettings")
             .field("url", &self.url)
+            .field("name", &self.name)
             .field("client_id", &self.client_id)
             .finish_non_exhaustive()
     }
@@ -670,6 +673,30 @@ pub fn canonical_instance_url(raw: &str) -> Result<String, anyhow::Error> {
     Ok(format!("{scheme}://{host}{port}{path}"))
 }
 
+/// 表示名を設定していないインスタンスの名前。正規化した URL から scheme を除いたもの。
+pub fn default_instance_name(url: &str) -> String {
+    url.split_once("://")
+        .map_or(url, |(_, rest)| rest)
+        .to_string()
+}
+
+/// `names`（正規化した URL を鍵にした表示名）から `url` の名前を取り出す。無ければ既定の名前。
+/// 空の名前は設定の誤りとして返す。
+pub fn take_instance_name(
+    names: &mut HashMap<String, String>,
+    url: &str,
+    env_name: &str,
+) -> Result<String, anyhow::Error> {
+    let Some(name) = names.remove(url) else {
+        return Ok(default_instance_name(url));
+    };
+    let name = name.trim();
+    if name.is_empty() {
+        anyhow::bail!("{env_name}: name for {url} must not be empty");
+    }
+    Ok(name.to_string())
+}
+
 #[derive(Deserialize)]
 struct ClientCredentials {
     client_id: String,
@@ -678,7 +705,7 @@ struct ClientCredentials {
 
 /// URL をキーにした JSON の上書きを、`canonical` で正規化した URL のキーで読む。
 /// 資格情報を含みうるので、serde の誤り（入力の一部を含みうる）は出さない
-fn parse_instance_overrides<T: serde::de::DeserializeOwned>(
+pub fn parse_instance_overrides<T: serde::de::DeserializeOwned>(
     name: &str,
     raw: Option<&str>,
     canonical: fn(&str) -> Result<String, anyhow::Error>,
@@ -698,6 +725,7 @@ fn parse_instance_overrides<T: serde::de::DeserializeOwned>(
 #[derive(Default)]
 pub struct ForgejoEnv<'a> {
     pub instance_urls: Option<&'a str>,
+    pub instance_names: Option<&'a str>,
     pub client_id: Option<&'a str>,
     pub client_secret: Option<&'a str>,
     pub instance_credentials: Option<&'a str>,
@@ -711,6 +739,7 @@ pub struct ForgejoEnv<'a> {
 /// `FORGEJO_BOT_TOKEN`）を、URL ごとの JSON（`OAUTH_FORGEJO_INSTANCE_CREDENTIALS`、
 /// `FORGEJO_INSTANCE_BOT_TOKENS`）で上書きできる。どちらかが欠けたインスタンスや、
 /// 一覧に無いインスタンスの上書きは設定の誤りとして起動を止める。
+/// 表示名（`OAUTH_FORGEJO_INSTANCE_NAMES`）も URL ごとの JSON で、空の名前と一覧に無い URL は止める。
 pub fn parse_forgejo_instances(
     env: &ForgejoEnv<'_>,
 ) -> Result<Vec<ForgejoInstanceSettings>, anyhow::Error> {
@@ -722,6 +751,11 @@ pub fn parse_forgejo_instances(
     let mut bot_tokens: HashMap<String, String> = parse_instance_overrides(
         "FORGEJO_INSTANCE_BOT_TOKENS",
         env.instance_bot_tokens,
+        canonical_instance_url,
+    )?;
+    let mut names: HashMap<String, String> = parse_instance_overrides(
+        "OAUTH_FORGEJO_INSTANCE_NAMES",
+        env.instance_names,
         canonical_instance_url,
     )?;
     let shared_credentials = env.client_id.zip(env.client_secret);
@@ -757,8 +791,10 @@ pub fn parse_forgejo_instances(
                     "no bot token for Forgejo instance {url}: set FORGEJO_BOT_TOKEN or FORGEJO_INSTANCE_BOT_TOKENS"
                 )
             })?;
+        let name = take_instance_name(&mut names, &url, "OAUTH_FORGEJO_INSTANCE_NAMES")?;
         instances.push(ForgejoInstanceSettings {
             url,
+            name,
             client_id,
             client_secret,
             bot_token,
@@ -770,12 +806,18 @@ pub fn parse_forgejo_instances(
             "Forgejo instance {url} has credentials but is not in OAUTH_FORGEJO_INSTANCE_URLS"
         );
     }
+    if let Some(url) = names.keys().next() {
+        anyhow::bail!(
+            "OAUTH_FORGEJO_INSTANCE_NAMES lists {url}, which is not in OAUTH_FORGEJO_INSTANCE_URLS"
+        );
+    }
     Ok(instances)
 }
 
 /// 環境変数から Forgejo 連携の設定を読む。許可したインスタンスが無ければ `None`。
 fn load_forgejo_settings(settings: &Settings) -> Result<Option<ForgejoSettings>, anyhow::Error> {
     let instance_urls = env_var("OAUTH_FORGEJO_INSTANCE_URLS");
+    let instance_names = env_var("OAUTH_FORGEJO_INSTANCE_NAMES");
     let client_id = env_var("OAUTH_FORGEJO_CLIENT_ID");
     let client_secret = env_var("OAUTH_FORGEJO_CLIENT_SECRET");
     let instance_credentials = env_var("OAUTH_FORGEJO_INSTANCE_CREDENTIALS");
@@ -783,6 +825,7 @@ fn load_forgejo_settings(settings: &Settings) -> Result<Option<ForgejoSettings>,
     let instance_bot_tokens = env_var("FORGEJO_INSTANCE_BOT_TOKENS");
     let instances = parse_forgejo_instances(&ForgejoEnv {
         instance_urls: instance_urls.as_deref(),
+        instance_names: instance_names.as_deref(),
         client_id: client_id.as_deref(),
         client_secret: client_secret.as_deref(),
         instance_credentials: instance_credentials.as_deref(),
@@ -1096,6 +1139,44 @@ mod tests {
         let mut env = forgejo_env("https://a.example.com");
         env.instance_credentials = Some("not json");
         assert!(parse_forgejo_instances(&env).is_err());
+    }
+
+    #[test]
+    fn default_instance_name_drops_only_the_scheme() {
+        assert_eq!(
+            default_instance_name("https://example.org/git"),
+            "example.org/git"
+        );
+        assert_eq!(
+            default_instance_name("http://localhost:3000"),
+            "localhost:3000"
+        );
+    }
+
+    #[test]
+    fn forgejo_instances_take_names_or_fall_back_to_the_url() {
+        let mut env = forgejo_env("https://code.example.com,https://example.org/git");
+        env.instance_names = Some(r#"{"https://Code.example.com/": " Koyori Forgejo "}"#);
+        let instances = parse_forgejo_instances(&env).unwrap();
+        let names: Vec<&str> = instances.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["Koyori Forgejo", "example.org/git"]);
+    }
+
+    #[test]
+    fn forgejo_instances_reject_wrong_names() {
+        for names in [
+            r#"{"https://a.example.com": "  "}"#,
+            r#"{"https://c.example.com": "C"}"#,
+            "not json",
+        ] {
+            let mut env = forgejo_env("https://a.example.com");
+            env.instance_names = Some(names);
+            let err = parse_forgejo_instances(&env).unwrap_err().to_string();
+            assert!(
+                err.contains("OAUTH_FORGEJO_INSTANCE_NAMES"),
+                "{names}: {err}"
+            );
+        }
     }
 
     #[test]

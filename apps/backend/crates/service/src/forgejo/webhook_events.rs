@@ -489,6 +489,7 @@ mod tests {
     fn host_url_is_the_longest_allowed_prefix() {
         let instance = |url: &str| common::settings::ForgejoInstanceSettings {
             url: url.to_string(),
+            name: String::new(),
             client_id: String::new(),
             client_secret: String::new(),
             bot_token: String::new(),

@@ -1018,6 +1018,7 @@ impl TestApp {
             instances: vec![common::settings::ForgejoInstanceSettings {
                 url: common::settings::canonical_instance_url(instance_url)
                     .expect("forgejo instance url"),
+                name: "Test Forgejo".to_string(),
                 client_id: forgejo::FORGEJO_CLIENT_ID.to_string(),
                 client_secret: forgejo::FORGEJO_CLIENT_SECRET.to_string(),
                 bot_token: forgejo::FORGEJO_BOT_TOKEN.to_string(),
@@ -1045,6 +1046,7 @@ impl TestApp {
             instances: vec![common::settings::ForgejoInstanceSettings {
                 url: common::settings::canonical_instance_url(forgejo_url)
                     .expect("forgejo instance url"),
+                name: "Test Forgejo".to_string(),
                 client_id: forgejo::FORGEJO_CLIENT_ID.to_string(),
                 client_secret: forgejo::FORGEJO_CLIENT_SECRET.to_string(),
                 bot_token: forgejo::FORGEJO_BOT_TOKEN.to_string(),
@@ -1194,6 +1196,7 @@ impl TestApp {
                     client_id: TEST_OAUTH_CLIENT_ID.to_string(),
                     client_secret: TEST_OAUTH_CLIENT_SECRET.to_string(),
                 }),
+                None,
                 None,
             )
             .expect("selfhosted allowlist"),

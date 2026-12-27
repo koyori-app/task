@@ -360,6 +360,7 @@ mod tests {
         OAuthSettings {
             gitlab_selfhosted_instances: vec![super::super::settings::GitlabSelfHostedInstance {
                 url: url.to_string(),
+                name: url.to_string(),
                 credentials: ProviderConfig {
                     client_id: client_id.to_string(),
                     client_secret: format!("{client_id}-secret"),
