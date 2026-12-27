@@ -40,7 +40,7 @@ pub async fn run(
         // CLI だけで完結できるよう並び順（position 昇順）のまま出す
         ProjectsCommand::Statuses { project } => {
             let project = context.project(project)?;
-            let api = &context.connect().await?;
+            let api = &context.connect_read_project().await?;
             let project = resolve_project(api, &project).await?;
             let mut statuses = list_statuses(api, project.id).await?;
             statuses.sort_by_key(|status| status.position);
@@ -58,7 +58,7 @@ pub async fn run(
         // 名前の昇順に揃え、出力を安定させる
         ProjectsCommand::Labels { project } => {
             let project = context.project(project)?;
-            let api = &context.connect().await?;
+            let api = &context.connect_read_project().await?;
             let project = resolve_project(api, &project).await?;
             let mut labels = list_labels(api, project.id).await?;
             // `--label` の名前の照合は大文字小文字を区別しないので、並びも同じ基準にする
@@ -93,7 +93,7 @@ pub async fn run(
             }
         }
         ProjectsCommand::Show { key } => {
-            let api = &context.connect().await?;
+            let api = &context.connect_read_project().await?;
             print(&resolve_project(api, &key).await?, output)
         }
     }

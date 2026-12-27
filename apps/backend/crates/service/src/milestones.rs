@@ -51,6 +51,7 @@ pub async fn get_milestone<C: DbConn>(
     db: &C,
     project_id: ProjectId,
     id: Uuid,
+    read: &crate::access::ProjectRead,
 ) -> Result<MilestoneDetail, AppError> {
     let db = db.conn();
     let milestone = milestones::Entity::find_by_id(id)
@@ -69,8 +70,13 @@ SELECT count(*) AS total,
 FROM tasks t
 LEFT JOIN project_statuses s ON s.id = t.status_id AND s.project_id = $2
 WHERE t.milestone_id = $1 AND t.deleted_at IS NULL
+  AND ($3 = false OR t.members_only = false)
 "#,
-            [id.into(), Uuid::from(project_id).into()],
+            [
+                id.into(),
+                Uuid::from(project_id).into(),
+                read.is_public().into(),
+            ],
         ))
         .await?
         .ok_or(AppError::NotFound)?;

@@ -40,26 +40,28 @@ pub async fn run(context: &Context, args: InitArgs, output: OutputOptions) -> Re
     // 2. 接続。行き先（--api-url > TASK_API_URL > default_host）にトークンが無ければログインする
     let (api_url, config) = context.api_url()?;
     let token = match &api_url {
-        Some((url, source)) => config::resolve_token(
+        Some((url, source)) => match config::resolve_token(
             url,
             source,
             &|key| context.env_var(key),
             &config,
             &context.store().path(),
-        )
-        .map(Some)
-        // TASK_TOKEN を default_host へ送らない案内は、ログインに流さずにそのまま返す
-        .or_else(|err| match context.env_var("TASK_TOKEN") {
-            Some(value) if !value.trim().is_empty() => Err(err),
-            _ => Ok(None),
-        })?,
+        ) {
+            config::ResolvedToken::Token { token, source } => Some((token, source)),
+            config::ResolvedToken::Missing => None,
+            // TASK_TOKEN を default_host へ送らない案内は、ログインに流さずにそのまま返す
+            config::ResolvedToken::NotSendable(err) => match context.env_var("TASK_TOKEN") {
+                Some(value) if !value.trim().is_empty() => return Err(err),
+                _ => None,
+            },
+        },
         None => None,
     };
     let (api_url, token, identity) = match (api_url, token) {
         (Some((api_url, _)), Some((token, _))) => {
             let identity: PersonalTokenIdentityResponse = ApiClient::new(RuntimeConfig {
                 api_url: api_url.clone(),
-                token: token.clone(),
+                token: Some(token.clone()),
                 tenant: None,
             })?
             .get(&["v1", "personal_tokens", "me"], &[])
@@ -175,7 +177,7 @@ async fn connect_with_tenant(
     let config = context.store().load()?;
     let mut runtime = RuntimeConfig {
         api_url: api_url.to_string(),
-        token,
+        token: Some(token),
         tenant: context.tenant(api_url, &config)?,
     };
     let bound = identity.bound_tenant_ids();

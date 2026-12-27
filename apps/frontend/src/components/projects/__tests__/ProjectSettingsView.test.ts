@@ -116,6 +116,202 @@ async function openIconPanel() {
 }
 
 describe('ProjectSettingsView', () => {
+  describe('公開セクション', () => {
+    type Access = {
+      is_public: boolean;
+      public_attachments: boolean;
+      public_reviews: boolean;
+      allow_public_projects: boolean;
+    };
+    const baseAccess: Access = {
+      is_public: false,
+      public_attachments: false,
+      public_reviews: false,
+      allow_public_projects: false,
+    };
+
+    function stubPublicApi(
+      initial: Access,
+      options: { getStatus?: number; putFails?: boolean } = {},
+    ) {
+      const calls: { method: string; path: string; body?: unknown }[] = [];
+      let current = initial;
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const req = input instanceof Request ? input : new Request(input, init);
+          const url = new URL(req.url, 'http://localhost');
+          const path = url.pathname.replace(/^\/api/, '');
+          const method = req.method.toUpperCase();
+          const body = method === 'PUT' ? await req.clone().json() : undefined;
+          calls.push({ method, path, body });
+          if (path.endsWith('/public-access') && method === 'GET') {
+            const status = options.getStatus ?? 200;
+            return new Response(
+              JSON.stringify(status === 200 ? current : { message: 'forbidden' }),
+              { status, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          if (path.endsWith('/public-access') && method === 'PUT') {
+            if (options.putFails) {
+              return new Response(JSON.stringify({ message: 'failed' }), {
+                status: 500,
+                headers: { 'Content-Type': 'application/json' },
+              });
+            }
+            current = { ...current, ...(body as Partial<Access>) };
+            return new Response(JSON.stringify(current), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          return new Response(JSON.stringify({ message: 'not found' }), { status: 404 });
+        }),
+      );
+      return calls;
+    }
+
+    function switches() {
+      return [...document.body.querySelectorAll<HTMLButtonElement>('button[role="switch"]')];
+    }
+
+    it('権限があれば読み込み、切り替えを PUT して保存済みの値に従う', async () => {
+      const calls = stubPublicApi({ ...baseAccess, allow_public_projects: true });
+      mountView({ searchSection: 'public' });
+      await flushPromises();
+      await vi.waitFor(() => expect(switches()).toHaveLength(3));
+      expect(switches().map((s) => s.getAttribute('aria-label'))).toEqual([
+        '公開',
+        '添付も公開',
+        'レビューも公開',
+      ]);
+      expect(switches().every((s) => s.getAttribute('aria-checked') === 'false')).toBe(true);
+
+      switches()[0]!.click();
+      await flushPromises();
+      await vi.waitFor(() => expect(switches()[0]!.getAttribute('aria-checked')).toBe('true'));
+      const put = calls.find((c) => c.method === 'PUT');
+      expect(put?.body).toEqual({
+        is_public: true,
+        public_attachments: false,
+        public_reviews: false,
+      });
+    });
+
+    it('テナントが公開を許可していなければ注記を出す', async () => {
+      stubPublicApi({ ...baseAccess, is_public: true });
+      mountView({ searchSection: 'public' });
+      await flushPromises();
+      await vi.waitFor(() =>
+        expect(document.body.textContent).toContain(
+          '許可すると、この設定に従ってそのまま再公開されます',
+        ),
+      );
+    });
+
+    it('保存に失敗したら元の値を保ち、エラーを出す', async () => {
+      stubPublicApi({ ...baseAccess, allow_public_projects: true }, { putFails: true });
+      mountView({ searchSection: 'public' });
+      await flushPromises();
+      await vi.waitFor(() => expect(switches()).toHaveLength(3));
+      switches()[0]!.click();
+      await flushPromises();
+      await vi.waitFor(() => expect(document.body.textContent).toContain('保存できませんでした。'));
+      expect(switches()[0]!.getAttribute('aria-checked')).toBe('false');
+    });
+
+    it('読み込みが終わるまで公開タブを出さない', async () => {
+      let release!: () => void;
+      const pending = new Promise<void>((resolve) => (release = resolve));
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL) => {
+          const url = input instanceof Request ? input.url : input.toString();
+          if (new URL(url, 'http://localhost').pathname.endsWith('/public-access')) {
+            await pending;
+            return new Response(JSON.stringify({ ...baseAccess, allow_public_projects: true }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          return new Response(JSON.stringify({ message: 'not found' }), { status: 404 });
+        }),
+      );
+      mountView();
+      await flushPromises();
+      const hasPublicTab = () =>
+        [...document.body.querySelectorAll('nav[aria-label="設定セクション"] a')].some(
+          (b) => b.textContent?.trim() === '公開',
+        );
+      expect(hasPublicTab()).toBe(false);
+      release();
+      await vi.waitFor(() => expect(hasPublicTab()).toBe(true));
+    });
+
+    it('公開設定の取得に失敗して再試行しても公開の節に留まる', async () => {
+      let fail = true;
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL) => {
+          const url = input instanceof Request ? input.url : input.toString();
+          if (new URL(url, 'http://localhost').pathname.endsWith('/public-access')) {
+            if (fail) {
+              return new Response(JSON.stringify({ message: 'failed' }), {
+                status: 500,
+                headers: { 'Content-Type': 'application/json' },
+              });
+            }
+            return new Response(JSON.stringify({ ...baseAccess, allow_public_projects: true }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          return new Response(JSON.stringify({ message: 'not found' }), { status: 404 });
+        }),
+      );
+      mountView({ searchSection: 'public' });
+      await flushPromises();
+      await vi.waitFor(() =>
+        expect(document.body.textContent).toContain('公開設定を読み込めませんでした。'),
+      );
+      fail = false;
+      const retry = [...document.body.querySelectorAll('button')].find(
+        (b) => b.textContent?.trim() === '再試行',
+      )!;
+      retry.click();
+      await flushPromises();
+      await vi.waitFor(() => expect(switches()).toHaveLength(3));
+      expect(document.body.textContent).toContain('添付も公開');
+    });
+
+    it('403 のときは公開セクションを出さない', async () => {
+      stubPublicApi(baseAccess, { getStatus: 403 });
+      mountView({ searchSection: 'public' });
+      await flushPromises();
+      await vi.waitFor(() => expect(document.body.textContent).not.toContain('公開設定を読み込め'));
+      expect(
+        [...document.body.querySelectorAll('nav[aria-label="設定セクション"] a')].some(
+          (b) => b.textContent?.trim() === '公開',
+        ),
+      ).toBe(false);
+    });
+
+    it('個人プロジェクトでは公開セクションを出さない', async () => {
+      const calls = stubPublicApi(baseAccess);
+      mountView({
+        searchSection: 'public',
+        project: { ...sampleProject, is_personal: true, personal_owner_id: 'owner-1' },
+      });
+      await flushPromises();
+      expect(calls).toHaveLength(0);
+      expect(
+        [...document.body.querySelectorAll('nav[aria-label="設定セクション"] a')].some(
+          (b) => b.textContent?.trim() === '公開',
+        ),
+      ).toBe(false);
+    });
+  });
+
   beforeEach(() => {
     updateMutateAsync.mockReset();
     deleteMutateAsync.mockReset();
@@ -462,7 +658,17 @@ describe('ProjectSettingsView', () => {
       upload = vi.fn(async () =>
         Response.json({ ...sampleProject, icon_emoji: null, icon_url: uploadedUrl }),
       );
-      vi.stubGlobal('fetch', upload);
+      // 画面を開いたときの公開設定の読み取りは別の口へ返す（画像のアップロードだけを数える）
+      vi.stubGlobal(
+        'fetch',
+        vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+          const url = input instanceof Request ? input.url : input.toString();
+          if (new URL(url, 'http://localhost').pathname.endsWith('/public-access')) {
+            return Promise.resolve(Response.json({ message: 'forbidden' }, { status: 403 }));
+          }
+          return (upload as (...args: unknown[]) => Promise<Response>)(input, init);
+        }),
+      );
       vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:preview');
       vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
       updateMutateAsync.mockResolvedValue(sampleProject);

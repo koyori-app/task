@@ -84,6 +84,7 @@ pub async fn for_tasks<C: ConnectionTrait>(
     project_id: Uuid,
     resolved: &ResolvedTaskQuery,
     tasks: &[TaskResponse],
+    public: bool,
 ) -> Result<HashMap<Uuid, TaskSearchMatch>, AppError> {
     let terms: Vec<&str> = resolved
         .texts
@@ -114,7 +115,12 @@ pub async fn for_tasks<C: ConnectionTrait>(
                 predicates.push(format!("c.body LIKE ${}", values.len()));
             }
         }
-        task_comments::Model::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, format!("SELECT DISTINCT ON (c.task_id) c.* FROM task_comments c WHERE c.deleted_at IS NULL AND c.task_id IN ({ids}) AND ({}) ORDER BY c.task_id, c.created_at DESC, c.id DESC", predicates.join(" OR ")), values)).all(db).await?
+        let visibility = if public {
+            " AND c.members_only = false AND (c.parent_comment_id IS NULL OR EXISTS (SELECT 1 FROM task_comments p WHERE p.id = c.parent_comment_id AND p.members_only = false))"
+        } else {
+            ""
+        };
+        task_comments::Model::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, format!("SELECT DISTINCT ON (c.task_id) c.* FROM task_comments c WHERE c.deleted_at IS NULL{visibility} AND c.task_id IN ({ids}) AND ({}) ORDER BY c.task_id, c.created_at DESC, c.id DESC", predicates.join(" OR ")), values)).all(db).await?
     } else {
         Vec::new()
     };

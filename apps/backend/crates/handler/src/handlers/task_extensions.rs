@@ -2,7 +2,7 @@
 
 use crate::AppState;
 use crate::error::{AppError, ServerError};
-use crate::extractors::AuthUser;
+use crate::extractors::{AuthUser, ReadCredentials};
 use crate::handlers::tasks::resolve_task;
 use crate::openapi::{BadInputErrors, CrudErrors, InvalidInputError};
 use axum::{
@@ -12,6 +12,7 @@ use axum::{
 };
 use axum_valid::Valid;
 use payload::task_extensions::*;
+use service::access::ReadKind;
 use std::collections::HashSet;
 use uuid::Uuid;
 
@@ -35,22 +36,35 @@ const BULK_MAX_TASKS: usize = 100;
 )]
 pub async fn search_tasks(
     State(state): State<AppState>,
-    auth: AuthUser,
+    credentials: ReadCredentials,
     Path((tenant_id, project_id)): Path<(Uuid, Uuid)>,
     Query(q): Query<SearchTasksQuery>,
 ) -> Result<Json<SearchTasksResponse>, AppError> {
-    auth.require_scope(entity::scopes::Scope::ReadTask)?;
-    auth.ensure_tenant_access(&state, tenant_id, Some(project_id))
+    let read = credentials
+        .authorize_read(
+            &state,
+            tenant_id,
+            project_id,
+            entity::scopes::Scope::ReadTask,
+            ReadKind::Standard,
+        )
         .await?;
 
     let query = q.q.trim();
-    if query.is_empty() {
+    if query.is_empty() || q.q.chars().count() > 200 || q.offset > 10_000 {
         return Err(AppError::BadRequest);
     }
 
     Ok(Json(
-        service::task_search::search(&state.db, project_id, query, q.limit.min(100), q.offset)
-            .await?,
+        service::task_search::search(
+            &state.db,
+            project_id,
+            query,
+            q.limit.min(100),
+            q.offset,
+            &read,
+        )
+        .await?,
     ))
 }
 
@@ -203,14 +217,20 @@ pub async fn bulk_update_tasks(
 )]
 pub async fn list_task_views(
     State(state): State<AppState>,
-    auth: AuthUser,
+    credentials: ReadCredentials,
     Path((tenant_id, project_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<TaskViewListResponse>, AppError> {
-    auth.require_scope(entity::scopes::Scope::ReadTask)?;
-    auth.ensure_tenant_access(&state, tenant_id, Some(project_id))
+    let read = credentials
+        .authorize_read(
+            &state,
+            tenant_id,
+            project_id,
+            entity::scopes::Scope::ReadTask,
+            ReadKind::Standard,
+        )
         .await?;
 
-    let views = service::task_views::list(&state.db, project_id, auth.user_id).await?;
+    let views = service::task_views::list(&state.db, project_id, &read).await?;
 
     Ok(Json(TaskViewListResponse {
         views: views.into_iter().map(Into::into).collect(),
@@ -336,15 +356,22 @@ pub async fn delete_task_view(
 )]
 pub async fn list_task_attachments(
     State(state): State<AppState>,
-    auth: AuthUser,
+    credentials: ReadCredentials,
     Path((tenant_id, project_id, id)): Path<(Uuid, Uuid, String)>,
 ) -> Result<Json<TaskAttachmentListResponse>, AppError> {
-    auth.require_scope(entity::scopes::Scope::ReadTask)?;
-    auth.ensure_tenant_access(&state, tenant_id, Some(project_id))
+    let read = credentials
+        .authorize_read(
+            &state,
+            tenant_id,
+            project_id,
+            entity::scopes::Scope::ReadTask,
+            ReadKind::Attachments,
+        )
         .await?;
-    let task = resolve_task(&state, tenant_id, project_id, &id).await?;
+    let task = service::tasks::resolve_read_task(&state.db, &read, &id).await?;
 
-    let attachments = service::task_attachments::list_for_task(&state.db, task.id).await?;
+    let attachments =
+        service::task_attachments::list_public_for_task(&state.db, &read, task.id).await?;
 
     Ok(Json(TaskAttachmentListResponse { attachments }))
 }
