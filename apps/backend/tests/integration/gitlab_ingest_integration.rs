@@ -852,10 +852,24 @@ async fn a_merge_request_moves_the_task_only_while_the_author_is_a_developer() {
                 .set_body_json(json!({ "id": 1, "access_level": 20, "state": "active" })),
             false,
         ),
-        // 席の承認待ち。役は Maintainer でも実の権限が無い
+        // 有料版の答え。所属が active なら動かす
+        (
+            ResponseTemplate::new(200).set_body_json(
+                json!({ "id": 1, "access_level": 40, "state": "active", "membership_state": "active" }),
+            ),
+            true,
+        ),
+        // 席の承認待ち（アカウントは active、所属が awaiting）。役は Maintainer でも実の権限が無い
+        (
+            ResponseTemplate::new(200).set_body_json(
+                json!({ "id": 1, "access_level": 40, "state": "active", "membership_state": "awaiting" }),
+            ),
+            false,
+        ),
+        // アカウントが停止された
         (
             ResponseTemplate::new(200)
-                .set_body_json(json!({ "id": 1, "access_level": 40, "state": "awaiting" })),
+                .set_body_json(json!({ "id": 1, "access_level": 40, "state": "blocked" })),
             false,
         ),
         // member から外された

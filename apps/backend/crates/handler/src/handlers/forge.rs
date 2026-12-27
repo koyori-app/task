@@ -221,24 +221,14 @@ async fn author_can_write(
             .settings
             .require_gitlab()
             .map_err(|e| anyhow::anyhow!("gitlab settings are required: {e}"))?;
-        if let Some(author) = gitlab_author {
-            return service::gitlab::projects::merge_request_author_id_can_write(
-                gitlab,
-                &repo.host_url,
-                author.repo_id,
-                author.author_id,
-                i64::from(number),
-            )
-            .await;
-        }
-        let integration =
-            service::forge::integration::find_gitlab_for_project(&state.db, project_id)
-                .await?
-                .ok_or_else(|| anyhow::anyhow!("project {project_id} has no gitlab integration"))?;
-        return service::gitlab::projects::merge_request_author_can_write(
+        // GitLab の MR を取れたときだけ apply_pull_request に届き、そのときは必ず作者を持つ
+        let author = gitlab_author
+            .ok_or_else(|| anyhow::anyhow!("gitlab merge request author is required"))?;
+        return service::gitlab::projects::merge_request_author_id_can_write(
             gitlab,
             &repo.host_url,
-            integration.repo_id,
+            author.repo_id,
+            author.author_id,
             i64::from(number),
         )
         .await;

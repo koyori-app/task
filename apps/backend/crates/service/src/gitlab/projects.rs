@@ -128,15 +128,23 @@ pub async fn merge_request_author_id_can_write(
             #[derive(serde::Deserialize)]
             struct Member {
                 access_level: i64,
-                /// 席の承認待ち（`awaiting`）や停止（`blocked`）の人は、役が高くても実の権限が無い
+                /// 利用者のアカウントの状態。停止（`blocked`）などの人は、役が高くても実の権限が無い
                 #[serde(default)]
                 state: String,
+                /// 所属の状態（有料版だけが返す）。席の承認待ち（`awaiting`）の所属は実の権限が無い
+                #[serde(default)]
+                membership_state: Option<String>,
             }
             let member: Member = res
                 .json()
                 .await
                 .map_err(|e| unavailable(format!("decode gitlab member failed: {e}"), None))?;
-            Ok(member.state == "active" && member.access_level >= AccessLevel::DEVELOPER)
+            Ok(member.state == "active"
+                && member
+                    .membership_state
+                    .as_deref()
+                    .is_none_or(|s| s == "active")
+                && member.access_level >= AccessLevel::DEVELOPER)
         }
         401 | 403 => {
             tracing::warn!(
