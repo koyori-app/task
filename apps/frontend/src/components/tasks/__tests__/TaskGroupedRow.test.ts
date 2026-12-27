@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { enableAutoUnmount, mount } from '@vue/test-utils';
+import { Textarea } from '@koyori-app/ui-vue';
 
 import TaskGroupedRow from '@/components/tasks/TaskGroupedRow.vue';
 import { DEADLINE_ORDER_MESSAGE } from '@/lib/task-date';
@@ -570,7 +571,7 @@ describe('TaskGroupedRow のコメント欄', () => {
   it('上限を超えた下書きのまま閉じると、上限のエラーも消える', async () => {
     const wrapper = mountRow();
     await wrapper.get('button[aria-label="コメントを追加"]').trigger('click');
-    const input = wrapper.findComponent('[aria-label="コメント"]');
+    const input = wrapper.getComponent(Textarea);
     (input.props('onValueChange') as (v: string) => void)('あ'.repeat(65_537));
     await wrapper.vm.$nextTick();
     expect(wrapper.find('[role="alert"]').exists()).toBe(true);
