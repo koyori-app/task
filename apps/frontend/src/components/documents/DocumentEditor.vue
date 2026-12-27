@@ -173,7 +173,8 @@ function suggestionMenu<T>(state: ShallowRef<MenuState<T> | null>, selected: Ref
         const count = current.items.length;
         const step = menuStep(event);
         if (step !== 0) {
-          if (count === 0) return true;
+          // 選ぶ候補が無い間の Tab は、表のセルの移動やリストの字下げに渡す
+          if (count === 0) return event.key !== 'Tab';
           selected.value = (selected.value + step + count) % count;
           return true;
         }
@@ -750,6 +751,11 @@ defineExpose({ getMarkdown, focus, selectionText, scrollTo, setMarkdown });
     <DragHandle v-if="editor && !disabled" :editor="editor" class="doc-editor__drag-handle">
       <GripVertical class="size-4" aria-hidden="true" />
     </DragHandle>
+
+    <!-- フォーカスは本文に残るので、選んでいる候補を読み上げに伝える -->
+    <p class="sr-only" aria-live="polite" data-menu-selection>
+      {{ (slash?.items[slashSelected] ?? mention?.items[mentionSelected])?.label }}
+    </p>
 
     <DocumentSlashMenu
       v-if="slash"

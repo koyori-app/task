@@ -95,6 +95,10 @@ describe('DocumentEditor', () => {
 
   describe('候補のメニューの Tab', () => {
     const options = () => [...document.body.querySelectorAll('[role="option"]')];
+    const mentionCandidates: MentionCandidate[] = [
+      { id: '11111111-1111-4111-8111-111111111111', username: 'hanako' },
+      { id: '22222222-2222-4222-8222-222222222222', username: 'taro' },
+    ];
     const selectedIndex = () =>
       options().findIndex((option) => option.getAttribute('aria-selected') === 'true');
 
@@ -155,14 +159,77 @@ describe('DocumentEditor', () => {
       expect(editor().state.selection.toJSON()).toEqual(before.selection.toJSON());
     });
 
-    it('該当する候補が無い間の Tab は、フォーカスも文書も動かさない', async () => {
-      const { editor, press } = await openMenu('- a\n- b\n', ' /');
+    it.each(['/', '@'])(
+      '`%s` に該当する候補が無い間の Tab は、リストの字下げと表のセルの移動に渡す',
+      async (char) => {
+        const list = await openMenu('- a\n- b\n', ` ${char}`, { mentionCandidates });
+        list.editor().commands.insertContent('該当しない語');
+        await flushPromises();
+        expect(options()).toHaveLength(0);
+        const flat = list.editor().getJSON();
+        // 矢印は今までどおり握る
+        expect(await list.press('ArrowDown')).toBe(true);
+        expect(await list.press('Tab')).toBe(true);
+        expect(list.editor().getJSON().content![0]!.content).toHaveLength(1);
+        expect(await list.press('Tab', { shiftKey: true })).toBe(true);
+        expect(list.editor().getJSON()).toEqual(flat);
+        list.wrapper.unmount();
+
+        const table = await openMenu('| a | b |\n| - | - |\n| c | d |\n', ` ${char}`, {
+          mentionCandidates,
+        });
+        table.editor().commands.insertContent('該当しない語');
+        await flushPromises();
+        expect(options()).toHaveLength(0);
+        const cell = () => table.editor().state.selection.$from.parent.textContent;
+        expect(await table.press('Tab', { shiftKey: true })).toBe(true);
+        expect(cell()).toBe('c');
+        expect(await table.press('Tab')).toBe(true);
+        expect(cell()).toBe(`d ${char}該当しない語`);
+      },
+    );
+
+    it('段落で該当する候補が無い間の Tab は、ブラウザーに渡す', async () => {
+      const { editor, press } = await openMenu('本文\n', ' /');
       editor().commands.insertContent('該当しない語');
       await flushPromises();
       expect(options()).toHaveLength(0);
-      const before = editor().getJSON();
-      expect(await press('Tab')).toBe(true);
-      expect(editor().getJSON()).toEqual(before);
+      expect(await press('Tab')).toBe(false);
+      expect(await press('Tab', { shiftKey: true })).toBe(false);
+    });
+
+    it('貼った URL の中の `@` に該当する候補が無ければ、貼り付けのメニューの Tab を素通しする', async () => {
+      const { editor } = mountEditor(docOf('本文\n'), { mentionCandidates });
+      await flushPromises();
+      const { view } = editor();
+      const url = 'https://www.figma.com/design/demo/Mockup-(@ana)';
+      const clipboardData = {
+        files: [],
+        getData: (type: string) => (type === 'text/plain' ? url : ''),
+      };
+      editor().commands.setTextSelection(3);
+      view.someProp('handlePaste', (handle) =>
+        handle(view, { clipboardData } as unknown as ClipboardEvent, view.state.doc.slice(0, 0)),
+      );
+      await flushPromises();
+      expect(options().map((option) => option.textContent?.trim())).toContain('リンクのまま');
+      const event = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+      view.dom.dispatchEvent(event);
+      await flushPromises();
+      expect(options()).toHaveLength(0);
+      expect(event.defaultPrevented).toBe(false);
+    });
+
+    it('選んでいる候補の名前を読み上げに伝え、閉じると空にする', async () => {
+      const { wrapper, press } = await openMenu('本文\n', ' @', { mentionCandidates });
+      const live = wrapper.get('[data-menu-selection]');
+      expect(live.attributes('aria-live')).toBe('polite');
+      expect(live.text()).toBe('hanako');
+      await press('Tab');
+      expect(live.text()).toBe('taro');
+      await press('Escape');
+      expect(options()).toHaveLength(0);
+      expect(live.text()).toBe('');
     });
 
     it('変換中と修飾キー付きの Tab では動かない', async () => {
@@ -191,10 +258,7 @@ describe('DocumentEditor', () => {
 
     it('`@` の候補も Tab で動く', async () => {
       const { exposed, press } = await openMenu('本文\n', ' @', {
-        mentionCandidates: [
-          { id: '11111111-1111-4111-8111-111111111111', username: 'hanako' },
-          { id: '22222222-2222-4222-8222-222222222222', username: 'taro' },
-        ],
+        mentionCandidates,
       });
       expect(await press('Tab')).toBe(true);
       expect(selectedIndex()).toBe(1);
