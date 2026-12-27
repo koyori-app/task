@@ -34,7 +34,7 @@ import {
   Trash2,
 } from '@lucide/vue';
 import { Button } from '@koyori-app/ui-vue';
-import { type Editor, Extension, type Range } from '@tiptap/core';
+import { type Editor, Extension, getMarkRange, type Range } from '@tiptap/core';
 import { Collaboration } from '@tiptap/extension-collaboration';
 import { CollaborationCaret } from '@tiptap/extension-collaboration-caret';
 import DragHandle from '@tiptap/extension-drag-handle-vue-3';
@@ -192,7 +192,27 @@ function suggestionMenu<T>(state: ShallowRef<MenuState<T> | null>, selected: Ref
   };
 }
 
-// 変換中の日本語入力と、コードの中では開かない。URL を貼ったときのメニューが出ている間も開かない
+/** `pos` の字が、リンクの文字のうち URL そのものの部分（貼った URL など）にあるか */
+function insideBareUrl(state: EditorState, pos: number) {
+  const type = state.schema.marks.link;
+  if (!type) return false;
+  const $pos = state.doc.resolve(pos);
+  const mark = $pos.parent.childAfter($pos.parentOffset).node?.marks.find((m) => m.type === type);
+  const href = mark?.attrs.href as string | undefined;
+  if (!mark || !href) return false;
+  const range = getMarkRange($pos, type, mark.attrs);
+  if (!range) return false;
+  // 同じ URL の隣り合うリンクは 1 つにまとまるので（`[資料](url)` の直後に url を貼るなど）、文字の中を探す
+  const text = state.doc.textBetween(range.from, range.to);
+  const offset = pos - range.from;
+  for (let at = text.indexOf(href); at >= 0; at = text.indexOf(href, at + 1)) {
+    if (at <= offset && offset < at + href.length) return true;
+  }
+  return false;
+}
+
+// 変換中の日本語入力と、コードの中では開かない。URL を貼ったときのメニューが出ている間も開かない。
+// 文字が URL そのもののリンクの中の `@` や `/` は URL の一部なので、メニューを閉じた後も開かない
 const allowSuggestion = ({
   editor: target,
   state,
@@ -204,7 +224,8 @@ const allowSuggestion = ({
 }) =>
   !target.view.composing &&
   !state.doc.resolve(range.from).parent.type.spec.code &&
-  !embedPasteKey.getState(state);
+  !embedPasteKey.getState(state) &&
+  !insideBareUrl(state, range.from);
 
 const slash = shallowRef<MenuState<SlashItem> | null>(null);
 const slashSelected = ref(0);

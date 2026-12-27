@@ -257,8 +257,8 @@ describe('DocumentEditor', () => {
         const before = editor().getJSON();
         expect(await press('Tab', shiftKey)).toBe(false);
         expect(pasteMenuOpen()).toBe(false);
-        // 閉じた後に出た候補も、この 1 打では動かない
-        expect(selectedIndex()).toBeLessThanOrEqual(0);
+        // 閉じた後も、貼った URL の中の `@` から候補は開かない
+        expect(options()).toHaveLength(0);
         expect(editor().getJSON()).toEqual(before);
       },
     );
@@ -280,6 +280,17 @@ describe('DocumentEditor', () => {
       expect(await press('Escape')).toBe(true);
       expect(pasteMenuOpen()).toBe(false);
       expect(editor().getText()).toBe(`本文${MENTION_URL}`);
+    });
+
+    it('`@` を含む URL を貼って Esc で閉じた後の Enter は、URL を壊さず改行する', async () => {
+      const { editor, press } = await pasteUrl(MENTION_URL);
+      expect(await press('Escape')).toBe(true);
+      expect(options()).toHaveLength(0);
+      await press('Enter');
+      expect(options()).toHaveLength(0);
+      const json = JSON.stringify(editor().getJSON());
+      expect(json).not.toContain('"mention"');
+      expect(editor().state.doc.child(0).textContent).toBe(`本文${MENTION_URL}`);
     });
 
     it.each(['@', ' @', '（@'])('貼った URL の直後に打った `%s` では候補を開く', async (typed) => {
