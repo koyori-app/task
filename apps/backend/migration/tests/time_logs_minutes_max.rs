@@ -1,4 +1,4 @@
-//! m20261225020000_time_logs_minutes_max。`time_logs.logged_minutes` の CHECK に 1440 分の上限を足す。
+//! m20261227020000_time_logs_minutes_max。`time_logs.logged_minutes` の CHECK に 1440 分の上限を足す。
 mod support;
 
 use migration::Migrator;
@@ -6,7 +6,7 @@ use sea_orm_migration::prelude::*;
 use sea_orm_migration::sea_orm::{ConnectionTrait, DatabaseConnection};
 use support::{position, rows, scratch_db, steps_down_to};
 
-const TARGET: &str = "m20261225020000_time_logs_minutes_max";
+const TARGET: &str = "m20261227020000_time_logs_minutes_max";
 
 fn id(n: u32) -> String {
     format!("00000000-0000-0000-0000-{n:012}")

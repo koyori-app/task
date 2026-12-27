@@ -313,7 +313,7 @@ UNION ALL SELECT 'drive_folder_shares.permission', permission FROM drive_folder_
 
 ## 工数の分数に上限を足す版への上げ方
 
-TASK-860 の `m20261225020000_time_logs_minutes_max` は、`time_logs.logged_minutes` の CHECK（`time_logs_logged_minutes_check`）を作り直し、`0 < logged_minutes <= 1440` にする。1440 分は 1 日ぶんで、API の上限（`MAX_LOGGED_MINUTES`）と同じ値である。既存の行は書き換えない。
+TASK-860 の `m20261227020000_time_logs_minutes_max` は、`time_logs.logged_minutes` の CHECK（`time_logs_logged_minutes_check`）を作り直し、`0 < logged_minutes <= 1440` にする。1440 分は 1 日ぶんで、API の上限（`MAX_LOGGED_MINUTES`）と同じ値である。既存の行は書き換えない。
 
 - 1440 分を超える行があると、`up` は何も変えずにエラーで止まる。エラーは件数・最大値・超えた行の id（分数の多い順に 20 件まで）を出す。1 件の工数は 1 日の作業を表すので、正しい分数は移行では決められない。次のどれかで直してから `up` を流し直す
   - 正しい分数が分かるなら、その値へ直す: `UPDATE time_logs SET logged_minutes = <分> WHERE id = '…';`
