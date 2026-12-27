@@ -7,6 +7,7 @@ export const WEBHOOK_EVENTS = [
   { value: 'comment.created', label: 'コメントの投稿' },
   { value: 'review.round_created', label: 'レビューラウンドの起票' },
   { value: 'review.finding_changed', label: 'レビュー指摘の状態変更' },
+  { value: 'review.ready_for_recheck', label: 'レビュー指摘の対応完了（再レビュー待ち）' },
 ] as const;
 
 /** 送信先の形式。外部サービス向けは連携セクションと同じくロゴで示す */

@@ -17,8 +17,9 @@ use payload::{
 };
 use sea_orm::prelude::Uuid;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
+    ActiveModelTrait, ActiveValue::NotSet, ActiveValue::Set, ColumnTrait, ConnectionTrait,
+    DatabaseConnection, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
+    TransactionTrait,
 };
 
 /// BOT の PAT の期限の上限（発行から 365 日）に足す猶予。画面は端末の時計から「1 年」を作るので、
@@ -175,6 +176,8 @@ pub async fn create_bot(
         sessions_revoked_at: Set(None),
         totp_enabled: Set(false),
         developer_mode: Set(false),
+        review_auto_approve: NotSet,
+        review_auto_request_changes: NotSet,
         bio: Set(None),
         avatar_url: Set(None),
         avatar_storage_key: Set(None),

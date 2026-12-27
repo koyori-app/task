@@ -68,11 +68,19 @@ let fetchSpy: ReturnType<typeof fn> | null = null;
 
 /** Webhook 一覧・作成・更新・配信履歴・再送をインメモリで応答する fetch モック */
 function mockFetch(
-  overrides: { empty?: boolean; listStatus?: number; updateStatus?: number } = {},
+  overrides: {
+    empty?: boolean;
+    listStatus?: number;
+    updateStatus?: number;
+    readyForRecheck?: boolean;
+  } = {},
 ) {
   return () => {
     const original = globalThis.fetch;
-    let webhooks = overrides.empty ? [] : [{ ...activeHook }, { ...stoppedHook }];
+    const second = overrides.readyForRecheck
+      ? { ...stoppedHook, events: ['review.round_created', 'review.ready_for_recheck'] }
+      : { ...stoppedHook };
+    let webhooks = overrides.empty ? [] : [{ ...activeHook }, second];
     let deliveries: Record<string, unknown>[] = sampleDeliveries.map((d) => ({ ...d }));
     fetchSpy = fn().mockImplementation(async (req: Request | string) => {
       const url = typeof req === 'string' ? req : req.url;
@@ -218,6 +226,50 @@ export const CreateFlow: Story = {
     // 閉じたら二度と表示しない
     await user.click(page.getByRole('button', { name: '閉じる' }));
     await waitFor(() => expect(page.queryByText(CREATED_SECRET)).not.toBeInTheDocument());
+  },
+};
+
+export const FindingTiming: Story = {
+  name: '編集（指摘の通知を再レビュー待ちのみに切り替え）',
+  beforeEach: mockFetch(),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const page = within(canvasElement.ownerDocument.body);
+    const user = userEvent.setup();
+    await canvas.findByText(stoppedHook.url);
+    await user.click(canvas.getAllByRole('button', { name: '編集' })[1]);
+
+    await expect(
+      await page.findByRole('checkbox', { name: 'レビュー指摘の状態変更' }),
+    ).toBeChecked();
+    await user.click(page.getByRole('button', { name: /^通知のタイミング/ }));
+    await user.click(
+      await page.findByRole('option', { name: 'すべての指摘に対応し、再レビューを待つとき' }),
+    );
+    await user.click(page.getByRole('button', { name: '変更を保存' }));
+
+    await expect(
+      canvas.findByText('レビュー指摘の対応完了（再レビュー待ち）'),
+    ).resolves.toBeInTheDocument();
+    // ダイアログのチェックも同じ文言なので、閉じるのを待ってから一覧に無いことを見る
+    await waitFor(() =>
+      expect(canvas.queryByText('レビュー指摘の状態変更')).not.toBeInTheDocument(),
+    );
+  },
+};
+
+export const FindingTimingOpen: Story = {
+  name: '編集ダイアログ（再レビュー待ちを購読中）',
+  beforeEach: mockFetch({ readyForRecheck: true }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const page = within(canvasElement.ownerDocument.body);
+    const user = userEvent.setup();
+    await canvas.findByText(stoppedHook.url);
+    await user.click(canvas.getAllByRole('button', { name: '編集' })[1]);
+    await expect(
+      page.findByRole('button', { name: /^通知のタイミング/ }),
+    ).resolves.toHaveTextContent('すべての指摘に対応し、再レビューを待つとき');
   },
 };
 

@@ -298,6 +298,8 @@ pub async fn update_me(
         avatar_url,
         clear_avatar_url,
         developer_mode,
+        review_auto_approve,
+        review_auto_request_changes,
     } = payload;
 
     let (updated, orphaned_key) = account::update_profile(
@@ -309,6 +311,8 @@ pub async fn update_me(
             avatar_url,
             clear_avatar_url,
             developer_mode,
+            review_auto_approve,
+            review_auto_request_changes,
         },
         audit_origin(&headers, &client_ip),
     )

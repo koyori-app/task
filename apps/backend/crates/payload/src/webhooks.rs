@@ -71,7 +71,9 @@ pub struct CreateWebhookRequest {
     pub url: String,
     /// 署名用のシークレット（16 文字以上）
     pub secret: String,
-    /// 購読するイベント（1 つ以上）
+    /// 購読するイベント（1 つ以上）: `task.created` / `comment.created` / `review.round_created` /
+    /// `review.finding_changed`（指摘の状態が変わるたび）/ `review.ready_for_recheck`（同じ PR の
+    /// 未対応の指摘がなくなり、修正済みの確認を待つとき）。最後の 2 つは同時に指定できない
     pub events: Vec<String>,
     /// 省くと `json`
     pub format: Option<WebhookFormat>,
@@ -83,6 +85,7 @@ pub struct UpdateWebhookRequest {
     #[validate(length(min = 1, max = 2048))]
     pub url: Option<String>,
     pub secret: Option<String>,
+    /// 購読するイベント。使える値と、同時に指定できない組は作成と同じ
     pub events: Option<Vec<String>>,
     pub format: Option<WebhookFormat>,
     pub is_active: Option<bool>,
