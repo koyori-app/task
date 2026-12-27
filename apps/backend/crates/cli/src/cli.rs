@@ -23,9 +23,23 @@ macro_rules! reviewed_pr_state_hint {
     };
 }
 
+const ANONYMOUS_HELP: &str = "\
+Anonymous mode:
+  With no token and an explicit --api-url or TASK_API_URL, read-only public
+  commands work anonymously. Specify the tenant display_id with --tenant or
+  TASK_TENANT. Writes and commands outside the public read API exit 2 before
+  reading input or calling the API. Missing or non-public resources exit 5
+  (including a 401 after a project stops being public). Invalid credentials for
+  a token exit 3, permission denials exit 4, other failures exit 1.";
+
 #[derive(Debug, Parser)]
 // 版はビルド時に決まる（`build.rs`。タグからのリリースではタグの版になる）
-#[command(name = "task", version = env!("TASK_CLI_VERSION"), about = "Task management CLI")]
+#[command(
+    name = "task",
+    version = env!("TASK_CLI_VERSION"),
+    about = "Task management CLI",
+    after_help = ANONYMOUS_HELP
+)]
 pub struct Cli {
     /// Output JSON. `tasks list` also takes fields: --json key,title,status
     #[arg(
@@ -930,6 +944,14 @@ mod tests {
                 .map(|state| state.as_str())
                 .join(", ")
         );
+    }
+
+    #[test]
+    fn help_describes_anonymous_mode_and_exit_codes() {
+        let help = Cli::command().render_help().to_string();
+        assert!(help.contains("Anonymous mode"));
+        assert!(help.contains("exit 5"));
+        assert!(help.contains("exit 3"));
     }
 
     #[test]

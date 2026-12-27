@@ -133,6 +133,10 @@ pub struct TenantListItemResponse {
     /// 選択肢を作る段で見分けるための欄。
     #[schema(nullable)]
     pub member_role: Option<TenantRole>,
+    /// テナントがプロジェクトの公開読み取りを許可しているか。オーナーにだけ返す
+    #[serde(default)]
+    #[schema(nullable)]
+    pub allow_public_projects: Option<bool>,
 }
 
 impl TenantListItemResponse {
@@ -165,6 +169,8 @@ impl TenantListItemResponse {
             require_2fa: (!is_guest).then_some(model.require_2fa),
             membership,
             member_role,
+            allow_public_projects: (membership == TenantMembershipKind::Owner)
+                .then_some(model.allow_public_projects),
         }
     }
 }
@@ -188,6 +194,7 @@ mod tests {
             require_2fa: None,
             membership: TenantMembershipKind::Member,
             member_role: None,
+            allow_public_projects: None,
         };
 
         let tenant: TenantRef =
@@ -207,4 +214,10 @@ mod tests {
         .unwrap();
         assert_eq!(tenant.name, "");
     }
+}
+
+/// テナントの公開許可の設定（`PUT /v1/tenants/{tenant_id}/public-projects`）。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TenantPublicProjects {
+    pub allow_public_projects: bool,
 }

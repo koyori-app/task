@@ -139,6 +139,9 @@ pub async fn get_or_create_personal_project(
             inherit_tenant_members: Set(true),
             default_status_id: Set(None),
             default_done_status_id: Set(None),
+            is_public: Set(false),
+            public_attachments: Set(false),
+            public_reviews: Set(false),
         };
 
         let model = match project.insert(&txn).await {

@@ -249,7 +249,7 @@ describe('TaskComments', () => {
     await wrapper.get('form').trigger('submit');
     await flushPromises();
 
-    expect(onSubmit).toHaveBeenCalledWith('新しいコメント');
+    expect(onSubmit).toHaveBeenCalledWith('新しいコメント', undefined, false);
     expect((textarea.element as HTMLTextAreaElement).value).toBe('');
   });
 
@@ -276,7 +276,7 @@ describe('TaskComments', () => {
       expect(send.attributes('disabled')).toBeUndefined();
       await wrapper.get('form').trigger('submit');
       await flushPromises();
-      expect(onSubmit).toHaveBeenCalledWith('画像つきのコメント');
+      expect(onSubmit).toHaveBeenCalledWith('画像つきのコメント', undefined, false);
     });
 
     it('編集の入力欄が上げている間は保存を止め、終われば保存できる', async () => {
@@ -326,7 +326,7 @@ describe('TaskComments', () => {
       await nextTick();
       composer().vm.$emit('submit');
       await flushPromises();
-      expect(onSubmit).toHaveBeenCalledWith('キーで送る');
+      expect(onSubmit).toHaveBeenCalledWith('キーで送る', undefined, false);
     });
 
     it('編集の入力欄の submit（Ctrl+Enter）で保存し、アップロード中と保存中は保存しない', async () => {
@@ -349,7 +349,14 @@ describe('TaskComments', () => {
 
       await wrapper.setProps({
         commentOperations: {
-          'c-1': { updating: true, deleting: false, updateError: null, deleteError: null },
+          'c-1': {
+            updating: true,
+            deleting: false,
+            visibilityPending: false,
+            updateError: null,
+            deleteError: null,
+            visibilityError: null,
+          },
         },
       });
       editor().vm.$emit('submit');
@@ -417,7 +424,7 @@ describe('TaskComments', () => {
     await wrapper.get('form').trigger('submit');
     await flushPromises();
 
-    expect(onSubmit).toHaveBeenCalledWith('返信します', 'c-1');
+    expect(onSubmit).toHaveBeenCalledWith('返信します', 'c-1', false);
     // 成功で下書きは消える（スレッド表示は続けて返信できるよう開いたまま）
     expect(
       wrapper.get<HTMLTextAreaElement>('textarea[aria-label="返信を入力"]').element.value,
@@ -649,6 +656,8 @@ describe('TaskComments', () => {
         'c-1': {
           updating: false,
           deleting: false,
+          visibilityPending: false,
+          visibilityError: null,
           updateError: null,
           deleteError: 'コメントを削除できませんでした（forbidden）',
         },
@@ -1183,6 +1192,8 @@ describe('TaskComments', () => {
         'c-1': {
           updating: false,
           deleting: false,
+          visibilityPending: false,
+          visibilityError: null,
           updateError: 'コメントを更新できませんでした（forbidden）',
           deleteError: null,
         },
@@ -1243,6 +1254,8 @@ describe('TaskComments', () => {
         'c-1': {
           updating: false,
           deleting: false,
+          visibilityPending: false,
+          visibilityError: null,
           updateError: null,
           deleteError: 'コメントを削除できませんでした（boom）',
         },
@@ -1265,11 +1278,17 @@ describe('TaskComments', () => {
   });
 
   it.each([
-    ['更新', 'updateError', 'onClearUpdateError'],
-    ['削除', 'deleteError', 'onClearDeleteError'],
+    ['更新', 'updateError', 'onClearUpdateError', 'コメントを更新できませんでした（boom）'],
+    ['削除', 'deleteError', 'onClearDeleteError', 'コメントを削除できませんでした（boom）'],
+    [
+      '表示制限の変更',
+      'visibilityError',
+      'onClearVisibilityError',
+      '表示制限を変更できませんでした（boom）',
+    ],
   ] as const)(
     '返信の%sの失敗は一覧にも出し、スレッドを開けて、閉じるとその返信の分を消す',
-    async (name, errorKey, handlerKey) => {
+    async (name, errorKey, handlerKey, message) => {
       const handler = vi.fn();
       const reply = { ...thread('r-1', '返信'), replies: undefined };
       const wrapper = mountComments({
@@ -1279,14 +1298,19 @@ describe('TaskComments', () => {
           'r-1': {
             updating: false,
             deleting: false,
+            visibilityPending: false,
+            visibilityError: null,
             updateError: null,
             deleteError: null,
-            [errorKey]: `コメントを${name}できませんでした（boom）`,
+            [errorKey]: message,
           },
         },
       });
-      const label = `コメントの${name}の失敗を閉じる`;
-      expect(wrapper.get('form').text()).toContain(`コメントを${name}できませんでした（boom）`);
+      const label =
+        errorKey === 'visibilityError'
+          ? '表示制限の変更の失敗を閉じる'
+          : `コメントの${name}の失敗を閉じる`;
+      expect(wrapper.get('form').text()).toContain(message);
 
       // 一覧の帯を閉じる
       await wrapper.get(`form button[aria-label="${label}"]`).trigger('click');
@@ -1296,9 +1320,9 @@ describe('TaskComments', () => {
       const open = wrapper.findAll('button').find((b) => b.text() === 'スレッドを開く');
       await open!.trigger('click');
       expect(wrapper.text()).not.toContain('親2');
-      expect(wrapper.get('form').text()).not.toContain(`コメントを${name}できませんでした`);
+      expect(wrapper.get('form').text()).not.toContain(message);
       const replyItem = wrapper.findAll('[data-task-comment]')[1];
-      expect(replyItem.text()).toContain(`コメントを${name}できませんでした（boom）`);
+      expect(replyItem.text()).toContain(message);
       await replyItem.get(`button[aria-label="${label}"]`).trigger('click');
       expect(handler).toHaveBeenCalledTimes(2);
       expect(handler).toHaveBeenLastCalledWith('r-1');
