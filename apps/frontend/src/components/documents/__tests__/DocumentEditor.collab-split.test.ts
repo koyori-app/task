@@ -9,6 +9,11 @@ import { markerOf } from '@/lib/comment-mention';
 import { COLLAB_FIELD, toInitialState } from '@/lib/documents/editor/codec';
 import DocumentEditor from '../DocumentEditor.vue';
 
+// Awareness は doc の destroy で定期のタイマーを止めるので、エディタを外した後に doc を壊す
+const createdDocs: Y.Doc[] = [];
+afterEach(() => {
+  for (const doc of createdDocs.splice(0)) doc.destroy();
+});
 enableAutoUnmount(afterEach);
 
 type Changes = { added: number[]; updated: number[]; removed: number[] };
@@ -19,6 +24,7 @@ type Changes = { added: number[]; updated: number[]; removed: number[] };
  */
 async function pair(markdown: string, link: 'now' | 'manual' | 'none' = 'now') {
   const docs = [new Y.Doc(), new Y.Doc()] as const;
+  createdDocs.push(...docs);
   Y.applyUpdate(docs[0], toInitialState(markdown));
   Y.applyUpdate(docs[1], Y.encodeStateAsUpdate(docs[0]));
   const queues: [Uint8Array[], Uint8Array[]] = [[], []];
@@ -149,6 +155,7 @@ function addRemoteCursor(awareness: Awareness, text: Y.XmlText, index: number) {
   const head = Y.relativePositionToJSON(Y.createRelativePositionFromTypeIndex(text, index, -1));
   remote.setLocalState({ cursor: { anchor: head, head } });
   applyAwarenessUpdate(awareness, encodeAwarenessUpdate(remote, [remote.clientID]), 'relay');
+  remote.doc.destroy();
 }
 
 function rng(seed: number) {
