@@ -44,6 +44,7 @@ import { BubbleMenu } from '@tiptap/vue-3/menus';
 import { PluginKey, type EditorState } from '@tiptap/pm/state';
 import {
   type Component,
+  computed,
   h,
   onBeforeUnmount,
   type Ref,
@@ -190,7 +191,7 @@ function suggestionMenu<T>(state: ShallowRef<MenuState<T> | null>, selected: Ref
   };
 }
 
-// 変換中の日本語入力と、コードの中では開かない
+// 変換中の日本語入力と、コードの中では開かない。リンクの中も、貼った URL の `@` で開かないように除く
 const allowSuggestion = ({
   editor: target,
   state,
@@ -199,7 +200,10 @@ const allowSuggestion = ({
   editor: Editor;
   state: EditorState;
   range: Range;
-}) => !target.view.composing && !state.doc.resolve(range.from).parent.type.spec.code;
+}) =>
+  !target.view.composing &&
+  !state.doc.resolve(range.from).parent.type.spec.code &&
+  !state.doc.rangeHasMark(range.from, range.from + 1, state.schema.marks.link!);
 
 const slash = shallowRef<MenuState<SlashItem> | null>(null);
 const slashSelected = ref(0);
@@ -267,6 +271,14 @@ const MentionSuggestion = Extension.create({
       }),
     ];
   },
+});
+
+// 読み上げる文字。同名の候補へ移っても変わるように、位置を添える
+const menuSelection = computed(() => {
+  const menu = slash.value ?? mention.value;
+  const index = slash.value ? slashSelected.value : mentionSelected.value;
+  const item = menu?.items[index];
+  return menu && item ? `${item.label}（${index + 1} / ${menu.items.length}）` : '';
 });
 
 // ---- 埋め込める URL を貼ったときのメニュー ----
@@ -754,7 +766,7 @@ defineExpose({ getMarkdown, focus, selectionText, scrollTo, setMarkdown });
 
     <!-- フォーカスは本文に残るので、選んでいる候補を読み上げに伝える -->
     <p class="sr-only" aria-live="polite" data-menu-selection>
-      {{ (slash?.items[slashSelected] ?? mention?.items[mentionSelected])?.label }}
+      {{ menuSelection }}
     </p>
 
     <DocumentSlashMenu

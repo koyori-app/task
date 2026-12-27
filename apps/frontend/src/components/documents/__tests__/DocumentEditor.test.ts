@@ -198,11 +198,12 @@ describe('DocumentEditor', () => {
       expect(await press('Tab', { shiftKey: true })).toBe(false);
     });
 
-    it('貼った URL の中の `@` に該当する候補が無ければ、貼り付けのメニューの Tab を素通しする', async () => {
-      const { editor } = mountEditor(docOf('本文\n'), { mentionCandidates });
+    /** 段落の末尾に埋め込める URL を貼り、貼り付けのメニューを開く */
+    async function pasteUrl(url: string) {
+      const mounted = mountEditor(docOf('本文\n'), { mentionCandidates });
       await flushPromises();
+      const { editor } = mounted;
       const { view } = editor();
-      const url = 'https://www.figma.com/design/demo/Mockup-(@ana)';
       const clipboardData = {
         files: [],
         getData: (type: string) => (type === 'text/plain' ? url : ''),
@@ -212,21 +213,78 @@ describe('DocumentEditor', () => {
         handle(view, { clipboardData } as unknown as ClipboardEvent, view.state.doc.slice(0, 0)),
       );
       await flushPromises();
-      expect(options().map((option) => option.textContent?.trim())).toContain('リンクのまま');
-      const event = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
-      view.dom.dispatchEvent(event);
+      expect(options()).toHaveLength(2);
+      expect(options()[1]!.textContent).toContain('リンクのまま');
+      return mounted;
+    }
+
+    it.each([
+      ['該当する候補が無い', '(@ana)', false],
+      ['該当する候補が無い', '(@ana)', true],
+      ['候補に当たる', '(@hana', false],
+      ['候補に当たる', '(@hana', true],
+    ])(
+      '貼った URL の中の `@` が%s（%s）とき、候補を読み上げず Tab を素通しする（Shift: %s）',
+      async (_, tail, shiftKey) => {
+        const { wrapper, editor } = await pasteUrl(
+          `https://www.figma.com/design/demo/Mockup-${tail}`,
+        );
+        const live = wrapper.get('[data-menu-selection]');
+        expect(live.text()).toBe('');
+        const event = new KeyboardEvent('keydown', {
+          key: 'Tab',
+          shiftKey,
+          bubbles: true,
+          cancelable: true,
+        });
+        editor().view.dom.dispatchEvent(event);
+        await flushPromises();
+        expect(options()).toHaveLength(0);
+        expect(live.text()).toBe('');
+        expect(event.defaultPrevented).toBe(false);
+      },
+    );
+
+    it.each(['@', ' @', '（@'])('貼った URL の直後に打った `%s` では候補を開く', async (typed) => {
+      const { wrapper, editor } = await pasteUrl('https://www.figma.com/design/demo/Mockup');
+      const { view } = editor();
+      for (const char of typed) view.dispatch(view.state.tr.insertText(char));
       await flushPromises();
-      expect(options()).toHaveLength(0);
-      expect(event.defaultPrevented).toBe(false);
+      expect(options()).toHaveLength(mentionCandidates.length);
+      expect(wrapper.get('[data-menu-selection]').text()).toBe('hanako（1 / 2）');
     });
 
-    it('選んでいる候補の名前を読み上げに伝え、閉じると空にする', async () => {
+    it('本文にあるリンクの後に空白を挟んで打った `@` では候補を開く', async () => {
+      const { editor } = mountEditor(docOf('[資料](https://example.com/a)\n'), {
+        mentionCandidates,
+      });
+      await flushPromises();
+      const { view } = editor();
+      editor().commands.setTextSelection(3);
+      for (const char of ' @') view.dispatch(view.state.tr.insertText(char));
+      await flushPromises();
+      expect(options()).toHaveLength(mentionCandidates.length);
+    });
+
+    it('同名の候補へ移っても読み上げの文字が変わる', async () => {
+      const { wrapper, press } = await openMenu('本文\n', ' @', {
+        mentionCandidates: mentionCandidates.map((user) => ({ ...user, username: 'hanako' })),
+      });
+      const live = wrapper.get('[data-menu-selection]');
+      expect(live.text()).toBe('hanako（1 / 2）');
+      await press('Tab');
+      expect(live.text()).toBe('hanako（2 / 2）');
+      await press('Tab', { shiftKey: true });
+      expect(live.text()).toBe('hanako（1 / 2）');
+    });
+
+    it('選んでいる候補の名前と位置を読み上げに伝え、閉じると空にする', async () => {
       const { wrapper, press } = await openMenu('本文\n', ' @', { mentionCandidates });
       const live = wrapper.get('[data-menu-selection]');
       expect(live.attributes('aria-live')).toBe('polite');
-      expect(live.text()).toBe('hanako');
+      expect(live.text()).toBe('hanako（1 / 2）');
       await press('Tab');
-      expect(live.text()).toBe('taro');
+      expect(live.text()).toBe('taro（2 / 2）');
       await press('Escape');
       expect(options()).toHaveLength(0);
       expect(live.text()).toBe('');
