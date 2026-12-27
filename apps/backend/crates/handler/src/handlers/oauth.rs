@@ -563,7 +563,7 @@ pub async fn list_connections(
     summary = "OAuth 連携解除",
     params(
         ("provider" = String, Path, description = "プロバイダー slug または DB provider キー"),
-        ("instance_url" = Option<String>, Query, description = "運用者が許した self-hosted の instance の URL（`/oauth/providers` の `instance_url`）")
+        ("instance_url" = Option<String>, Query, description = "解除する self-hosted の連携の instance の URL（`/oauth/connections` の `instance_url`）")
     ),
     responses(
         (status = 204, description = "連携を解除しました"),

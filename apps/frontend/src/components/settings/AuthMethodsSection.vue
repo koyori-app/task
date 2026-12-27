@@ -1,21 +1,8 @@
 <script setup lang="ts">
 import { useQueryClient } from '@tanstack/vue-query';
-import {
-  PhCheckCircle,
-  PhDiscordLogo,
-  PhGitFork,
-  PhGithubLogo,
-  PhGitlabLogoSimple,
-  PhGoogleLogo,
-  PhInfo,
-  PhKey,
-  PhPlus,
-  PhShieldCheck,
-  PhWarningCircle,
-  PhX,
-} from '@phosphor-icons/vue';
-import { computed, onMounted, ref, watch, type Component } from 'vue';
-import { Button, Field, Input, Skeleton } from '@koyori-app/ui-vue';
+import { PhCheckCircle, PhInfo, PhPlus, PhWarningCircle, PhX } from '@phosphor-icons/vue';
+import { computed, onMounted, ref, watch } from 'vue';
+import { Button, Skeleton } from '@koyori-app/ui-vue';
 import PasswordMethodRow from '@/components/settings/PasswordMethodRow.vue';
 import ReauthDialog from '@/components/settings/ReauthDialog.vue';
 import { requireRecentAuth, ReauthStatusError } from '@/composables/useReauthGate';
@@ -43,7 +30,8 @@ import {
   connectionProviderLabel,
   connectionProviderSlug,
   isKnownProvider,
-  instanceUrlPlaceholder,
+  providerIcon,
+  providerItemLabel,
   providerLabel,
   startOAuth,
 } from '@/lib/oauth-providers';
@@ -65,7 +53,6 @@ const flash = ref<string | null>(null);
 const oauthFailed = ref(false);
 const confirmingKey = ref<string | null>(null);
 const rowError = ref<Record<string, string>>({});
-const instanceDrafts = ref<Record<string, string>>({});
 const reauthError = ref<string | null>(null);
 /** 本人確認の後に続ける連携の追加。プロバイダーの一覧が届くまで待つ。 */
 const resumeLink = ref<Extract<ReauthResume, { kind: 'link' }> | null>(null);
@@ -197,11 +184,16 @@ watch(
   () => {
     const pending = resumeLink.value;
     if (!pending) return;
-    const provider = providers.value.find((candidate) => candidate.provider === pending.provider);
+    // 印は書き換えられるので、印の URL は一覧の入口を選ぶのにだけ使い、送るのは一覧の値にする
+    const provider = providers.value.find(
+      (candidate) =>
+        candidate.provider === pending.provider &&
+        normalizeInstance(candidate.instance_url ?? '') ===
+          normalizeInstance(pending.instanceUrl ?? ''),
+    );
     if (!provider) return;
     resumeLink.value = null;
-    if (pending.instanceUrl) instanceDrafts.value[provider.provider] = pending.instanceUrl;
-    void onLink(provider, pending.instanceUrl);
+    void onLink(provider);
   },
   { immediate: true },
 );
@@ -223,31 +215,39 @@ function connectionKey(connection: OAuthConnection): string {
 }
 
 const linkedProviders = computed(() =>
-  connections.value.map((connection) => ({
-    key: connectionKey(connection),
-    connection,
-    label: connectionProviderLabel(connection.provider),
-    signIn: connection.sign_in,
-  })),
+  connections.value.map((connection) => {
+    const provider = providers.value.find((candidate) => isLinkedVia(connection, candidate));
+    return {
+      key: connectionKey(connection),
+      connection,
+      label: provider ? providerItemLabel(provider) : connectionProviderLabel(connection.provider),
+      signIn: connection.sign_in,
+    };
+  }),
 );
 
+/** その連携が、一覧のこの入口（プロバイダーと instance の組）のものか。 */
+function isLinkedVia(connection: OAuthConnection, provider: OAuthProvider): boolean {
+  return (
+    connection.provider === provider.connection_provider &&
+    normalizeInstance(connection.instance_url ?? '') ===
+      normalizeInstance(provider.instance_url ?? '')
+  );
+}
+
 /**
- * 「追加できる連携」に出すプロバイダー。
+ * 「追加できる連携」に出す入口。
  *
- * インスタンス URL を取るプロバイダー（GitLab セルフホスト）は、1 件連携済みでも候補に残す。
- * backend は (provider, provider_user_id, instance_url) で接続を識別していて、インスタンスが
- * 違えば別の連携として足せる。プロバイダー名だけで消すと、2 つ目のインスタンスを画面から
- * 追加できなくなる。
+ * self-hosted は instance ごとに別の連携なので、instance まで比べて連携済みのものだけを外す。
  *
  * 突き合わせは開始用 slug ではなく `connection_provider` で行う。OIDC は連携一覧が
  * `oidc:{issuer}` を返すため、slug で比べると連携済みでも候補に残り続ける。
  */
-const availableProviders = computed(() => {
-  const linked = new Set(connections.value.map((connection) => connection.provider));
-  return providers.value.filter(
-    (provider) => provider.requires_instance_url || !linked.has(provider.connection_provider),
-  );
-});
+const availableProviders = computed(() =>
+  providers.value.filter(
+    (provider) => !connections.value.some((connection) => isLinkedVia(connection, provider)),
+  ),
+);
 
 /**
  * 同じインスタンスを指しているかの判定用。
@@ -261,56 +261,13 @@ function normalizeInstance(url: string): string {
   return url.trim().replace(/\/+$/, '');
 }
 
-/** プロバイダーごとの、連携済みインスタンス。 */
-const linkedInstances = computed(() => {
-  const byProvider = new Map<string, string[]>();
-  for (const connection of connections.value) {
-    if (!connection.instance_url) continue;
-    const list = byProvider.get(connection.provider) ?? [];
-    list.push(normalizeInstance(connection.instance_url));
-    byProvider.set(connection.provider, list);
-  }
-  return byProvider;
-});
-
-/** 入力中のインスタンスが既に連携済みか。承認画面へ飛ばす前に気づけるようにする。 */
-function instanceAlreadyLinked(provider: OAuthProvider): boolean {
-  const draft = instanceDrafts.value[provider.provider]?.trim();
-  if (!draft) return false;
-  return (linkedInstances.value.get(provider.connection_provider) ?? []).includes(
-    normalizeInstance(draft),
-  );
-}
-
-const PROVIDER_ICONS: Record<string, Component> = {
-  github: PhGithubLogo,
-  gitlab: PhGitlabLogoSimple,
-  gitlab_selfhosted: PhGitlabLogoSimple,
-  forgejo: PhGitFork,
-  google: PhGoogleLogo,
-  oidc: PhShieldCheck,
-  discord: PhDiscordLogo,
-};
-
-function providerIcon(provider: string): Component {
-  return Object.hasOwn(PROVIDER_ICONS, provider) ? PROVIDER_ICONS[provider] : PhKey;
-}
-
 function providerHint(provider: OAuthProvider): string {
   if (provider.provider === 'discord') return 'Discord アカウントを連携します';
-  if (!provider.requires_instance_url) {
-    return `${providerLabel(provider.provider)} アカウントでサインインできるようにします`;
-  }
-  return linkedInstances.value.has(provider.connection_provider)
-    ? '別のインスタンス URL を指定して、もう1つ連携できます'
-    : 'インスタンス URL を指定して連携します';
+  return `${providerItemLabel(provider)} アカウントでサインインできるようにします`;
 }
 
-async function onLink(provider: OAuthProvider, resumedInstanceUrl?: string) {
-  const instanceUrl = provider.requires_instance_url
-    ? (resumedInstanceUrl ?? instanceDrafts.value[provider.provider])?.trim()
-    : undefined;
-  if (provider.requires_instance_url && (!instanceUrl || instanceAlreadyLinked(provider))) return;
+async function onLink(provider: OAuthProvider) {
+  const instanceUrl = provider.instance_url ?? undefined;
   // ログインに使える連携を足すには、直近の本人確認が要る。全画面で移る前に問い、要れば先に確かめる
   // （連携専用のプロバイダーは再認証の手段にならないので要らない）
   if (
@@ -525,56 +482,25 @@ async function onPasswordSet() {
         <p class="bg-secondary text-muted-foreground px-4 py-3 text-xs font-medium">
           追加できる連携
         </p>
-        <div v-for="provider in availableProviders" :key="provider.provider" class="flex flex-col">
+        <div
+          v-for="provider in availableProviders"
+          :key="`${provider.provider}:${provider.instance_url ?? ''}`"
+          class="flex flex-col"
+        >
           <div class="flex flex-wrap items-center gap-3 p-4">
             <span class="bg-secondary flex size-9 shrink-0 items-center justify-center rounded-lg">
               <component :is="providerIcon(provider.provider)" class="size-5" />
             </span>
             <div class="min-w-48 flex-1">
               <div class="flex flex-wrap items-center gap-2">
-                <span class="text-sm font-medium">{{ providerLabel(provider.provider) }}</span>
+                <span class="text-sm font-medium">{{ providerItemLabel(provider) }}</span>
                 <span class="text-muted-foreground font-mono text-xs">{{ provider.provider }}</span>
               </div>
               <p class="text-muted-foreground text-xs">{{ providerHint(provider) }}</p>
             </div>
-            <Button
-              type="button"
-              variant="tertiary"
-              :disabled="
-                provider.requires_instance_url &&
-                (!instanceDrafts[provider.provider]?.trim() || instanceAlreadyLinked(provider))
-              "
-              label="連携する"
-              @click="onLink(provider)"
-            >
+            <Button type="button" variant="tertiary" label="連携する" @click="onLink(provider)">
               <template #icon><PhPlus class="size-4" /></template>
             </Button>
-          </div>
-
-          <div v-if="provider.requires_instance_url" class="px-4 pb-4 md:pl-16">
-            <Field
-              :id="`instance-${provider.provider}`"
-              label="インスタンス URL"
-              :description="
-                instanceAlreadyLinked(provider)
-                  ? undefined
-                  : 'インスタンス URL の入力が必要なプロバイダーです。承認前に指定してください。'
-              "
-              :error="
-                instanceAlreadyLinked(provider)
-                  ? 'このインスタンスは連携済みです。別のインスタンス URL を入力してください。'
-                  : ''
-              "
-            >
-              <Input
-                type="url"
-                input-mode="url"
-                :placeholder="instanceUrlPlaceholder(provider.provider)"
-                class="max-w-md [&_input]:font-mono"
-                :value="instanceDrafts[provider.provider] ?? ''"
-                :on-value-change="(v: string) => (instanceDrafts[provider.provider] = v)"
-              />
-            </Field>
           </div>
         </div>
       </template>

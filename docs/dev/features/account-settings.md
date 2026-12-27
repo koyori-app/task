@@ -322,10 +322,10 @@ Device Token の規則の定義元は [Bearer 認証・認可の「Desktop 認�
 
 OAuth 連携は次のとおりである。
 
-- 連携済みは `GET /v1/auth/oauth/connections` で取り、プロバイダー名、`provider_email`、接続日時、self-hosted の `instance_url` を出す
+- 連携済みは `GET /v1/auth/oauth/connections` で取り、プロバイダー名、`provider_email`、接続日時、self-hosted の `instance_url` を出す。プロバイダー名は、一覧に在る instance なら運用者が設定した表示名にする
 - 解除は確認を挟んで `DELETE /v1/auth/oauth/connections/{provider}` を送る。self-hosted は `instance_url` をクエリに添える
 - 追加できる連携は `GET /v1/auth/oauth/providers` のうち未連携のものである。連携済みかどうかは開始用 slug ではなく `connection_provider`（連携一覧が返す識別子）で突き合わせる
-- `requires_instance_url` のプロバイダー（GitLab セルフホスト）は、インスタンスが違えば別の連携として足せるので、1 件連携済みでも候補に残す。連携済みと同じインスタンス URL を入れた場合は開始しない。backend も同じインスタンスの別アカウントの接続を `409` で弾き、同じアカウントの接続し直しはトークンの更新になる
+- self-hosted と Forgejo は、運用者が許した instance ごとに入口がある。連携済みかどうかは `instance_url` まで比べ、未連携の instance だけを表示名で候補に出す。URL は入力させない。backend も同じインスタンスの別アカウントの接続を `409` で弾き、同じアカウントの接続し直しはトークンの更新になる
 - 「連携する」で既存の OAuth 開始 URL へフルページ遷移する。`redirect_after` にはこの画面のパスだけを渡す。プロバイダー側のエラーは backend が `?oauth_error=` を付けて同じ画面に戻す
 - 開始 URL の組み立てとプロバイダー表示名は、サインイン画面の `OAuthButtons` と共通の `lib/oauth-providers.ts` に置く
 
@@ -423,3 +423,4 @@ backend は「その連携がログイン用の最後の 1 件 かつ パスワ�
 | 2026-11-28 | 全幅のヘッダーを廃止し、歯車と利用者メニューをサイドバー下端のユーザーパネルへ移す。押しても何も起きなかった「通知」は出さない（TASK-601） | テナントの切り替えを左端のレールに移すと、ヘッダーに残るのはアカウントの導線だけになる。通知の設定ページはまだ無い |
 | 2026-11-30 | タスク一覧の行のブロック関係のチップを出すかは環境設定（localStorage）に置き、既定は有効にする（TASK-610）。切り替えるのはチップとカードだけで、一覧の既定の `-is:blocked` と隠した件数の表示は変えない | 行の情報量の好みなので端末ごとでよい。既定の絞り込みまで切り替えると、同じ URL を開いた人どうしで一覧の中身が変わる |
 | 2026-12-06 | 開発者モードは `users.developer_mode` に持ち、`PATCH /v1/auth/me` で変える。テナントの「表示 ID をコピー」は残し、UUID のコピーを足す（TASK-639） | 端末をまたいで引き継ぐため、localStorage の環境設定には置かない。本人だけが変える値の入口は `PATCH /v1/auth/me` が既にあり、認証と省略の規則をそのまま使える。スラッグは URL に出ているが、UUID は画面から取れない |
+| 2026-12-27 | 連携の追加から instance の URL の入力欄を外し、許可の一覧の instance を表示名で候補に出す（TASK-926） | 受け付ける instance は運用者が決めているので、利用者が URL を打っても一覧に無いものは始められない |

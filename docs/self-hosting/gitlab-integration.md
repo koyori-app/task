@@ -41,7 +41,7 @@ GitLab（gitlab.com または self-hosted）のプロジェクトを Koyori の�
 | `OAUTH_GITLAB_SELFHOSTED_INSTANCE_URLS` | `https://gitlab.example.com` | ログインを受ける self-hosted の instance。カンマ区切りです。空なら無効です |
 | `OAUTH_GITLAB_SELFHOSTED_CLIENT_ID`・`OAUTH_GITLAB_SELFHOSTED_CLIENT_SECRET` | `（Application ID）`・`（Secret）` | 一覧の全ての instance に使うアプリ |
 
-instance ごとにアプリを分けるときは、`OAUTH_GITLAB_SELFHOSTED_INSTANCE_CREDENTIALS` に `{"https://gitlab.example.org":{"client_id":"...","client_secret":"..."}}` の形で渡します。ログインの仕様は[OAuth ログイン](/dev/features/auth/oauth)に書いてあります。
+instance ごとにアプリを分けるときは、`OAUTH_GITLAB_SELFHOSTED_INSTANCE_CREDENTIALS` に `{"https://gitlab.example.org":{"client_id":"...","client_secret":"..."}}` の形で渡します。ログイン画面には instance ごとのボタンが出ます。ボタンの名前は、`OAUTH_GITLAB_SELFHOSTED_INSTANCE_NAMES` に `{"https://gitlab.example.com":"社内 GitLab"}` の形で渡します。渡さなければ、URL から `https://` を除いたものが名前になります。ログインの仕様は[OAuth ログイン](/dev/features/auth/oauth)に書いてあります。
 
 ### 連携用の OAuth アプリを作る
 
