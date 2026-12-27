@@ -81,6 +81,7 @@ async fn insert_task(app: &TestApp, project: &Project, created_by: Uuid, seq_id:
         updated_at: Set(now.into()),
         completed_at: Set(None),
         deleted_at: Set(None),
+        members_only: Set(false),
     }
     .insert(&app.state.db)
     .await

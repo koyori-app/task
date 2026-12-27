@@ -15,7 +15,7 @@ import TaskImplementationPullRequests from '@/components/tasks/TaskImplementatio
 import TaskSimilarRows from '@/components/tasks/TaskSimilarRows.vue';
 import TaskBlockingPanel from '@/components/tasks/TaskBlockingPanel.vue';
 import TaskSubtaskPanel from '@/components/tasks/TaskSubtaskPanel.vue';
-import { Button } from '@koyori-app/ui-vue';
+import { Alert, Button } from '@koyori-app/ui-vue';
 import type { ActivityFilter, ActivityLookups } from '@/lib/activity-timeline';
 import { useAssignableUsersQuery } from '@/lib/api-vue-query';
 import { useTaskCompletion } from '@/composables/useTaskCompletion';
@@ -52,10 +52,20 @@ const projectKey = computed(() => String(pageContext.routeParams.projectKey ?? '
 const taskId = computed(() => String(pageContext.routeParams.taskId ?? ''));
 
 const deleteDialogRef = ref<HTMLDialogElement | null>(null);
+/** 確認を開いている間は、削除の失敗を確認の中だけに出す */
+const deleteDialogOpen = ref(false);
+// 開いたまま詳細の描画が替わると、dialog は close を発火せずに消える
+watch(deleteDialogRef, (dialog) => {
+  if (!dialog) deleteDialogOpen.value = false;
+});
 
 function closeDeleteDialog() {
   deleteDialogRef.value?.close();
 }
+// 開いたまま移ると確認の対象が移った先のタスクに替わり、別のタスクを消してしまう
+// （vike-vue はタスクのページどうしの移動でページを作り直さない）
+// taskId は別のテナントに同じ値がありうるので 3 つで見る
+watch([tenantDisplayId, projectKey, taskId], closeDeleteDialog);
 
 const {
   tenantId,
@@ -96,8 +106,16 @@ const {
   onSaveLabels,
   onChangeParent,
   deleteError,
+  dismissDeleteError,
   deletePending,
   confirmDelete,
+  saveFailures,
+  dismissSaveFailure,
+  canManageVisibility,
+  visibilityPending,
+  visibilityError,
+  dismissVisibilityError,
+  setTaskVisibility,
 } = useTaskDetail({
   tenantDisplayId,
   projectKey,
@@ -146,20 +164,17 @@ const {
   refetchComments,
   submitPending,
   submitError,
-  replyError,
-  replyErrorThreadId,
-  updatingCommentId,
-  updateError,
-  updateErrorCommentId,
-  deletingCommentId,
-  deleteError: commentDeleteError,
-  deleteErrorCommentId,
-  clearReplyError,
+  replyErrors,
+  commentOperations,
+  dismissSubmitError,
+  dismissReplyError,
   clearUpdateError,
   clearDeleteError,
+  clearVisibilityError,
   submitComment,
   updateComment,
   deleteComment,
+  setCommentVisibility,
 } = useTaskComments({ tenantId, projectId, taskId });
 
 // 担当者の割り当て（詳細でも一覧の行と同じ口を使う）
@@ -270,14 +285,20 @@ const reactionController = useReactions({
 });
 
 function openDeleteDialog() {
-  deleteError.value = null;
   deleteDialogRef.value?.showModal();
+  deleteDialogOpen.value = true;
+}
+
+/** 利用者が確認を閉じる。中に出ていた失敗は見終えたので消す（移ったときの closeDeleteDialog では消さない） */
+function cancelDelete() {
+  dismissDeleteError();
+  closeDeleteDialog();
 }
 
 function onDeleteDialogCancel(event: Event) {
   event.preventDefault();
   if (deletePending.value) return;
-  closeDeleteDialog();
+  cancelDelete();
 }
 
 function openRelatedTask(task: TaskResponse) {
@@ -444,6 +465,7 @@ const similarQuery = useSimilarTasks({
         class="fixed top-1/2 left-1/2 w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 rounded-lg border border-(--koyori-color-border-raised) bg-background p-6 shadow-lg backdrop:bg-black/50 open:flex open:flex-col open:gap-4"
         aria-labelledby="delete-task-dialog-title"
         @cancel="onDeleteDialogCancel"
+        @close="deleteDialogOpen = false"
       >
         <h2 id="delete-task-dialog-title" class="text-lg font-semibold">タスクを削除しますか？</h2>
         <p class="text-sm text-muted-foreground">
@@ -456,7 +478,7 @@ const similarQuery = useSimilarTasks({
             variant="tertiary"
             :disabled="deletePending"
             label="キャンセル"
-            @click="closeDeleteDialog"
+            @click="cancelDelete"
           />
           <Button
             type="button"
@@ -468,8 +490,50 @@ const similarQuery = useSimilarTasks({
         </div>
       </dialog>
     </template>
+    <template #notice>
+      <Alert
+        v-if="deleteError && !deleteDialogOpen"
+        class="mx-4 lg:mx-6"
+        :message="deleteError"
+        dismiss-label="削除の失敗を閉じる"
+        :on-dismiss="dismissDeleteError"
+      />
+      <Alert
+        v-if="visibilityError"
+        class="mx-4 lg:mx-6"
+        :message="visibilityError"
+        dismiss-label="表示制限の変更の失敗を閉じる"
+        :on-dismiss="dismissVisibilityError"
+      />
+      <Alert
+        v-for="failure in saveFailures"
+        :key="failure.field"
+        class="mx-4 lg:mx-6"
+        :message="failure.message"
+        dismiss-label="保存の失敗を閉じる"
+        :on-dismiss="() => dismissSaveFailure(failure.field)"
+      />
+    </template>
     <!-- モックに合わせ、コメント（アクティビティ）は右の欄に置く -->
     <template #sidebar-actions>
+      <label
+        v-if="canManageVisibility"
+        class="flex items-center gap-1 text-xs text-muted-foreground"
+      >
+        <input
+          type="checkbox"
+          :checked="displayTask?.members_only ?? false"
+          :disabled="visibilityPending"
+          aria-label="このタスクをメンバーのみにする"
+          @change="setTaskVisibility(!(displayTask?.members_only ?? false))"
+        />
+        メンバーのみ
+      </label>
+      <span
+        v-else-if="displayTask?.members_only"
+        class="rounded border px-1 text-xs text-muted-foreground"
+        >メンバーのみ</span
+      >
       <TaskActivityFilter v-if="!activityThreadId" v-model="activityFilter" />
     </template>
     <template #sidebar>
@@ -500,20 +564,17 @@ const similarQuery = useSimilarTasks({
         :mention-tenant="tenantDisplayId"
         :submit-pending="submitPending"
         :submit-error="submitError"
-        :reply-error="replyError"
-        :reply-error-thread-id="replyErrorThreadId"
-        :updating-comment-id="updatingCommentId"
-        :update-error="updateError"
-        :update-error-comment-id="updateErrorCommentId"
-        :deleting-comment-id="deletingCommentId"
-        :delete-error="commentDeleteError"
-        :delete-error-comment-id="deleteErrorCommentId"
+        :reply-errors="replyErrors"
+        :comment-operations="commentOperations"
         :on-submit="submitComment"
         :on-update="updateComment"
         :on-delete="deleteComment"
-        :on-clear-reply-error="clearReplyError"
+        :on-dismiss-submit-error="dismissSubmitError"
+        :on-dismiss-reply-error="dismissReplyError"
         :on-clear-update-error="clearUpdateError"
         :on-clear-delete-error="clearDeleteError"
+        :on-set-comment-visibility="setCommentVisibility"
+        :on-clear-visibility-error="clearVisibilityError"
       >
       </TaskComments>
     </template>

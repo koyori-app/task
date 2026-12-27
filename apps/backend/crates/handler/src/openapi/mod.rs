@@ -2,8 +2,10 @@
 
 pub mod responses;
 
+use utoipa::openapi::header::HeaderBuilder;
 use utoipa::openapi::info::{InfoBuilder, LicenseBuilder};
 use utoipa::openapi::schema::AnyOfBuilder;
+use utoipa::openapi::security::SecurityRequirement;
 use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::openapi::tag::TagBuilder;
 use utoipa::openapi::{Content, OpenApi, Ref, RefOr, ResponseBuilder};
@@ -48,6 +50,83 @@ pub fn register_schemas(openapi: &mut OpenApi) {
     register_info(openapi);
     register_folder_move_conflict(openapi);
     register_input_rejection(openapi);
+    register_public_reads(openapi);
+}
+
+/// 公開読み取りが成立しうる GET に、匿名（空の要件）と既存の bearerAuth の両方を
+/// security として載せ、401・429（`Retry-After` 付き）の応答を宣言する。
+fn register_public_reads(openapi: &mut OpenApi) {
+    const PUBLIC_READ_OPERATIONS: &[&str] = &[
+        "get_project",
+        "list_statuses",
+        "list_labels",
+        "list_custom_fields",
+        "list_milestones",
+        "get_milestone",
+        "list_sprints",
+        "get_sprint",
+        "list_tasks",
+        "get_task",
+        "list_relations",
+        "list_assignees",
+        "list_comments",
+        "list_activities",
+        "list_task_views",
+        "search_tasks",
+        "list_task_attachments",
+        "get_task_forge",
+        "list_reviews",
+        "get_review_summary",
+        "list_reviewed_pull_requests",
+        "get_review",
+        "list_review_findings",
+        "get_file_content",
+        "get_public_project",
+        "get_public_task",
+    ];
+    let server_error = || Ref::from_schema_name(ServerError::name());
+    for item in openapi.paths.paths.values_mut() {
+        for op in [&mut item.get, &mut item.head].into_iter().flatten() {
+            let Some(id) = op.operation_id.as_deref() else {
+                continue;
+            };
+            if !PUBLIC_READ_OPERATIONS.contains(&id) {
+                continue;
+            }
+            let anonymous = SecurityRequirement::default();
+            let bearer = SecurityRequirement::new("bearerAuth", Vec::<String>::new());
+            op.security = Some(vec![anonymous, bearer]);
+            op.responses
+                .responses
+                .entry("401".to_string())
+                .or_insert_with(|| {
+                    ResponseBuilder::new()
+                        .description("認証に失敗しました（無効・期限切れの資格情報を含む）")
+                        .content("application/json", Content::new(Some(server_error())))
+                        .build()
+                        .into()
+                });
+            op.responses
+                .responses
+                .entry("429".to_string())
+                .or_insert_with(|| {
+                    ResponseBuilder::new()
+                        .description("未認証の要求が多すぎます（接続元ごとに 60 秒 60 回）")
+                        .header(
+                            "Retry-After",
+                            HeaderBuilder::new()
+                                .description(Some("再試行できるまでの秒数"))
+                                .schema(Some(utoipa::openapi::Object::with_type(
+                                    utoipa::openapi::Type::Integer,
+                                )))
+                                .build(),
+                        )
+                        .content("application/json", Content::new(Some(server_error())))
+                        .build()
+                        .into()
+                });
+        }
+    }
 }
 
 /// フォルダの移動（PATCH）の 409 は、本文が二通りある。共有があって断るとき（`FolderMoveConflict`。

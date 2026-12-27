@@ -4,6 +4,7 @@ import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
 import { QueryClient, VueQueryPlugin, focusManager } from '@tanstack/vue-query';
 import type { paths } from '@/generated/api';
 
+import { useOperationStates } from '../useOperationStates';
 import {
   useTaskSubtasks,
   type TaskSubtaskFilters,
@@ -119,6 +120,7 @@ enableAutoUnmount(afterEach);
 describe('useTaskSubtasks', () => {
   let queryClient: QueryClient;
   let subtasks: ReturnType<typeof useTaskSubtasks>;
+  let operations: ReturnType<typeof useOperationStates>;
 
   function mountHost(
     filters?: Ref<TaskSubtaskFilters>,
@@ -127,6 +129,7 @@ describe('useTaskSubtasks', () => {
   ) {
     const Host = defineComponent({
       setup() {
+        operations = useOperationStates();
         subtasks = useTaskSubtasks({
           tenantId: 'tenant-1',
           projectId: 'project-1',
@@ -370,6 +373,107 @@ describe('useTaskSubtasks', () => {
       await queryClient.invalidateQueries({ queryKey: ['get'] });
       await flushPromises();
       expect(requestLog.length).toBeGreaterThan(before);
+    });
+  });
+
+  describe('処理中と失敗を宛先（親のタスク）ごとに持つ', () => {
+    const posts = () => requestLog.filter((entry) => entry.method === 'POST');
+    function mountSwitchable() {
+      const task = { taskId: ref('TASK-11'), taskUuid: ref('parent-1') };
+      mountHost(undefined, undefined, task);
+      const moveTo = async (taskId: string, taskUuid: string) => {
+        task.taskId.value = taskId;
+        task.taskUuid.value = taskUuid;
+        await flushPromises();
+      };
+      return moveTo;
+    }
+
+    it('応答待ちの間に別の親へ移ると、移った先では処理中にならず、作成を送れる', async () => {
+      const moveTo = mountSwitchable();
+      await flushPromises();
+      control.holdPost = true;
+      const first = subtasks.createSubtask('1件目', 'status-1');
+      await flushPromises();
+      const releaseFirst = control.releasePost;
+      expect(subtasks.createPending.value).toBe(true);
+
+      await moveTo('TASK-12', 'parent-2');
+      expect(subtasks.createPending.value).toBe(false);
+      control.holdPost = false;
+      await expect(subtasks.createSubtask('別の親の子', 'status-1')).resolves.toBe(true);
+      expect(
+        posts().map((entry) => (entry.body as { parent_task_id: string }).parent_task_id),
+      ).toEqual(['parent-1', 'parent-2']);
+
+      await moveTo('TASK-11', 'parent-1');
+      expect(subtasks.createPending.value).toBe(true);
+      releaseFirst?.();
+      await expect(first).resolves.toBe(true);
+      expect(subtasks.createPending.value).toBe(false);
+    });
+
+    it('同じ親を見る別の画面でも処理中になり、応答までに二重に作らない', async () => {
+      mountHost();
+      const sender = subtasks;
+      await flushPromises();
+      control.holdPost = true;
+      const first = sender.createSubtask('1件目', 'status-1');
+      await flushPromises();
+
+      mountHost();
+      await flushPromises();
+      expect(subtasks.createPending.value).toBe(true);
+      await expect(subtasks.createSubtask('2件目', 'status-1')).resolves.toBe(false);
+
+      control.holdPost = false;
+      control.releasePost?.();
+      await expect(first).resolves.toBe(true);
+      expect(posts()).toHaveLength(1);
+    });
+
+    it('失敗の後は、表に何も残さない', async () => {
+      mountHost();
+      await flushPromises();
+      control.rejectPost = true;
+      await subtasks.createSubtask('失敗する子', 'status-1');
+      expect(operations.state('tenant-1/project-1/TASK-11/subtask-create/')).toBeUndefined();
+    });
+
+    it('移る前に送った作成の失敗を、移った先にも、戻った後にも出さない', async () => {
+      const moveTo = mountSwitchable();
+      await flushPromises();
+      control.holdPost = true;
+      control.rejectPost = true;
+      const first = subtasks.createSubtask('失敗する子', 'status-1');
+      await flushPromises();
+
+      await moveTo('TASK-12', 'parent-2');
+      await moveTo('TASK-11', 'parent-1');
+      control.releasePost?.();
+      await expect(first).resolves.toBe(false);
+      // 移ったときに前の表示は捨てている。後から届いた失敗を出し直さない
+      expect(subtasks.createError.value).toBeNull();
+    });
+
+    it('出ている失敗は、別の親へ移ると消える', async () => {
+      const moveTo = mountSwitchable();
+      await flushPromises();
+      control.rejectPost = true;
+      await subtasks.createSubtask('失敗する子', 'status-1');
+      expect(subtasks.createError.value).toBe('サブタスクを作成できませんでした');
+
+      await moveTo('TASK-12', 'parent-2');
+      expect(subtasks.createError.value).toBeNull();
+    });
+
+    it('移った先で送った作成の失敗は、そのタスクに出す', async () => {
+      const moveTo = mountSwitchable();
+      await flushPromises();
+      await moveTo('TASK-12', 'parent-2');
+      control.rejectPost = true;
+      await expect(subtasks.createSubtask('失敗する子', 'status-1')).resolves.toBe(false);
+      expect(subtasks.createError.value).toBe('サブタスクを作成できませんでした');
     });
   });
 });

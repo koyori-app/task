@@ -1,14 +1,20 @@
-import { computed, ref, type MaybeRefOrGetter, toValue } from 'vue';
+import { computed, type MaybeRefOrGetter, toValue } from 'vue';
 import { useQuery, useQueryClient } from '@tanstack/vue-query';
 
 import { fetchClient, apiClient, queryErrorStatus } from '@/lib/api-vue-query';
+import { collectPages } from '@/lib/cursor-pages';
 import type { components } from '@/generated/api';
+import { useMutationPendingFor } from '@/composables/useMutationPendingFor';
+import { useOperationStates } from '@/composables/useOperationStates';
 import { ACTIVITIES_PATH } from '@/composables/useTaskActivities';
+import { forgeOperationScope } from '@/composables/useTaskForge';
 
 export const LIST_COMMENTS_PATH =
   '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/comments' as const;
 const COMMENT_PATH =
   '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/comments/{cid}' as const;
+const COMMENT_VISIBILITY_PATH =
+  '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/comments/{cid}/visibility' as const;
 
 export type CommentThread = components['schemas']['CommentThread'];
 export type CommentReply = components['schemas']['CommentReply'];
@@ -48,11 +54,27 @@ export interface UseTaskCommentsParams {
   taskId: MaybeRefOrGetter<string>;
 }
 
+/** 1 つのコメントの編集・削除・表示制限の変更の処理中と失敗の文言 */
+export type CommentOperation = {
+  updating: boolean;
+  deleting: boolean;
+  visibilityPending: boolean;
+  updateError: string | null;
+  deleteError: string | null;
+  visibilityError: string | null;
+};
+
+function deleteFailureMessage(error: unknown) {
+  return queryErrorStatus(error) === 403
+    ? 'コメントを削除できるのは、投稿者とテナントのオーナー・Admin だけです。'
+    : apiErrorMessage(error, 'コメントを削除できませんでした');
+}
+
 /**
  * タスクコメント（一覧・投稿・編集・削除）のロジック。
  * useTaskDetail と同じ流儀: vue-query の一覧 query + apiClient.useMutation、
  * mutateAsync の Promise 側でキャッシュ更新（query key は開始時点で固定）、
- * 失敗はエラー ref に積んで表示側へ渡す。
+ * 投稿・編集・削除の失敗は宛先ごとに `useOperationStates` に持って表示側へ渡す。
  * コメントは client 取得のため、失敗してもページ本体（タスク詳細）には影響しない。
  */
 export function useTaskComments(params: UseTaskCommentsParams) {
@@ -61,20 +83,23 @@ export function useTaskComments(params: UseTaskCommentsParams) {
   const taskId = computed(() => String(toValue(params.taskId) ?? ''));
 
   const queryClient = useQueryClient();
+  const operations = useOperationStates();
 
-  /** 新規投稿の失敗。返信の失敗は replyError に分け、それぞれのフォーム直下に出す */
-  const submitError = ref<string | null>(null);
-  const replyError = ref<string | null>(null);
-  /** 返信に失敗したスレッドの ID。返信フォームの直下にエラーを出すために持つ */
-  const replyErrorThreadId = ref<string | null>(null);
-  const updateError = ref<string | null>(null);
-  const deleteError = ref<string | null>(null);
-  /** 更新・削除の対象コメント ID（進行中のみ非 null）。ボタンの disabled に使う */
-  const updatingCommentId = ref<string | null>(null);
-  const deletingCommentId = ref<string | null>(null);
-  /** 更新・削除に失敗したコメントの ID。エラーを当該コメントの中に出すために持つ */
-  const updateErrorCommentId = ref<string | null>(null);
-  const deleteErrorCommentId = ref<string | null>(null);
+  /** 投稿の宛先。新規と返信先のスレッドごとに分ける */
+  function submitKey(parentCommentId?: string | null) {
+    const scope = forgeOperationScope(tenantId.value, projectId.value, taskId.value);
+    return `${scope}comment/${parentCommentId ? `reply/${parentCommentId}` : 'new'}/`;
+  }
+  function submitFailure(summary: string, parentCommentId?: string) {
+    const state = operations.state(submitKey(parentCommentId));
+    return state?.status === 'failed' ? apiErrorMessage(state.error, summary) : null;
+  }
+
+  /** 編集・削除・表示制限の変更の宛先。コメントごとに分ける */
+  function commentKey(kind: 'update' | 'delete' | 'visibility', commentId: string) {
+    const scope = forgeOperationScope(tenantId.value, projectId.value, taskId.value);
+    return `${scope}comment/${kind}/${commentId}/`;
+  }
 
   const commentsQueryKey = computed(
     () =>
@@ -96,18 +121,27 @@ export function useTaskComments(params: UseTaskCommentsParams) {
   const commentsQuery = useQuery({
     queryKey: commentsQueryKey,
     queryFn: async ({ signal }) => {
-      const { data, error } = await fetchClient.GET(LIST_COMMENTS_PATH, {
-        params: {
-          path: {
-            tenant_id: tenantId.value!,
-            project_id: projectId.value!,
-            id: taskId.value,
+      const pages = await collectPages(async (cursor) => {
+        const { data, error, response } = await fetchClient.GET(LIST_COMMENTS_PATH, {
+          params: {
+            path: {
+              tenant_id: tenantId.value!,
+              project_id: projectId.value!,
+              id: taskId.value,
+            },
+            query: cursor ? { cursor } : {},
           },
-        },
-        signal,
-      });
-      if (error) throw error;
-      return data;
+          signal,
+        });
+        if (error) throw error;
+        return { data: data!, response };
+      }, signal);
+      const comments = pages.flatMap((page) => page.comments);
+      const mentions: Record<string, MentionedUser> = {};
+      for (const page of pages) {
+        for (const [id, user] of Object.entries(page.mentions ?? {})) mentions[id] = user;
+      }
+      return { comments, mentions };
     },
     enabled: computed(() => !!tenantId.value && !!projectId.value && !!taskId.value),
   });
@@ -124,6 +158,9 @@ export function useTaskComments(params: UseTaskCommentsParams) {
   const deleteCommentMutation = apiClient.useMutation('delete', COMMENT_PATH, {
     networkMode: 'always',
   });
+  const setCommentVisibilityMutation = apiClient.useMutation('put', COMMENT_VISIBILITY_PATH, {
+    networkMode: 'always',
+  });
 
   function taskPathParams() {
     return {
@@ -133,58 +170,105 @@ export function useTaskComments(params: UseTaskCommentsParams) {
     };
   }
 
-  /** 返信フォームを開き直すときに前回の失敗表示を消す */
-  function clearReplyError() {
-    replyError.value = null;
-    replyErrorThreadId.value = null;
+  const threads = computed<CommentThread[]>(() => commentsQuery.data.value?.comments ?? []);
+
+  // 投稿の失敗は、利用者が閉じるか送り直すまで残す（応答までに別のタスクへ移っても、戻れば出る）
+  const submitError = computed(() => submitFailure('コメントを投稿できませんでした'));
+  /** 返信の失敗（スレッドの ID → 文言）。一覧に無いスレッドの分は出さない */
+  const replyErrors = computed(() => {
+    const errors: Record<string, string> = {};
+    for (const { id } of threads.value) {
+      const message = submitFailure('返信を投稿できませんでした', id);
+      if (message) errors[id] = message;
+    }
+    return errors;
+  });
+  function dismissSubmitError() {
+    operations.dismiss(submitKey());
+  }
+  function dismissReplyError(threadId: string) {
+    operations.dismiss(submitKey(threadId));
   }
 
-  /** 編集 UI を開閉するときに前回の失敗表示を消す（clearReplyError と同型） */
-  function clearUpdateError() {
-    updateError.value = null;
-    updateErrorCommentId.value = null;
+  /**
+   * 編集・削除・表示制限の変更の処理中と失敗（コメントの ID → 状態）。何も無いコメントは入れない。
+   * 一覧に無いコメントの分は出さない。失敗は、利用者が閉じるかやり直すまで残す
+   */
+  const commentOperations = computed(() => {
+    const found: Record<string, CommentOperation> = {};
+    const ids = threads.value.flatMap((thread) => [
+      thread.id,
+      ...thread.replies.map((reply) => reply.id),
+    ]);
+    for (const id of ids) {
+      const update = operations.state(commentKey('update', id));
+      const remove = operations.state(commentKey('delete', id));
+      const visibility = operations.state(commentKey('visibility', id));
+      if (!update && !remove && !visibility) continue;
+      found[id] = {
+        updating: update?.status === 'pending',
+        deleting: remove?.status === 'pending',
+        visibilityPending: visibility?.status === 'pending',
+        updateError:
+          update?.status === 'failed'
+            ? apiErrorMessage(update.error, 'コメントを更新できませんでした')
+            : null,
+        deleteError: remove?.status === 'failed' ? deleteFailureMessage(remove.error) : null,
+        visibilityError:
+          visibility?.status === 'failed'
+            ? apiErrorMessage(visibility.error, '表示制限を変更できませんでした')
+            : null,
+      };
+    }
+    return found;
+  });
+
+  /** 編集 UI を開閉するとき、または閉じるボタンで、そのコメントの失敗表示を消す */
+  function clearUpdateError(commentId: string) {
+    operations.dismiss(commentKey('update', commentId));
   }
 
-  /** 削除確認を開閉するときに前回の失敗表示を消す（clearReplyError と同型） */
-  function clearDeleteError() {
-    deleteError.value = null;
-    deleteErrorCommentId.value = null;
+  /** 削除確認を開閉するとき、または閉じるボタンで、そのコメントの失敗表示を消す */
+  function clearDeleteError(commentId: string) {
+    operations.dismiss(commentKey('delete', commentId));
+  }
+
+  /** 閉じるボタンで、そのコメントの表示制限の変更の失敗表示を消す */
+  function clearVisibilityError(commentId: string) {
+    operations.dismiss(commentKey('visibility', commentId));
   }
 
   /**
    * 投稿。parentCommentId を渡すとそのスレッドへの返信になる。
    * 成功で true（呼び出し側が下書きを消してよい）、失敗で false（下書きを残す）。
    */
-  async function submitComment(body: string, parentCommentId?: string | null): Promise<boolean> {
+  async function submitComment(
+    body: string,
+    parentCommentId?: string | null,
+    membersOnly?: boolean,
+  ): Promise<boolean> {
     if (!tenantId.value || !projectId.value || !taskId.value) return false;
-    submitError.value = null;
-    replyError.value = null;
-    replyErrorThreadId.value = null;
     // ペイン切替などで unmount しても完走した結果を対象タスクのキャッシュへ書けるよう、
     // query key は開始時点で固定する（useTaskDetail.mutateTask と同じ理由）
     const queryKey = commentsQueryKey.value;
-    try {
+    let posted = false;
+    await operations.run(submitKey(parentCommentId), async () => {
       await createCommentMutation.mutateAsync({
         params: { path: taskPathParams() },
-        body: { body, parent_comment_id: parentCommentId ?? null },
+        body: {
+          body,
+          parent_comment_id: parentCommentId ?? null,
+          members_only: membersOnly ?? false,
+        },
       });
+      posted = true;
       // 作成レスポンス（TaskCommentResponse）は一覧のスレッド形と型が違い
       // user 情報も含まないため、一覧を invalidate して取り直す。
       // 待たない。成否は POST で決まり、取り直しの遅延・失敗・一時停止で入力欄を止めない
       // （invalidateQueries は取り直しの失敗で reject しない）
       void invalidateAfterCommentMutation(queryKey);
-      return true;
-    } catch (error) {
-      // 失敗の出し先をフォームごとに分ける: 返信の失敗を最下部の新規投稿
-      // フォームに出すと、失敗した場所から離れて気づけない
-      if (parentCommentId) {
-        replyError.value = apiErrorMessage(error, '返信を投稿できませんでした');
-        replyErrorThreadId.value = parentCommentId;
-      } else {
-        submitError.value = apiErrorMessage(error, 'コメントを投稿できませんでした');
-      }
-      return false;
-    }
+    });
+    return posted;
   }
 
   /**
@@ -200,56 +284,60 @@ export function useTaskComments(params: UseTaskCommentsParams) {
     ]);
   }
 
-  /** 編集。成功で true（呼び出し側が編集 UI を閉じてよい）、失敗で false。 */
+  /**
+   * 編集。成功で true（呼び出し側が編集 UI を閉じてよい）、失敗と、同じコメントの応答待ちで false。
+   * 失敗は宛先ごとに残るので、応答までに別のタスクへ移っても、戻ればそのコメントに出る
+   */
   async function updateComment(commentId: string, body: string): Promise<boolean> {
     if (!tenantId.value || !projectId.value || !taskId.value) return false;
-    updateError.value = null;
-    updateErrorCommentId.value = null;
-    updatingCommentId.value = commentId;
     const queryKey = commentsQueryKey.value;
-    try {
-      await updateCommentMutation.mutateAsync({
-        params: { path: { ...taskPathParams(), cid: commentId } },
-        body: { body },
-      });
+    const path = { ...taskPathParams(), cid: commentId };
+    let updated = false;
+    await operations.run(commentKey('update', commentId), async () => {
+      await updateCommentMutation.mutateAsync({ params: { path }, body: { body } });
+      updated = true;
+      // invalidateQueries は取り直しの失敗で reject しないので、要求の失敗だけが残る
       await invalidateAfterCommentMutation(queryKey);
-      return true;
-    } catch (error) {
-      updateError.value = apiErrorMessage(error, 'コメントを更新できませんでした');
-      updateErrorCommentId.value = commentId;
-      return false;
-    } finally {
-      if (updatingCommentId.value === commentId) updatingCommentId.value = null;
-    }
+    });
+    return updated;
   }
 
-  /** 削除。成功で true、失敗で false。 */
+  /**
+   * コメントの表示制限を切り替える。成功で true、失敗と、同じコメントの応答待ちで false。
+   * 失敗は宛先ごとに残るので、応答までに別のタスクへ移っても、戻ればそのコメントに出る
+   */
+  async function setCommentVisibility(commentId: string, membersOnly: boolean): Promise<boolean> {
+    if (!tenantId.value || !projectId.value || !taskId.value) return false;
+    const queryKey = commentsQueryKey.value;
+    const path = { ...taskPathParams(), cid: commentId };
+    let changed = false;
+    await operations.run(commentKey('visibility', commentId), async () => {
+      await setCommentVisibilityMutation.mutateAsync({
+        params: { path },
+        body: { members_only: membersOnly },
+      });
+      changed = true;
+      await invalidateAfterCommentMutation(queryKey);
+    });
+    return changed;
+  }
+
+  /** 削除。成功で true、失敗と、同じコメントの応答待ちで false。 */
   async function deleteComment(commentId: string): Promise<boolean> {
     if (!tenantId.value || !projectId.value || !taskId.value) return false;
-    deleteError.value = null;
-    deleteErrorCommentId.value = null;
-    deletingCommentId.value = commentId;
     const queryKey = commentsQueryKey.value;
-    try {
-      await deleteCommentMutation.mutateAsync({
-        params: { path: { ...taskPathParams(), cid: commentId } },
-      });
+    const path = { ...taskPathParams(), cid: commentId };
+    let deleted = false;
+    await operations.run(commentKey('delete', commentId), async () => {
+      await deleteCommentMutation.mutateAsync({ params: { path } });
+      deleted = true;
       await invalidateAfterCommentMutation(queryKey);
-      return true;
-    } catch (error) {
-      deleteError.value =
-        queryErrorStatus(error) === 403
-          ? 'コメントを削除できるのは、投稿者とテナントのオーナー・Admin だけです。'
-          : apiErrorMessage(error, 'コメントを削除できませんでした');
-      deleteErrorCommentId.value = commentId;
-      return false;
-    } finally {
-      if (deletingCommentId.value === commentId) deletingCommentId.value = null;
-    }
+    });
+    return deleted;
   }
 
   return {
-    threads: computed<CommentThread[]>(() => commentsQuery.data.value?.comments ?? []),
+    threads,
     /** 本文の `<@利用者ID>` の印から引ける表示情報（名前・アイコン・退会や対象外か） */
     mentions: computed<Record<string, MentionedUser>>(
       () => commentsQuery.data.value?.mentions ?? {},
@@ -260,21 +348,18 @@ export function useTaskComments(params: UseTaskCommentsParams) {
     refetchComments: () => {
       void commentsQuery.refetch();
     },
-    submitPending: computed(() => createCommentMutation.isPending.value),
+    submitPending: useMutationPendingFor(['post', LIST_COMMENTS_PATH], taskPathParams),
     submitError,
-    replyError,
-    replyErrorThreadId,
-    updatingCommentId,
-    updateError,
-    updateErrorCommentId,
-    deletingCommentId,
-    deleteError,
-    deleteErrorCommentId,
-    clearReplyError,
+    replyErrors,
+    commentOperations,
+    dismissSubmitError,
+    dismissReplyError,
     clearUpdateError,
     clearDeleteError,
+    clearVisibilityError,
     submitComment,
     updateComment,
     deleteComment,
+    setCommentVisibility,
   };
 }

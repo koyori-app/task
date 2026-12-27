@@ -6,7 +6,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, useTemplateRef, wa
 import CommentEditor from '@/components/tasks/CommentEditor.vue';
 import TaskActivityEntry from '@/components/tasks/TaskActivityEntry.vue';
 import TaskCommentItem from '@/components/tasks/TaskCommentItem.vue';
-import { Button, Skeleton, Spinner } from '@koyori-app/ui-vue';
+import { Alert, Button, Skeleton, Spinner } from '@koyori-app/ui-vue';
 import {
   beginCommentDraftSend,
   getCommentDraft,
@@ -17,7 +17,7 @@ import { useAuthStore } from '@/stores/auth';
 import { useNow } from '@/composables/useNow';
 import { useProjectFileUpload } from '@/composables/useProjectFileUpload';
 import type { ReactionController } from '@/composables/useReactions';
-import type { CommentThread } from '@/composables/useTaskComments';
+import type { CommentOperation, CommentThread } from '@/composables/useTaskComments';
 import { buildTimeline, type ActivityFilter, type ActivityLookups } from '@/lib/activity-timeline';
 import type { MentionCandidate, MentionTable } from '@/lib/comment-mention';
 import type { ActivityItem } from '@/lib/task-activity';
@@ -78,40 +78,89 @@ const props = defineProps<{
   submitPending?: boolean;
   /** 新規投稿の失敗。新規投稿フォームの直下に出す */
   submitError?: string | null;
+  /** 返信の失敗（スレッドの ID → 文言）。そのスレッドの中と、一覧の入力欄の下に出す */
+  replyErrors?: Record<string, string>;
   /**
-   * 返信の失敗。`replyErrorThreadId` のスレッドの中にだけ出す。
-   *
-   * 新規投稿の `submitError` と表示の文脈を分ける（片方の失敗がもう片方の
-   * 入力欄の下に出ると、どちらが失敗したのか分からない）。
+   * 編集・削除・表示制限の変更の処理中と失敗（コメントの ID → 状態）。失敗は当該コメントの中に出し、
+   * スレッドの中の返信の分は一覧の入力欄の下にも出す
    */
-  replyError?: string | null;
-  replyErrorThreadId?: string | null;
-  /** 更新リクエスト進行中のコメント ID */
-  updatingCommentId?: string | null;
-  /** 更新失敗のメッセージと対象コメント ID（当該コメントの中に出す） */
-  updateError?: string | null;
-  updateErrorCommentId?: string | null;
-  /** 削除リクエスト進行中のコメント ID */
-  deletingCommentId?: string | null;
-  /** 削除失敗のメッセージと対象コメント ID（当該コメントの中に出す） */
-  deleteError?: string | null;
-  deleteErrorCommentId?: string | null;
+  commentOperations?: Record<string, CommentOperation>;
   /**
    * 投稿の確定（useTaskComments.submitComment）。成功で true を返したら
    * 下書きを消す。失敗時は下書きを残し、submitError が拒否理由を表示する。
    */
-  onSubmit: (body: string, parentCommentId?: string | null) => Promise<boolean>;
+  onSubmit: (
+    body: string,
+    parentCommentId?: string | null,
+    membersOnly?: boolean,
+  ) => Promise<boolean>;
   /** 編集の確定（useTaskComments.updateComment） */
   onUpdate: (commentId: string, body: string) => Promise<boolean>;
   /** 削除の確定（useTaskComments.deleteComment） */
   onDelete: (commentId: string) => Promise<boolean>;
-  /** 返信フォームを開き直すときに前回の失敗表示を消す（useTaskComments.clearReplyError） */
-  onClearReplyError?: () => void;
-  /** 編集 UI の開閉で前回の失敗表示を消す（useTaskComments.clearUpdateError） */
-  onClearUpdateError?: () => void;
-  /** 削除確認の開閉で前回の失敗表示を消す（useTaskComments.clearDeleteError） */
-  onClearDeleteError?: () => void;
+  /** 新規投稿の失敗を閉じる（useTaskComments.dismissSubmitError） */
+  onDismissSubmitError?: () => void;
+  /** 返信の失敗を閉じる（useTaskComments.dismissReplyError） */
+  onDismissReplyError?: (threadId: string) => void;
+  /** 編集 UI の開閉と閉じるボタンで、そのコメントの失敗表示を消す（useTaskComments.clearUpdateError） */
+  onClearUpdateError?: (commentId: string) => void;
+  /** 削除確認の開閉と閉じるボタンで、そのコメントの失敗表示を消す（useTaskComments.clearDeleteError） */
+  onClearDeleteError?: (commentId: string) => void;
+  /** コメントの表示制限の変更（useTaskComments.setCommentVisibility） */
+  onSetCommentVisibility?: (commentId: string, membersOnly: boolean) => Promise<boolean>;
+  /** 閉じるボタンで、そのコメントの表示制限の変更の失敗表示を消す（useTaskComments.clearVisibilityError） */
+  onClearVisibilityError?: (commentId: string) => void;
 }>();
+
+/**
+ * スレッドの中の返信の編集・削除・表示制限の変更の失敗。一覧にも出す。別のタスクへ移って戻るとスレッドが
+ * 閉じていて、返信の中だけでは気づけない。絞り込みが「履歴」で親コメントの行を描かない
+ * ときは、親の分も出す
+ */
+const replyOperationFailures = computed(() => {
+  const failures: {
+    key: string;
+    threadId: string;
+    message: string;
+    dismissLabel: string;
+    dismiss?: () => void;
+  }[] = [];
+  const { onClearUpdateError, onClearDeleteError, onClearVisibilityError } = props;
+  for (const thread of props.threads) {
+    const comments = showsComments.value ? thread.replies : [thread, ...thread.replies];
+    for (const { id } of comments) {
+      const operation = props.commentOperations?.[id];
+      if (operation?.updateError) {
+        failures.push({
+          key: `update/${id}`,
+          threadId: thread.id,
+          message: operation.updateError,
+          dismissLabel: 'コメントの更新の失敗を閉じる',
+          dismiss: onClearUpdateError && (() => onClearUpdateError(id)),
+        });
+      }
+      if (operation?.deleteError) {
+        failures.push({
+          key: `delete/${id}`,
+          threadId: thread.id,
+          message: operation.deleteError,
+          dismissLabel: 'コメントの削除の失敗を閉じる',
+          dismiss: onClearDeleteError && (() => onClearDeleteError(id)),
+        });
+      }
+      if (operation?.visibilityError) {
+        failures.push({
+          key: `visibility/${id}`,
+          threadId: thread.id,
+          message: operation.visibilityError,
+          dismissLabel: '表示制限の変更の失敗を閉じる',
+          dismiss: onClearVisibilityError && (() => onClearVisibilityError(id)),
+        });
+      }
+    }
+  }
+  return failures;
+});
 
 /**
  * 開いているスレッドの ID。
@@ -122,6 +171,13 @@ const props = defineProps<{
 const composer = useTemplateRef<InstanceType<typeof CommentEditor>>('composer');
 
 const openThreadId = defineModel<string | null>('openThreadId', { default: null });
+/**
+ * 失敗を消す関数に、描画した時点のコメント ID を固定する。`TaskCommentItem` は保存の応答の後にも
+ * これを呼ぶので、呼ばれた時点の `openThread` を読むと、閉じた後や別のスレッドの ID になる
+ */
+const bindCommentId = (handler: ((commentId: string) => void) | undefined, commentId: string) =>
+  handler && (() => handler(commentId));
+
 const openThread = computed(() => props.threads.find((thread) => thread.id === openThreadId.value));
 
 /**
@@ -153,7 +209,7 @@ const uploadFile = useProjectFileUpload(
 const composerSending = computed(() =>
   isCommentDraftSending(userId.value, draftTaskKey.value, openThreadId.value),
 );
-/** 入力欄を止めるか。今の宛先が送信中か、このペインの POST が進行中 */
+/** 入力欄を止めるか。今の宛先が送信中か、今のタスクへの POST が進行中 */
 const composerBusy = computed(() => !!props.submitPending || composerSending.value);
 
 /** 入力欄が貼り付けたファイルを上げている最中か。その間は送信を止める（途中の本文を送らない） */
@@ -243,14 +299,11 @@ watch([sections, openThread], () => void nextTick(syncScroll));
 watch([() => props.filter, openThreadId], () => {
   pinnedToBottom = true;
 });
-watch(
-  () => props.taskId,
-  () => {
-    pinnedToBottom = true;
-    distanceFromBottom = null;
-    void nextTick(syncScroll);
-  },
-);
+watch([() => props.tenantId, () => props.projectId, () => props.taskId], () => {
+  pinnedToBottom = true;
+  distanceFromBottom = null;
+  void nextTick(syncScroll);
+});
 
 let resizeObserver: ResizeObserver | undefined;
 onMounted(() => {
@@ -261,6 +314,8 @@ onMounted(() => {
 });
 onBeforeUnmount(() => resizeObserver?.disconnect());
 
+/** 新規投稿・返信をメンバーのみにするか（送信中は変えられない） */
+const newMembersOnly = ref(false);
 /** 入力欄はふだん 1 行にして一覧の場所を空ける。書いている間と下書きがある間は広げる */
 const composerFocused = ref(false);
 const composerExpanded = computed(() => composerFocused.value || !!newDraft.value.trim());
@@ -286,20 +341,27 @@ async function submitDraft() {
   pinnedToBottom = true;
   let posted = false;
   try {
-    posted = threadId ? await props.onSubmit(body, threadId) : await props.onSubmit(body);
+    posted = threadId
+      ? await props.onSubmit(body, threadId, newMembersOnly.value)
+      : await props.onSubmit(body, undefined, newMembersOnly.value);
+    if (posted) newMembersOnly.value = false;
   } finally {
     // 送信中の解除と下書きの消去は同じ呼び出しで行う（下書きが残ったまま打てる瞬間を作らない）
     finishSend(posted);
   }
 }
 
+/** 表示制限の変更。コメント ID は描画した時点のものを固定する（bindCommentId と同じ理由） */
+function bindVisibility(commentId: string) {
+  const handler = props.onSetCommentVisibility;
+  return handler && ((membersOnly: boolean) => handler(commentId, membersOnly));
+}
+
 function showThread(threadId: string) {
-  props.onClearReplyError?.();
   openThreadId.value = threadId;
 }
 
 function backToList() {
-  props.onClearReplyError?.();
   openThreadId.value = null;
 }
 
@@ -339,7 +401,9 @@ async function deleteThread(threadId: string) {
       <div ref="feedContent" class="mt-auto flex flex-col gap-0.5">
         <!-- スレッド表示。列ごと切り替える -->
         <template v-if="openThread">
+          <!-- key: 別のスレッドへ切り替えたら作り直す。応答待ちの編集が、切り替えた先のコメントの失敗を消さない -->
           <TaskCommentItem
+            :key="openThread.id"
             :comment="openThread"
             :current-user-id="currentUserId"
             :is-tenant-admin="isTenantAdmin"
@@ -350,14 +414,18 @@ async function deleteThread(threadId: string) {
             :tenant-id="tenantId"
             :project-id="projectId"
             :reaction-controller="reactionController"
-            :updating="updatingCommentId === openThread.id"
-            :deleting="deletingCommentId === openThread.id"
-            :update-error="updateErrorCommentId === openThread.id ? updateError : null"
-            :delete-error="deleteErrorCommentId === openThread.id ? deleteError : null"
+            :updating="commentOperations?.[openThread.id]?.updating"
+            :deleting="commentOperations?.[openThread.id]?.deleting"
+            :update-error="commentOperations?.[openThread.id]?.updateError"
+            :delete-error="commentOperations?.[openThread.id]?.deleteError"
             :on-update="(body) => onUpdate(openThread!.id, body)"
             :on-delete="() => deleteThread(openThread!.id)"
-            :on-clear-update-error="onClearUpdateError"
-            :on-clear-delete-error="onClearDeleteError"
+            :on-clear-update-error="bindCommentId(onClearUpdateError, openThread.id)"
+            :on-clear-delete-error="bindCommentId(onClearDeleteError, openThread.id)"
+            :visibility-pending="commentOperations?.[openThread.id]?.visibilityPending"
+            :visibility-error="commentOperations?.[openThread.id]?.visibilityError"
+            :on-set-visibility="bindVisibility(openThread.id)"
+            :on-clear-visibility-error="bindCommentId(onClearVisibilityError, openThread.id)"
           />
 
           <p v-if="openThread.replies.length" class="px-2 pt-2 pb-1 text-xs text-muted-foreground">
@@ -377,22 +445,27 @@ async function deleteThread(threadId: string) {
             :tenant-id="tenantId"
             :project-id="projectId"
             :reaction-controller="reactionController"
-            :updating="updatingCommentId === reply.id"
-            :deleting="deletingCommentId === reply.id"
-            :update-error="updateErrorCommentId === reply.id ? updateError : null"
-            :delete-error="deleteErrorCommentId === reply.id ? deleteError : null"
+            :updating="commentOperations?.[reply.id]?.updating"
+            :deleting="commentOperations?.[reply.id]?.deleting"
+            :update-error="commentOperations?.[reply.id]?.updateError"
+            :delete-error="commentOperations?.[reply.id]?.deleteError"
             :on-update="(body) => onUpdate(reply.id, body)"
             :on-delete="() => onDelete(reply.id)"
-            :on-clear-update-error="onClearUpdateError"
-            :on-clear-delete-error="onClearDeleteError"
+            :on-clear-update-error="onClearUpdateError && (() => onClearUpdateError?.(reply.id))"
+            :on-clear-delete-error="onClearDeleteError && (() => onClearDeleteError?.(reply.id))"
+            :visibility-pending="commentOperations?.[reply.id]?.visibilityPending"
+            :visibility-error="commentOperations?.[reply.id]?.visibilityError"
+            :on-set-visibility="bindVisibility(reply.id)"
+            :on-clear-visibility-error="bindCommentId(onClearVisibilityError, reply.id)"
           />
 
-          <p
-            v-if="replyError && replyErrorThreadId === openThread.id"
-            class="px-2 text-xs text-destructive"
-          >
-            {{ replyError }}
-          </p>
+          <Alert
+            v-if="replyErrors?.[openThread.id]"
+            class="mx-2"
+            :message="replyErrors[openThread.id]"
+            dismiss-label="返信の失敗を閉じる"
+            :on-dismiss="onDismissReplyError && (() => onDismissReplyError?.(openThread!.id))"
+          />
         </template>
 
         <template v-else>
@@ -463,14 +536,24 @@ async function deleteThread(threadId: string) {
                   :tenant-id="tenantId"
                   :project-id="projectId"
                   :reaction-controller="reactionController"
-                  :updating="updatingCommentId === entry.thread.id"
-                  :deleting="deletingCommentId === entry.thread.id"
-                  :update-error="updateErrorCommentId === entry.thread.id ? updateError : null"
-                  :delete-error="deleteErrorCommentId === entry.thread.id ? deleteError : null"
+                  :updating="commentOperations?.[entry.thread.id]?.updating"
+                  :deleting="commentOperations?.[entry.thread.id]?.deleting"
+                  :update-error="commentOperations?.[entry.thread.id]?.updateError"
+                  :delete-error="commentOperations?.[entry.thread.id]?.deleteError"
                   :on-update="(body) => onUpdate(entry.thread.id, body)"
                   :on-delete="() => deleteThread(entry.thread.id)"
-                  :on-clear-update-error="onClearUpdateError"
-                  :on-clear-delete-error="onClearDeleteError"
+                  :on-clear-update-error="
+                    onClearUpdateError && (() => onClearUpdateError?.(entry.thread.id))
+                  "
+                  :on-clear-delete-error="
+                    onClearDeleteError && (() => onClearDeleteError?.(entry.thread.id))
+                  "
+                  :visibility-pending="commentOperations?.[entry.thread.id]?.visibilityPending"
+                  :visibility-error="commentOperations?.[entry.thread.id]?.visibilityError"
+                  :on-set-visibility="bindVisibility(entry.thread.id)"
+                  :on-clear-visibility-error="
+                    bindCommentId(onClearVisibilityError, entry.thread.id)
+                  "
                 >
                   <!--
                     削除済みスレッドには返信できない（backend の create_comment が 400 で弾く）が、
@@ -552,15 +635,26 @@ async function deleteThread(threadId: string) {
           @submit="submitDraft"
         />
         <div v-show="composerExpanded" class="flex items-center justify-between gap-1 p-0.5">
-          <Button
-            type="button"
-            variant="ghost"
-            ariaLabel="メンション"
-            :disabled="composerBusy"
-            @click="composer?.openMentionPicker()"
-          >
-            <template #icon><AtSign class="size-4" aria-hidden="true" /></template>
-          </Button>
+          <div class="flex items-center gap-1">
+            <Button
+              type="button"
+              variant="ghost"
+              ariaLabel="メンション"
+              :disabled="composerBusy"
+              @click="composer?.openMentionPicker()"
+            >
+              <template #icon><AtSign class="size-4" aria-hidden="true" /></template>
+            </Button>
+            <label class="flex items-center gap-1 text-xs text-muted-foreground">
+              <input
+                v-model="newMembersOnly"
+                type="checkbox"
+                :disabled="composerBusy"
+                aria-label="メンバーのみ"
+              />
+              メンバーのみ
+            </label>
+          </div>
           <Button
             type="submit"
             :ariaLabel="composerBusy ? '送信中' : openThread ? '返信する' : 'コメントする'"
@@ -577,10 +671,37 @@ async function deleteThread(threadId: string) {
         新規投稿の失敗は一覧の文脈でだけ出す。入力欄は一覧とスレッドで共有なので、
         そのまま出すとスレッドを開いた瞬間「まだ送っていない返信が失敗した」ように見える。
         消さずに隠すのは、下書きと同じで一覧へ戻れば理由がまた読めるようにするため。
+        返信の失敗は一覧にも出す。別のタスクへ移って戻るとスレッドが閉じていて、中だけでは気づけない。
       -->
-      <p v-if="submitError && !openThread" class="mt-1 text-xs text-destructive">
-        {{ submitError }}
-      </p>
+      <template v-if="!openThread">
+        <Alert
+          v-if="submitError"
+          class="mt-1"
+          :message="submitError"
+          dismiss-label="投稿の失敗を閉じる"
+          :on-dismiss="onDismissSubmitError"
+        />
+        <Alert
+          v-for="(message, threadId) in replyErrors"
+          :key="threadId"
+          class="mt-1"
+          :message="message"
+          retry-label="スレッドを開く"
+          :on-retry="() => showThread(threadId)"
+          dismiss-label="返信の失敗を閉じる"
+          :on-dismiss="onDismissReplyError && (() => onDismissReplyError?.(threadId))"
+        />
+        <Alert
+          v-for="failure in replyOperationFailures"
+          :key="failure.key"
+          class="mt-1"
+          :message="failure.message"
+          retry-label="スレッドを開く"
+          :on-retry="() => showThread(failure.threadId)"
+          :dismiss-label="failure.dismissLabel"
+          :on-dismiss="failure.dismiss"
+        />
+      </template>
     </form>
   </section>
 </template>
