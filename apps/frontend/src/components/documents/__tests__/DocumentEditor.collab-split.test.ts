@@ -104,13 +104,15 @@ const texts = (editor: Editor) => {
 const MENTION = markerOf('00000000-0000-4000-8000-000000000001');
 const IMAGE = '![図](https://example.com/a.png)';
 
-/** 段落ごとの中身。画像は「画」、メンションは「@」で表す */
+const SIGNS: Record<string, string> = { image: '画', hardBreak: '改' };
+
+/** 段落ごとの中身。画像は「画」、改行は「改」、メンションは「@」で表す */
 const inlines = (editor: Editor) => {
   const blocks: string[] = [];
   editor.state.doc.forEach((block) => {
     let text = '';
     block.forEach((node) => {
-      text += node.isText ? node.text : node.type.name === 'image' ? '画' : '@';
+      text += node.isText ? node.text : (SIGNS[node.type.name] ?? '@');
     });
     blocks.push(text);
   });
@@ -484,6 +486,71 @@ describe('DocumentEditor: 他の人が入力している段落の途中で改行
       expect(inlines(upper())).toEqual(expected);
     },
   );
+
+  it.each([
+    ['画像の直後', `あいう${IMAGE}\n`, 'end', ['あ', 'いう画zx']],
+    ['メンションの直後', `あいう${MENTION}\n`, 'end', ['あ', 'いう@zx']],
+    ['改行の直後', 'あいう\n', 'end', ['あ', 'いう改zx']],
+    ['行内の要素 2 つの間', `あいう${IMAGE}${MENTION}\n`, 5, ['あ', 'いう画zx@']],
+  ] as const)(
+    '分割と左の要素の直後への挿入がまとめて届いても、続きの入力はその要素の直後に入る: %s',
+    async (name, markdown, caret, expected) => {
+      const { upper, lower, docs, relay, focusLower } = await pair(markdown);
+      if (name === '改行の直後') {
+        upper().commands.insertContentAt(4, { type: 'hardBreak' });
+        relay();
+        await flushPromises();
+      }
+      await focusLower(caret);
+      const updates: Uint8Array[] = [];
+      docs[0].on('update', (update: Uint8Array) => updates.push(update));
+      upper().commands.setTextSelection(2);
+      press(upper(), 'Enter');
+      // 前半「あ」の段落が 3 で終わり、後半は 4 から始まる。「いう」と要素の直後は 7
+      upper().commands.insertContentAt(7, 'x');
+      Y.applyUpdate(docs[1], Y.mergeUpdates(updates), 'relay');
+      await flushPromises();
+      lower().commands.insertContent('z');
+      relay();
+      await flushPromises();
+      expect(inlines(lower())).toEqual(expected);
+      expect(inlines(upper())).toEqual(expected);
+    },
+  );
+
+  it.each([
+    ['末尾への追記', 5, 'あいう画zx'],
+    ['先頭への挿入', 1, 'xあいう画z'],
+  ])(
+    '分割の無い変更では、画像の直後のカーソルは画像の直後に残る: %s',
+    async (_name, at, expected) => {
+      const { upper, lower, relay, focusLower } = await pair(`あいう${IMAGE}\n`);
+      await focusLower('end');
+      upper().commands.insertContentAt(at, 'x');
+      relay();
+      await flushPromises();
+      lower().commands.insertContent('z');
+      relay();
+      await flushPromises();
+      expect(inlines(lower())).toEqual([expected]);
+      expect(inlines(upper())).toEqual([expected]);
+    },
+  );
+
+  it('同じノードを共有する複製が別の段落にあっても、カーソルは元の段落に残る', async () => {
+    const { upper, lower, relay, focusLower } = await pair(`かき\n\nあいう${IMAGE}\n`);
+    const image = lower().state.doc.child(1).lastChild!;
+    lower().view.dispatch(lower().state.tr.insert(3, image));
+    relay();
+    await flushPromises();
+    await focusLower('end');
+    expect(lower().state.doc.child(0).lastChild).toBe(lower().state.doc.child(1).lastChild);
+    upper().commands.insertContentAt(upper().state.doc.content.size - 1, 'x');
+    relay();
+    await flushPromises();
+    lower().commands.insertContent('z');
+    expect(inlines(lower())).toEqual(['かき画', 'あいう画zx']);
+  });
 
   it('打ち込んだ直後のメンションでも、続きの入力はその直後に入る', async () => {
     const { upper, lower, relay, focusLower } = await pair('あいう\n');

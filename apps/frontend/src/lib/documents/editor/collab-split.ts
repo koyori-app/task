@@ -202,14 +202,24 @@ export const CollabSplit = Extension.create<{ awareness: Awareness | null }>({
           if (before.type !== 'text') return null;
           // 行内の要素の直後の位置は、左の要素を指さない。結び付けは残った Yjs の要素に同じ PM の
           // ノードを使い回し、写しには新しいノードを作るので、左のノードが同一かで見分ける
-          const kept = (position: Y.RelativePosition, $was: ResolvedPos) => {
+          const kept = (position: Y.RelativePosition, $was: ResolvedPos, $now: ResolvedPos) => {
             const at = absolute(sync, position);
-            if (at === null || onLivingChar(sync.doc, position)) return at;
+            if (onLivingChar(sync.doc, position)) return at;
             const left = $was.nodeBefore;
-            return left && !left.isText && state.doc.resolve(at).nodeBefore === left ? at : null;
+            if (!left || left.isText) return null;
+            if (at !== null && state.doc.resolve(at).nodeBefore === left) return at;
+            // 左の要素の後ろに字が増えると、位置は要素の直後を指さなくなるので、要素そのものを探す。
+            // カーソルが要素と同じ段落に残っていれば動かさない
+            const found: number[] = [];
+            state.doc.descendants((node, pos) => {
+              if (node === left) found.push(pos + node.nodeSize);
+            });
+            if (found.some((after) => state.doc.resolve(after).sameParent($now))) return $now.pos;
+            // エディタの中で複製した要素は同じノードを共有し得るので、1 つに決まるときだけ使う
+            return found.length === 1 ? found[0]! : null;
           };
-          const anchor = kept(before.anchor, old.selection.$anchor);
-          const head = kept(before.head, old.selection.$head);
+          const anchor = kept(before.anchor, old.selection.$anchor, state.selection.$anchor);
+          const head = kept(before.head, old.selection.$head, state.selection.$head);
           if (anchor === null || head === null) return null;
           if (anchor === state.selection.anchor && head === state.selection.head) return null;
           return state.tr.setSelection(
