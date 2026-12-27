@@ -805,15 +805,28 @@ describe('TaskForgeSection', () => {
       });
       const queryClient = new QueryClient();
       const Host = defineComponent({
-        props: { taskId: String, taskUpdatedAt: String },
-        setup: (hostProps) => () => [
-          h(TaskImplementationPullRequests, { ...props, taskId: hostProps.taskId! }),
-          h(TaskForgeSection, {
-            ...props,
-            taskId: hostProps.taskId!,
-            taskUpdatedAt: hostProps.taskUpdatedAt,
-          }),
-        ],
+        props: {
+          taskId: String,
+          taskUpdatedAt: String,
+          tenantId: { type: String, default: props.tenantId },
+          shown: { type: Boolean, default: true },
+        },
+        setup: (hostProps) => () =>
+          hostProps.shown
+            ? [
+                h(TaskImplementationPullRequests, {
+                  ...props,
+                  tenantId: hostProps.tenantId,
+                  taskId: hostProps.taskId!,
+                }),
+                h(TaskForgeSection, {
+                  ...props,
+                  tenantId: hostProps.tenantId,
+                  taskId: hostProps.taskId!,
+                  taskUpdatedAt: hostProps.taskUpdatedAt,
+                }),
+              ]
+            : [],
       });
       const wrapper = mount(Host, {
         props: { taskId: 'TASK-1', taskUpdatedAt: 'v1' },
@@ -932,6 +945,60 @@ describe('TaskForgeSection', () => {
       await vi.advanceTimersByTimeAsync(100);
       expect(retryButton(wrapper)).toBeDefined();
       expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+    });
+
+    /** 再試行の POST を 1 件ずつ待たせ、送った順に答えられるようにする */
+    function heldPushes() {
+      const held: ((response: Response) => void)[] = [];
+      return {
+        push: () => new Promise<Response>((resolve) => held.push(resolve)),
+        reject: (index: number) =>
+          held[index]!(Response.json({ message: 'forbidden' }, { status: 403 })),
+      };
+    }
+
+    it('応答待ちの間に別のタスクで再試行して戻っても、元のタスクは応答待ちのまま、届いた失敗を出す', async () => {
+      const pushes = heldPushes();
+      const { wrapper } = await mountPolling(() => forgeOf(failed), pushes.push);
+      await retryButton(wrapper)!.trigger('click');
+      await vi.advanceTimersByTimeAsync(0);
+
+      await wrapper.setProps({ taskId: 'TASK-2' });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(retryButton(wrapper)!.attributes('disabled')).toBeUndefined();
+      await retryButton(wrapper)!.trigger('click');
+      await vi.advanceTimersByTimeAsync(0);
+
+      await wrapper.setProps({ taskId: 'TASK-1' });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(retryButton(wrapper)!.attributes('disabled')).toBeDefined();
+      pushes.reject(0);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(wrapper.get('[role="alert"]').text()).toBe('もう一度反映できませんでした');
+      expect(retryButton(wrapper)!.attributes('disabled')).toBeUndefined();
+    });
+
+    it('閉じて開き直しても処理中と閉じていた間の失敗を出し、別のテナントの同じタスクへは持ち越さない', async () => {
+      const pushes = heldPushes();
+      const { wrapper } = await mountPolling(() => forgeOf(failed), pushes.push);
+      await retryButton(wrapper)!.trigger('click');
+      await vi.advanceTimersByTimeAsync(0);
+
+      await wrapper.setProps({ tenantId: 'tenant-2' });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(retryButton(wrapper)!.attributes('disabled')).toBeUndefined();
+      await wrapper.setProps({ tenantId: 'tenant-1', shown: false });
+      await vi.advanceTimersByTimeAsync(0);
+      await wrapper.setProps({ shown: true });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(retryButton(wrapper)!.attributes('disabled')).toBeDefined();
+
+      await wrapper.setProps({ shown: false });
+      pushes.reject(0);
+      await vi.advanceTimersByTimeAsync(100);
+      await wrapper.setProps({ shown: true });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(wrapper.get('[role="alert"]').text()).toBe('もう一度反映できませんでした');
     });
 
     const failedAgain = { ...failed, push_failed_at: '2026-10-03T00:00:00Z' };

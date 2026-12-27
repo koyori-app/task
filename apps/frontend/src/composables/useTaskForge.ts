@@ -16,7 +16,6 @@ const ROLE_PATH =
 
 type TaskForge = components['schemas']['TaskForgeResponse'];
 export type TaskForgePullRequest = components['schemas']['TaskForgePullRequest'];
-type TaskForgeResponse = components['schemas']['TaskForgeResponse'];
 export type PullRequestRole = 'implementation' | 'mention';
 
 /** Issue と結び付いたタスクの取り直しの間隔。書き戻しの結果を待つ間は短くする */
@@ -91,7 +90,7 @@ export function forgeOperationScope(
 
 /**
  * Issue へ反映できなかったタスクの書き戻しをもう一度要求する操作。内容は送らず、タスクの
- * キャッシュにも触らない。
+ * キャッシュにも触らない。処理中と失敗は宛先ごとに `useOperationStates` が持つ。
  */
 export function useTaskForgeIssueRetry(
   params: TaskForgeParams & {
@@ -100,43 +99,55 @@ export function useTaskForgeIssueRetry(
   },
 ) {
   const queryClient = useQueryClient();
+  const operations = useOperationStates();
   const mutation = apiClient.useMutation('post', ISSUE_PUSH_PATH);
-  // オーバーレイと右ペインは別のタスクへ移っても同じインスタンスなので、どのタスクの結果かを持つ
-  const attempt = ref<{
-    taskId: string;
-    failedAt: string | null | undefined;
-    pending: boolean;
-    error: string | null;
-  } | null>(null);
-  const current = computed(() =>
-    attempt.value?.taskId === toValue(params.taskId) ? attempt.value : null,
+  const scope = computed(() =>
+    forgeOperationScope(
+      toValue(params.tenantId),
+      toValue(params.projectId),
+      toValue(params.taskId),
+    ),
   );
+  const state = computed(() => operations.state(`${scope.value}issue-push/`));
 
   async function retry() {
     const tenantId = toValue(params.tenantId);
     const projectId = toValue(params.projectId);
     const taskId = toValue(params.taskId);
-    if (!tenantId || !projectId || current.value?.pending) return;
-    attempt.value = { taskId, failedAt: toValue(params.failedAt), pending: true, error: null };
-    const mine = attempt.value;
-    try {
-      await mutation.mutateAsync({
-        params: { path: { tenant_id: tenantId, project_id: projectId, id: taskId } },
-      });
-    } catch {
-      mine.error = 'もう一度反映できませんでした';
-    }
-    // 409（別の画面が先に要求したなど）でも今の状態を出す
-    await queryClient.invalidateQueries({ queryKey: ['get', FORGE_PATH] });
-    mine.pending = false;
+    if (!tenantId || !projectId) return;
+    // 押したときの失敗の時刻はキーでなく失敗の値に載せる（キーに入れるとタスク単位の排他が割れる）
+    const failedAt = toValue(params.failedAt);
+    // 409（別の画面が先に要求したなど）でも今の状態を出す。取り直すまで処理中のままにする
+    const invalidate = () => queryClient.invalidateQueries({ queryKey: ['get', FORGE_PATH] });
+    await operations.run(
+      `${forgeOperationScope(tenantId, projectId, taskId)}issue-push/`,
+      async () => {
+        try {
+          await mutation.mutateAsync({
+            params: { path: { tenant_id: tenantId, project_id: projectId, id: taskId } },
+          });
+        } catch {
+          await invalidate();
+          throw Object.assign(new Error('issue push retry failed'), { failedAt });
+        }
+        await invalidate();
+      },
+    );
   }
+
+  // 見終えた失敗を、戻ったときや開き直したときに残さない（処理中は消えない）
+  watch(scope, (_, left) => operations.dismiss(`${left}issue-push/`));
+  onScopeDispose(() => operations.dismiss(`${scope.value}issue-push/`));
 
   return {
     retry,
-    pending: computed(() => current.value?.pending ?? false),
+    pending: computed(() => state.value?.status === 'pending'),
     // 押したときの失敗にだけ添える。後の別の失敗の横には出さない
     error: computed(() =>
-      current.value?.failedAt === toValue(params.failedAt) ? (current.value?.error ?? null) : null,
+      state.value?.status === 'failed' &&
+      (state.value.error as { failedAt?: string | null }).failedAt === toValue(params.failedAt)
+        ? 'もう一度反映できませんでした'
+        : null,
     ),
   };
 }
@@ -257,7 +268,7 @@ export function useTaskForgePullRequestActions(params: TaskForgeParams) {
       const queryKey = forgeQueryKey(target.tenant_id, target.project_id, target.id);
       // 解除の前に始まった取得が後から届くと、外した PR が戻る
       await queryClient.cancelQueries({ queryKey });
-      queryClient.setQueryData<TaskForgeResponse>(
+      queryClient.setQueryData<TaskForge>(
         queryKey,
         (forge) =>
           forge && {
