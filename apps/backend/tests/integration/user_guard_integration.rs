@@ -233,14 +233,24 @@ impl Fixture {
     /// `task_id` の活動を記録する文を、返すトランザクションが終わるまで止める（記録の前のトリガーが
     /// 勧告ロックを待つ）。トリガーは [`Self::release_activities`] で消す。
     async fn hold_activities(&self, task_id: Uuid) -> (DatabaseTransaction, i32) {
-        let name = format!("hold_activity_{}", task_id.simple());
+        self.hold_inserts("task_activities", task_id).await
+    }
+
+    async fn release_activities(&self, task_id: Uuid) {
+        self.release_inserts("task_activities", task_id).await;
+    }
+
+    /// `table` へ `task_id` の行を足す文を、返すトランザクションが終わるまで止める（挿入の前のトリガーが
+    /// 勧告ロックを待つので、外部キーの検査より前で止まる）。トリガーは [`Self::release_inserts`] で消す。
+    async fn hold_inserts(&self, table: &str, task_id: Uuid) -> (DatabaseTransaction, i32) {
+        let name = format!("hold_{table}_{}", task_id.simple());
         self.app
             .state
             .db
             .execute_unprepared(&format!(
                 "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $$
                  BEGIN PERFORM pg_advisory_xact_lock_shared(hashtext('{task_id}')); RETURN NEW; END $$;
-                 CREATE TRIGGER {name} BEFORE INSERT ON task_activities FOR EACH ROW
+                 CREATE TRIGGER {name} BEFORE INSERT ON {table} FOR EACH ROW
                  WHEN (NEW.task_id = '{task_id}'::uuid) EXECUTE FUNCTION {name}();"
             ))
             .await
@@ -252,13 +262,13 @@ impl Fixture {
         .await
     }
 
-    async fn release_activities(&self, task_id: Uuid) {
-        let name = format!("hold_activity_{}", task_id.simple());
+    async fn release_inserts(&self, table: &str, task_id: Uuid) {
+        let name = format!("hold_{table}_{}", task_id.simple());
         self.app
             .state
             .db
             .execute_unprepared(&format!(
-                "DROP TRIGGER {name} ON task_activities; DROP FUNCTION {name}();"
+                "DROP TRIGGER {name} ON {table}; DROP FUNCTION {name}();"
             ))
             .await
             .expect("drop trigger");
@@ -841,6 +851,32 @@ async fn creator_updating_own_task_does_not_deadlock_with_deletion() {
         .expect("load task")
         .expect("task row");
     assert!(task.deleted_at.is_some());
+}
+
+/// 対象が自分の作ったタスクにリアクションを付け、タスクの行を取った後に対象の強制削除を投げる。
+/// リアクションも操作者の行をタスクの行より先に取るので、デッドロックしない。
+#[tokio::test]
+async fn creator_reacting_to_own_task_does_not_deadlock_with_deletion() {
+    let f = setup_owned_by_target().await;
+    let db = &f.app.state.db;
+    let task = f.create_task(f.target.id, &[]).await.expect("task");
+    let held = f.hold_inserts("reactions", task.id).await;
+    let (reacted, deleted) = f
+        .race(
+            held,
+            service::reactions::add(
+                db,
+                task.id,
+                service::reactions::ReactionTarget::Task(task.id),
+                f.target.id,
+                "👍",
+            ),
+            f.delete(),
+        )
+        .await;
+    f.release_inserts("reactions", task.id).await;
+    reacted.expect("add reaction");
+    deleted.expect("delete user");
 }
 
 /// 対象が自分の作ったタスクの説明の版を消し、タスクの行を取った後に対象の強制削除を投げる。
