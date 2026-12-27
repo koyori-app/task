@@ -6,6 +6,8 @@
 // - 確認を挟む解除と `instance_url` の付与、最後の認証方法の拒否表示
 // - 本人確認: 連携の追加と初回のパスワードの前に問い、要れば dialog で確かめてから押し直さずに続けること、
 //   連携で確かめて戻った後に続けること、確かめられずに戻った時に出し直すこと、GitHub App は問わないこと
+// - 連携の開始: 連携一覧を取得できるまで候補を出さないこと、開始が重ならないこと、移る直前に連携済みでないことを
+//   確かめ直すこと、「連携へ進みます」は移る時だけ出すこと
 
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { mount, flushPromises, enableAutoUnmount } from '@vue/test-utils';
@@ -166,10 +168,12 @@ function stubFetch(state: MockState) {
   return { deleted, passwordBodies, reauthQueries };
 }
 
-function mountSection(hasPassword = true) {
-  const queryClient = new QueryClient({
+function mountSection(
+  hasPassword = true,
+  queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
-  });
+  }),
+) {
   return mount(AuthMethodsSection, {
     props: { user: user(hasPassword) },
     global: { plugins: [[VueQueryPlugin, { queryClient }]] },
@@ -1115,6 +1119,169 @@ describe('AuthMethodsSection の本人確認', () => {
       );
     },
   );
+
+  /** 該当する GET を、release を呼ぶまで返さない。 */
+  function holdFetch(path: string) {
+    const respond = globalThis.fetch;
+    let release = () => {};
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.stubGlobal('fetch', async (req: Request) => {
+      if (req.url.endsWith(path)) await released;
+      return respond(req);
+    });
+    return () => release();
+  }
+
+  it.each([
+    { name: '未連携なら 1 回だけ開始する', linked: false },
+    { name: '連携済みなら開始しない', linked: true },
+  ])('連携一覧を待つ間は候補を出さず、再開と手動を重ねても$name', async ({ linked }) => {
+    stubFetch({
+      connections: linked
+        ? [connection({ provider: 'gitlab_selfhosted', instance_url: INSTANCE_URL })]
+        : [connection()],
+      providers: [instance(INSTANCE_URL, '社内 GitLab')],
+    });
+    const releaseReauth = holdFetch('/v1/auth/reauth');
+    const releaseConnections = holdFetch('/v1/auth/oauth/connections');
+    markSelfHostedResume();
+    const assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
+    const wrapper = mountSection(true);
+    await flushPromises();
+    expect(bodyButton('連携する')).toBeUndefined();
+
+    releaseConnections();
+    if (linked) {
+      await vi.waitFor(() =>
+        expect(wrapper.text()).toContain('社内 GitLab は既に連携しています。'),
+      );
+      expect(bodyButton('連携する')).toBeUndefined();
+    } else {
+      // 再開した側が本人確認の状態を待っている間に、手動でも押す
+      await vi.waitFor(() => expect(bodyButton('連携する')).toBeTruthy());
+      clickBodyButton('連携する');
+      expect(wrapper.text()).not.toContain('連携へ進みます');
+    }
+    releaseReauth();
+    await flushPromises();
+    await flushPromises();
+
+    expect(assignSpy.mock.calls).toEqual(linked ? [] : [[selfHostedStart(INSTANCE_URL)]]);
+  });
+
+  it('連携一覧を取得できなければ、追加できる連携を出さない', async () => {
+    stubFetch({ connections: [], providers: [provider('google')] });
+    const respond = globalThis.fetch;
+    vi.stubGlobal('fetch', async (req: Request) =>
+      req.url.endsWith('/v1/auth/oauth/connections')
+        ? jsonResponse({ message: 'internal' }, 500)
+        : respond(req),
+    );
+    const wrapper = mountSection(true);
+    await flushPromises();
+
+    expect(wrapper.text()).toContain('連携済みのプロバイダーを取得できませんでした。');
+    expect(bodyButton('連携する')).toBeUndefined();
+  });
+
+  it('続けて押しても開始は 1 回で、「戻る」で画面が復元されたら押し直せる', async () => {
+    const { reauthQueries } = stubFetch({
+      connections: [connection()],
+      providers: [provider('google')],
+    });
+    const assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
+    mountSection(true);
+    await flushPromises();
+
+    clickBodyButton('連携する');
+    clickBodyButton('連携する');
+    await flushPromises();
+    clickBodyButton('連携する');
+    await flushPromises();
+    expect(reauthQueries).toHaveLength(1);
+    expect(assignSpy).toHaveBeenCalledTimes(1);
+
+    window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }));
+    clickBodyButton('連携する');
+    await flushPromises();
+    expect(assignSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('本人確認の間に連携済みになれば、確かめた後も開始せずに知らせる', async () => {
+    const state: MockState = {
+      connections: [connection()],
+      providers: [provider('google')],
+      reauth: stale(),
+      reauthPassword: 'Correct123!',
+    };
+    stubFetch(state);
+    const assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = mountSection(true, queryClient);
+    await flushPromises();
+    clickBodyButton('連携する');
+    await flushPromises();
+
+    // 別のタブで連携され、一覧が取り直された
+    state.connections = [connection(), connection({ provider: 'google' })];
+    await queryClient.invalidateQueries();
+    await flushPromises();
+    await typeReauthPassword('Correct123!');
+    testid('reauth-password-submit').click();
+    await flushPromises();
+
+    expect(assignSpy).not.toHaveBeenCalled();
+    expect(wrapper.text()).toContain('Google は既に連携しています。');
+    expect(window.sessionStorage.getItem(OAUTH_LINK_NOTICE)).toBeNull();
+  });
+
+  it('再開の途中で本人確認の状態を取得できなければ、進む通知を出さず、押し直せる', async () => {
+    const state: MockState = {
+      connections: [connection()],
+      providers: [instance(INSTANCE_URL, '社内 GitLab')],
+      reauth: { status: 500 },
+    };
+    stubFetch(state);
+    markSelfHostedResume();
+    const assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
+    const wrapper = mountSection(true);
+    await flushPromises();
+
+    expect(wrapper.text()).toContain('本人確認の状態を確かめられませんでした。');
+    expect(wrapper.text()).not.toContain('連携へ進みます');
+    expect(assignSpy).not.toHaveBeenCalled();
+
+    state.reauth = FRESH;
+    clickBodyButton('連携する');
+    await flushPromises();
+    expect(assignSpy.mock.calls).toEqual([[selfHostedStart(INSTANCE_URL)]]);
+  });
+
+  it('再開で開いた本人確認を取り消せば、進む通知を出さず、押し直せる', async () => {
+    const state: MockState = {
+      connections: [connection()],
+      providers: [instance(INSTANCE_URL, '社内 GitLab')],
+      reauth: stale(),
+    };
+    stubFetch(state);
+    markSelfHostedResume();
+    const assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
+    const wrapper = mountSection(true);
+    await flushPromises();
+    expect(dialog()?.hasAttribute('open')).toBe(true);
+    useReauthGate().finish(false);
+    await flushPromises();
+
+    expect(wrapper.text()).not.toContain('連携へ進みます');
+    expect(assignSpy).not.toHaveBeenCalled();
+
+    state.reauth = FRESH;
+    clickBodyButton('連携する');
+    await flushPromises();
+    expect(assignSpy.mock.calls).toEqual([[selfHostedStart(INSTANCE_URL)]]);
+  });
 
   it('テナントの操作の印では、何も始めない', async () => {
     stubFetch({ connections: [connection()], providers: [provider('google')] });

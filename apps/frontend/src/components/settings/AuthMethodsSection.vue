@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { useQueryClient } from '@tanstack/vue-query';
 import { PhCheckCircle, PhInfo, PhPlus, PhWarningCircle, PhX } from '@phosphor-icons/vue';
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { Button, Skeleton } from '@koyori-app/ui-vue';
 import PasswordMethodRow from '@/components/settings/PasswordMethodRow.vue';
 import ReauthDialog from '@/components/settings/ReauthDialog.vue';
@@ -58,6 +58,8 @@ const reauthError = ref<string | null>(null);
 const resumeLink = ref<Extract<ReauthResume, { kind: 'link' }> | null>(null);
 /** 本人確認の後に、初回のパスワードの欄を開く。 */
 const resumeSetPassword = ref(false);
+/** 連携の開始を受けてから画面を移るまで true。手動と再開が重なっても、開始は 1 回にする。 */
+let linking = false;
 
 /**
  * 連携を開始した接続。連携一覧に現れるまで通知を保留する。
@@ -94,7 +96,16 @@ function parsePendingLink(raw: string | null): PendingLink | null {
   }
 }
 
+/** 連携の画面からブラウザーの「戻る」で画面ごと復元された。取り消しと同じに扱い、開始し直せるようにする。 */
+function onPageShow(event: PageTransitionEvent) {
+  if (!event.persisted) return;
+  linking = false;
+  flash.value = null;
+}
+onUnmounted(() => window.removeEventListener('pageshow', onPageShow));
+
 onMounted(() => {
+  window.addEventListener('pageshow', onPageShow);
   const params = new URLSearchParams(window.location.search);
   // コールバックが失敗すると backend が ?oauth_error= を付けてここへ戻す。
   oauthFailed.value = params.has('oauth_error');
@@ -212,8 +223,7 @@ watch(
       flash.value = `本人確認ができました。${providerItemLabel(provider)} は既に連携しています。`;
       return;
     }
-    flash.value = `本人確認ができました。${providerItemLabel(provider)} の連携へ進みます。`;
-    void onLink(provider);
+    void onLink(provider, true);
   },
   { immediate: true },
 );
@@ -262,11 +272,15 @@ function isLinkedVia(connection: OAuthConnection, provider: OAuthProvider): bool
  *
  * 突き合わせは開始用 slug ではなく `connection_provider` で行う。OIDC は連携一覧が
  * `oidc:{issuer}` を返すため、slug で比べると連携済みでも候補に残り続ける。
+ *
+ * 連携一覧を取得できるまでは、連携済みかどうかが分からないので何も出さない。
  */
 const availableProviders = computed(() =>
-  providers.value.filter(
-    (provider) => !connections.value.some((connection) => isLinkedVia(connection, provider)),
-  ),
+  connectionsQuery.isSuccess.value
+    ? providers.value.filter(
+        (provider) => !connections.value.some((connection) => isLinkedVia(connection, provider)),
+      )
+    : [],
 );
 
 /**
@@ -286,7 +300,20 @@ function providerHint(provider: OAuthProvider): string {
   return `${providerItemLabel(provider)} アカウントでサインインできるようにします`;
 }
 
-async function onLink(provider: OAuthProvider) {
+/** 「連携する」と再認証の後の再開が共に通る。失敗か取り消しで画面を移らなければ、次を受け付ける。 */
+async function onLink(provider: OAuthProvider, resumed = false) {
+  if (linking) return;
+  linking = true;
+  let leaving = false;
+  try {
+    leaving = await startLink(provider, resumed);
+  } finally {
+    linking = leaving;
+  }
+}
+
+/** 連携の画面へ移れば true。 */
+async function startLink(provider: OAuthProvider, resumed: boolean): Promise<boolean> {
   const instanceUrl = provider.instance_url ?? undefined;
   // ログインに使える連携を足すには、直近の本人確認が要る。全画面で移る前に問い、要れば先に確かめる
   // （連携専用のプロバイダーは再認証の手段にならないので要らない）
@@ -298,7 +325,15 @@ async function onLink(provider: OAuthProvider) {
       ...(instanceUrl ? { instanceUrl } : {}),
     }))
   ) {
-    return;
+    return false;
+  }
+  // 本人確認の間に、別のタブで連携されて一覧が変わりうる
+  if (connections.value.some((connection) => isLinkedVia(connection, provider))) {
+    flash.value = `${providerItemLabel(provider)} は既に連携しています。`;
+    return false;
+  }
+  if (resumed) {
+    flash.value = `本人確認ができました。${providerItemLabel(provider)} の連携へ進みます。`;
   }
 
   // 戻ってきたときの通知はこの印だけを根拠にする（URL には何も足さない）
@@ -315,6 +350,7 @@ async function onLink(provider: OAuthProvider) {
     errorRedirectAfter: SECURITY_PATH,
     instanceUrl,
   });
+  return true;
 }
 
 function unlinkWarning(connection: OAuthConnection): string {
