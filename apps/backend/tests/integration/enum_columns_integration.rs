@@ -4,11 +4,19 @@
 //! - `forge_pull_requests.state` へ値の外の文字列を書くと DB が拒む
 //! - ビューの `view_type` が値の外なら 400（行を作らない・変えない）
 //! - 応答の値の綴りは今までの文字列のまま
+//! - entity が enum で読む列は全部、値の一致する CHECK を持つ（TASK-849）
+
+use std::collections::BTreeSet;
 
 use axum::http::StatusCode;
 use entity::forge_pull_requests::PullRequestState;
-use entity::{project_task_views, scopes::Scope};
-use sea_orm::{ConnectionTrait, EntityTrait};
+use entity::{
+    audit_logs, drive_files, drive_folder_shares, forge_pull_request_links,
+    forge_pull_request_roles, github_issue_links, oauth_tokens, project_custom_fields,
+    project_members, project_statuses, project_task_views, reactions, review_findings,
+    scopes::Scope, sprints, task_attachments, tasks, tenant_members, users, webhooks,
+};
+use sea_orm::{ActiveEnum, ConnectionTrait, DatabaseBackend, EntityTrait, Statement};
 use uuid::Uuid;
 
 use crate::common::TestApp;
@@ -250,4 +258,196 @@ async fn view_type_outside_the_set_is_rejected_before_writing() {
     assert_eq!(res.status(), StatusCode::OK);
     let me: serde_json::Value = res.json().await.expect("json");
     assert_eq!(me["account_kind"], "human");
+}
+
+/// enum の値の文字列の集合
+fn values_of<E: ActiveEnum<Value = String>>() -> BTreeSet<String> {
+    E::values().into_iter().collect()
+}
+
+/// entity が enum で読む列には、enum の値と同じ集合の CHECK がある。
+/// enum に値を足して CHECK を直し忘れると、その値の書き込みが制約違反になる。
+#[tokio::test]
+async fn every_enum_column_has_a_check_matching_its_values() {
+    // 制約の名前は `<表>_<列>_check`（webhooks.format だけ下で読み替える）
+    let columns: Vec<(&str, &str, BTreeSet<String>)> = vec![
+        (
+            "audit_logs",
+            "actor_type",
+            values_of::<audit_logs::ActorType>(),
+        ),
+        (
+            "drive_files",
+            "storage_type",
+            values_of::<drive_files::StorageType>(),
+        ),
+        (
+            "drive_folder_shares",
+            "permission",
+            values_of::<drive_folder_shares::SharePermission>(),
+        ),
+        (
+            "forge_pull_request_links",
+            "source",
+            values_of::<forge_pull_request_links::LinkSource>(),
+        ),
+        (
+            "forge_pull_request_roles",
+            "role",
+            values_of::<forge_pull_request_roles::PullRequestRole>(),
+        ),
+        (
+            "forge_pull_requests",
+            "state",
+            values_of::<PullRequestState>(),
+        ),
+        (
+            "github_issue_links",
+            "github_state",
+            values_of::<github_issue_links::IssueState>(),
+        ),
+        (
+            "oauth_tokens",
+            "kind",
+            values_of::<oauth_tokens::TokenKind>(),
+        ),
+        (
+            "project_custom_fields",
+            "field_type",
+            values_of::<project_custom_fields::CustomFieldType>(),
+        ),
+        (
+            "project_members",
+            "role",
+            values_of::<project_members::ProjectRole>(),
+        ),
+        (
+            "project_statuses",
+            "category",
+            values_of::<project_statuses::StatusCategory>(),
+        ),
+        (
+            "project_task_views",
+            "view_type",
+            values_of::<project_task_views::ViewType>(),
+        ),
+        (
+            "reactions",
+            "target_type",
+            values_of::<reactions::TargetType>(),
+        ),
+        (
+            "review_finding_transitions",
+            "from_state",
+            values_of::<review_findings::FindingState>(),
+        ),
+        (
+            "review_finding_transitions",
+            "to_state",
+            values_of::<review_findings::FindingState>(),
+        ),
+        (
+            "review_findings",
+            "severity",
+            values_of::<review_findings::FindingSeverity>(),
+        ),
+        (
+            "review_findings",
+            "state",
+            values_of::<review_findings::FindingState>(),
+        ),
+        ("sprints", "status", values_of::<sprints::SprintStatus>()),
+        (
+            "task_attachments",
+            "source",
+            values_of::<task_attachments::AttachmentSource>(),
+        ),
+        ("tasks", "priority", values_of::<tasks::TaskPriority>()),
+        (
+            "tenant_invitations",
+            "role",
+            values_of::<tenant_members::TenantRole>(),
+        ),
+        (
+            "tenant_members",
+            "role",
+            values_of::<tenant_members::TenantRole>(),
+        ),
+        ("users", "account_kind", values_of::<users::AccountKind>()),
+        ("webhooks", "format", values_of::<webhooks::WebhookFormat>()),
+    ];
+
+    // 漏れの検出: 生成された entity で enum の型を持つ列が、上の表に全部ある
+    let generated =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/entity/src/_generated");
+    let mut in_entities = BTreeSet::new();
+    for entry in std::fs::read_dir(&generated).expect("read _generated") {
+        let path = entry.expect("entry").path();
+        let table = path.file_stem().unwrap().to_str().unwrap().to_owned();
+        for line in std::fs::read_to_string(&path).expect("read entity").lines() {
+            let Some((column, ty)) = line
+                .trim()
+                .strip_prefix("pub ")
+                .and_then(|rest| rest.split_once(": "))
+            else {
+                continue;
+            };
+            if ty
+                .trim_start_matches("Option<")
+                .starts_with("super::super::")
+            {
+                in_entities.insert((table.clone(), column.to_owned()));
+            }
+        }
+    }
+    // スコープの配列で、enum の列ではない
+    assert!(in_entities.remove(&("personal_tokens".to_owned(), "scopes".to_owned())));
+    let listed: BTreeSet<_> = columns
+        .iter()
+        .map(|(table, column, _)| (table.to_string(), column.to_string()))
+        .collect();
+    assert_eq!(
+        in_entities, listed,
+        "enum の列を足したら、この表と CHECK も足す"
+    );
+
+    let app = TestApp::new().await;
+    let mut mismatches = Vec::new();
+    for (table, column, mut expected) in columns {
+        let name = match (table, column) {
+            ("webhooks", "format") => "chk_webhooks_format".to_owned(),
+            _ => format!("{table}_{column}_check"),
+        };
+        if table == "tenant_invitations" {
+            // 招待でオーナーにはできない
+            assert!(expected.remove("Owner"));
+        }
+        let def = app
+            .state
+            .db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint \
+                 WHERE conname = $1 AND conrelid = to_regclass($2)",
+                [name.clone().into(), table.into()],
+            ))
+            .await
+            .expect("query constraint")
+            .map(|row| row.try_get::<String>("", "def").expect("def"));
+        let Some(def) = def else {
+            mismatches.push(format!("{name}: 制約が無い"));
+            continue;
+        };
+        let actual: BTreeSet<String> = def.split('\'').skip(1).step_by(2).map(Into::into).collect();
+        let matches = if table == "users" {
+            // 他の列も含む複合の式なので、値を全部含むことだけを見る
+            expected.is_subset(&actual)
+        } else {
+            expected == actual
+        };
+        if !matches {
+            mismatches.push(format!("{name}: enum は {expected:?}、DB は {def}"));
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
 }

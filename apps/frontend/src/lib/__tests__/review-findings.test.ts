@@ -67,8 +67,8 @@ function summary(overrides: Partial<ReviewSummary> = {}): ReviewSummary {
 const states = (...list: FindingState[]) => list.map((state) => ({ state }));
 
 describe('マージ判定の材料', () => {
-  it('open と fixed を未解決に数える（fixed は確認が済んでいない）', () => {
-    expect(STATES.filter(countsAsUnresolved)).toEqual(['open', 'fixing', 'fixed']);
+  it('open・fixing・help_wanted・fixed を未解決に数える（fixed は確認が済んでいない）', () => {
+    expect(STATES.filter(countsAsUnresolved)).toEqual(['open', 'fixing', 'help_wanted', 'fixed']);
   });
 });
 
@@ -106,6 +106,10 @@ describe('fileProgress', () => {
 
   it('fixing だけでも danger', () => {
     expect(fileProgress(states('fixing', 'verified')).tone).toBe('danger');
+  });
+
+  it('help_wanted だけでも danger', () => {
+    expect(fileProgress(states('help_wanted', 'verified')).tone).toBe('danger');
   });
 
   it('残りが fixed だけなら warning で、fixed は解決に数えない（2 / 3）', () => {
@@ -227,8 +231,9 @@ describe('filterLabel', () => {
     expect(filterLabel('severity', ['nit'])).toBe('重大度: Nit');
   });
 
-  it('open・fixing・fixed ちょうどは「未解決」', () => {
-    expect(filterLabel('state', ['fixed', 'open', 'fixing'])).toBe('状態: 未解決');
+  it('open・fixing・help_wanted・fixed ちょうどは「未解決」', () => {
+    expect(filterLabel('state', ['fixed', 'open', 'help_wanted', 'fixing'])).toBe('状態: 未解決');
+    expect(filterLabel('state', ['fixed', 'open', 'fixing'])).toBe('状態: 3 件');
   });
 
   it('ほかは件数', () => {
@@ -241,23 +246,23 @@ describe('filterLabel', () => {
 describe('findingActionButtons', () => {
   const labels = (list: { label: string }[]) => list.map((b) => b.label);
 
-  it('open は左に着手・修正した、右に繰り延べ・取り下げ', () => {
+  it('open は左に着手・修正した・助けを求める、右に繰り延べ・取り下げ', () => {
     const { left, right } = findingActionButtons(
       finding({
         severity: 'low',
-        available_actions: ['rejected', 'deferred', 'fixed', 'fixing'],
+        available_actions: ['rejected', 'deferred', 'fixed', 'help_wanted', 'fixing'],
       }),
       VIEWER,
     );
-    expect(labels(left)).toEqual(['修正に着手する', '修正した']);
+    expect(labels(left)).toEqual(['修正に着手する', '修正した', '助けを求める…']);
     expect(labels(right)).toEqual(['繰り延べる…', '取り下げる…']);
     // 左の先頭だけ secondary、右は ghost
-    expect(left.map((b) => b.variant)).toEqual(['secondary', 'tertiary']);
+    expect(left.map((b) => b.variant)).toEqual(['secondary', 'tertiary', 'tertiary']);
     expect(right.map((b) => b.variant)).toEqual(['ghost', 'ghost']);
     // 取り下げだけ赤
     expect([...left, ...right].filter((b) => b.danger).map((b) => b.to)).toEqual(['rejected']);
-    // 入力欄を開くのは繰り延べと取り下げだけ
-    expect([...left, ...right].map((b) => b.form)).toEqual([null, null, 'defer', 'reject']);
+    // 入力欄を開くのは助けの要請・繰り延べ・取り下げだけ
+    expect([...left, ...right].map((b) => b.form)).toEqual([null, null, 'help', 'defer', 'reject']);
     expect([...left, ...right].every((b) => b.disabledReason === null)).toBe(true);
   });
 
@@ -269,12 +274,22 @@ describe('findingActionButtons', () => {
     expect(labels(right)).toEqual(['取り下げる…']);
   });
 
-  it('fixing は修正した・着手を取り消す', () => {
+  it('fixing は修正した（強調）・助けを求める・着手を取り消す', () => {
     const { left, right } = findingActionButtons(
-      finding({ state: 'fixing', available_actions: ['open', 'fixed'] }),
+      finding({ state: 'fixing', available_actions: ['open', 'help_wanted', 'fixed'] }),
       VIEWER,
     );
-    expect(labels(left)).toEqual(['修正した', '着手を取り消す']);
+    expect(labels(left)).toEqual(['修正した', '助けを求める…', '着手を取り消す']);
+    expect(left.map((b) => b.variant)).toEqual(['secondary', 'tertiary', 'tertiary']);
+    expect(right).toEqual([]);
+  });
+
+  it('help_wanted は修正を再開する・修正した・助けの要請を取り消す', () => {
+    const { left, right } = findingActionButtons(
+      finding({ state: 'help_wanted', available_actions: ['open', 'fixing', 'fixed'] }),
+      VIEWER,
+    );
+    expect(labels(left)).toEqual(['修正を再開する', '修正した', '助けの要請を取り消す']);
     expect(right).toEqual([]);
   });
 

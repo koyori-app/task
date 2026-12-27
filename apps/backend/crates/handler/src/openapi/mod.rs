@@ -2,8 +2,10 @@
 
 pub mod responses;
 
+use utoipa::openapi::header::HeaderBuilder;
 use utoipa::openapi::info::{InfoBuilder, LicenseBuilder};
 use utoipa::openapi::schema::AnyOfBuilder;
+use utoipa::openapi::security::SecurityRequirement;
 use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::openapi::tag::TagBuilder;
 use utoipa::openapi::{Content, OpenApi, Ref, RefOr, ResponseBuilder};
@@ -12,10 +14,11 @@ use utoipa::{PartialSchema, ToSchema};
 pub use crate::error::ServerError;
 pub use responses::{
     BadInputErrors, CredentialErrors, CrudErrors, DesktopAuthTokenErrors, DriveFolderErrors,
-    GithubAppDisabled, InternalOnlyError, InvalidInputError, OAuthErrors, PasswordChangeErrors,
-    PasswordResetCompleteErrors, PasswordResetRequestErrors, PasswordResetVerifyErrors,
-    PersonalTokenAuthErrors, PublicShareErrors, RegisterErrors, ResendVerificationErrors,
-    SessionAuthErrors, TenantCreateErrors, UnauthorizedErrors, VerifyEmailErrors,
+    DriveFolderUpdateErrors, GithubAppDisabled, InternalOnlyError, InvalidInputError, OAuthErrors,
+    PasswordChangeErrors, PasswordResetCompleteErrors, PasswordResetRequestErrors,
+    PasswordResetVerifyErrors, PersonalTokenAuthErrors, PublicShareErrors, RegisterErrors,
+    ResendVerificationErrors, SessionAuthErrors, TenantCreateErrors, UnauthorizedErrors,
+    VerifyEmailErrors,
 };
 
 /// スキーマのうち、ハンドラだけでは OpenAPI に載らないものを登録する。
@@ -26,6 +29,11 @@ pub fn register_schemas(openapi: &mut OpenApi) {
 
     register_schema::<ServerError>(components);
     register_schema::<payload::auth_2fa::Login2faResponse>(components);
+    // 移動の 409 の本文（`responses.rs` では入れ子の型を登録しない）
+    register_schema::<payload::drive_folders::FolderMoveConflict>(components);
+    register_schema::<payload::drive_folders::FolderMoveConflictKind>(components);
+    register_schema::<payload::drive_folders::FolderMoveShares>(components);
+    register_schema::<payload::drive_folders::FolderMoveShareFolder>(components);
     register_schema::<payload::auth_2fa::TotpSetupResponse>(components);
     register_schema::<payload::auth_2fa::VerifySetupResponse>(components);
     // 説明の付いた `OrUnknown` の欄（`payload::or_unknown::described_schema`）は中身の型を
@@ -40,7 +48,115 @@ pub fn register_schemas(openapi: &mut OpenApi) {
     register_security_schemes(components);
     register_tags(openapi);
     register_info(openapi);
+    register_folder_move_conflict(openapi);
     register_input_rejection(openapi);
+    register_public_reads(openapi);
+}
+
+/// 公開読み取りが成立しうる GET に、匿名（空の要件）と既存の bearerAuth の両方を
+/// security として載せ、401・429（`Retry-After` 付き）の応答を宣言する。
+fn register_public_reads(openapi: &mut OpenApi) {
+    const PUBLIC_READ_OPERATIONS: &[&str] = &[
+        "get_project",
+        "list_statuses",
+        "list_labels",
+        "list_custom_fields",
+        "list_milestones",
+        "get_milestone",
+        "list_sprints",
+        "get_sprint",
+        "list_tasks",
+        "get_task",
+        "list_relations",
+        "list_assignees",
+        "list_comments",
+        "list_activities",
+        "list_task_views",
+        "search_tasks",
+        "list_task_attachments",
+        "get_task_forge",
+        "list_reviews",
+        "get_review_summary",
+        "list_reviewed_pull_requests",
+        "get_review",
+        "list_review_findings",
+        "get_file_content",
+        "get_public_project",
+        "get_public_task",
+    ];
+    let server_error = || Ref::from_schema_name(ServerError::name());
+    for item in openapi.paths.paths.values_mut() {
+        for op in [&mut item.get, &mut item.head].into_iter().flatten() {
+            let Some(id) = op.operation_id.as_deref() else {
+                continue;
+            };
+            if !PUBLIC_READ_OPERATIONS.contains(&id) {
+                continue;
+            }
+            let anonymous = SecurityRequirement::default();
+            let bearer = SecurityRequirement::new("bearerAuth", Vec::<String>::new());
+            op.security = Some(vec![anonymous, bearer]);
+            op.responses
+                .responses
+                .entry("401".to_string())
+                .or_insert_with(|| {
+                    ResponseBuilder::new()
+                        .description("認証に失敗しました（無効・期限切れの資格情報を含む）")
+                        .content("application/json", Content::new(Some(server_error())))
+                        .build()
+                        .into()
+                });
+            op.responses
+                .responses
+                .entry("429".to_string())
+                .or_insert_with(|| {
+                    ResponseBuilder::new()
+                        .description("未認証の要求が多すぎます（接続元ごとに 60 秒 60 回）")
+                        .header(
+                            "Retry-After",
+                            HeaderBuilder::new()
+                                .description(Some("再試行できるまでの秒数"))
+                                .schema(Some(utoipa::openapi::Object::with_type(
+                                    utoipa::openapi::Type::Integer,
+                                )))
+                                .build(),
+                        )
+                        .content("application/json", Content::new(Some(server_error())))
+                        .build()
+                        .into()
+                });
+        }
+    }
+}
+
+/// フォルダの移動（PATCH）の 409 は、本文が二通りある。共有があって断るとき（`FolderMoveConflict`。
+/// `kind` を必ず持つ）と、プロジェクトルートの移動を断るとき（`ServerError`。`message` だけ）。
+/// `FolderMoveConflict` だけを宣言すると、後者の本文が仕様に合わなくなる。400 の宣言と同じく、
+/// `ServerError` との anyOf にする（`message` を持つ本文は両方に合うので oneOf にはしない）。
+fn register_folder_move_conflict(openapi: &mut OpenApi) {
+    let Some(item) = openapi
+        .paths
+        .paths
+        .get_mut("/v1/tenants/{tenant_id}/drive/folders/{folder_id}")
+    else {
+        return;
+    };
+    let Some(RefOr::T(response)) = item
+        .patch
+        .as_mut()
+        .and_then(|op| op.responses.responses.get_mut("409"))
+    else {
+        return;
+    };
+    let any_of = AnyOfBuilder::new()
+        .item(Ref::from_schema_name(
+            payload::drive_folders::FolderMoveConflict::name(),
+        ))
+        .item(Ref::from_schema_name(ServerError::name()));
+    response.content.insert(
+        "application/json".to_string(),
+        RefOr::T(Content::new(Some(any_of))),
+    );
 }
 
 /// 本文・パス・クエリを読む操作は、読めない入力に 400 を返す。拒否は
@@ -435,6 +551,42 @@ mod tests {
             "info.contact に utoipa-axum の作者が残っています: {:?}",
             openapi.info.contact.as_ref().map(|c| &c.name)
         );
+    }
+
+    /// フォルダの移動の 409 は、共有の衝突（`FolderMoveConflict`）とプロジェクトルートの移動
+    /// （`ServerError`）の両方の本文を受ける。公開共有の二つの API は、共有の作成者が入れなく
+    /// なったときの 403 を宣言する。
+    #[test]
+    fn folder_move_conflict_and_public_share_forbidden_are_declared() {
+        let (_, mut openapi) = OpenApiRouter::<crate::AppState>::new()
+            .merge(crate::routes::create_routes())
+            .split_for_parts();
+        super::register_schemas(&mut openapi);
+        let doc = serde_json::to_value(&openapi).expect("serialize openapi");
+
+        let schema = &doc["paths"]["/v1/tenants/{tenant_id}/drive/folders/{folder_id}"]["patch"]["responses"]
+            ["409"]["content"]["application/json"]["schema"];
+        let refs: BTreeSet<&str> = schema["anyOf"]
+            .as_array()
+            .unwrap_or_else(|| panic!("409 が anyOf でない: {schema}"))
+            .iter()
+            .filter_map(|item| item["$ref"].as_str())
+            .collect();
+        assert_eq!(
+            refs,
+            BTreeSet::from([
+                "#/components/schemas/FolderMoveConflict",
+                "#/components/schemas/ServerError",
+            ])
+        );
+        assert!(doc["components"]["schemas"]["FolderMoveConflict"].is_object());
+
+        for path in ["/v1/drive/share/{token}", "/v1/drive/share/{token}/files"] {
+            assert!(
+                doc["paths"][path]["get"]["responses"]["403"].is_object(),
+                "{path} に 403 が無い"
+            );
+        }
     }
 
     /// 応答の列挙欄は `OrUnknown<T>` で受ける。素の列挙だと、サーバーが値を足したとき

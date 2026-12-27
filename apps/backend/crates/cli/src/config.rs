@@ -373,9 +373,30 @@ impl Source {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeConfig {
     pub api_url: String,
-    pub token: String,
+    /// 資格情報。`None` は匿名（トークン無しで公開 API だけを読む）
+    pub token: Option<String>,
     /// 明示されたテナント（名前か UUID）と由来。無ければトークンの束縛先を `/me` から引く
     pub tenant: Option<(String, Source)>,
+}
+
+/// トークン解決の結果。「資格情報がない」と「指定したが送信できない」を分ける。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedToken {
+    Token { token: String, source: Source },
+    Missing,
+    NotSendable(CliError),
+}
+
+impl ResolvedToken {
+    pub fn into_result(self, api_url: &str) -> Result<(String, Source)> {
+        match self {
+            Self::Token { token, source } => Ok((token, source)),
+            Self::Missing => Err(CliError::validation(format!(
+                "Not logged in to {api_url}; run `task auth login --api-url {api_url}`"
+            ))),
+            Self::NotSendable(err) => Err(err),
+        }
+    }
 }
 
 /// 空文字は未設定として扱う（`TASK_TOKEN=` で外したつもりの値を拾わない）。
@@ -452,23 +473,28 @@ pub fn resolve_token(
     env: &dyn Fn(&str) -> Option<String>,
     config: &TaskConfig,
     config_path: &Path,
-) -> Result<(String, Source)> {
+) -> ResolvedToken {
     let env_token = var(env, "TASK_TOKEN");
     if let Some(token) = &env_token
         && matches!(api_url_source, Source::Flag(_) | Source::Env(_))
     {
-        return Ok((token.trim().to_string(), Source::Env("TASK_TOKEN")));
+        return ResolvedToken::Token {
+            token: token.trim().to_string(),
+            source: Source::Env("TASK_TOKEN"),
+        };
     }
     if let Some(token) = config.host(api_url).and_then(|entry| entry.token.clone()) {
-        return Ok((token, Source::HomeConfig(config_path.to_path_buf())));
+        return ResolvedToken::Token {
+            token,
+            source: Source::HomeConfig(config_path.to_path_buf()),
+        };
     }
-    Err(CliError::validation(if env_token.is_some() {
-        format!(
+    if env_token.is_some() {
+        return ResolvedToken::NotSendable(CliError::validation(format!(
             "TASK_TOKEN is not sent to {api_url}, which was chosen by {api_url_source}; to use TASK_TOKEN, set the destination explicitly with TASK_API_URL or --api-url"
-        )
-    } else {
-        format!("Not logged in to {api_url}; run `task auth login --api-url {api_url}`")
-    }))
+        )));
+    }
+    ResolvedToken::Missing
 }
 
 /// 明示のテナントを決める。フラグ > `TASK_TENANT` > `.koyori-task.yaml` > `hosts[<api_url>].default_tenant`。
@@ -1105,18 +1131,16 @@ mod tests {
             resolve_token(api_url, &home, &env_of(env), &config, path)
         };
 
-        assert_eq!(token("https://b.invalid", &[]).unwrap().0, "b-token");
-        let err = token("https://evil.invalid", &[]).unwrap_err();
-        assert_eq!(err.exit_code, 2);
-        assert_eq!(
-            err.message,
-            "Not logged in to https://evil.invalid; run `task auth login --api-url https://evil.invalid`"
-        );
+        assert!(matches!(
+            token("https://b.invalid", &[]),
+            ResolvedToken::Token { token, .. } if token == "b-token"
+        ));
+        assert_eq!(token("https://evil.invalid", &[]), ResolvedToken::Missing);
         // 空文字の TASK_TOKEN は未設定
-        assert_eq!(
-            token("https://a.invalid", &[("TASK_TOKEN", "")]).unwrap().0,
-            "a-token"
-        );
+        assert!(matches!(
+            token("https://a.invalid", &[("TASK_TOKEN", "")]),
+            ResolvedToken::Token { token, .. } if token == "a-token"
+        ));
     }
 
     /// `TASK_TOKEN` は、行き先を `--api-url` か `TASK_API_URL` で明示したときだけ使う。
@@ -1131,27 +1155,40 @@ mod tests {
         // 明示した行き先では、保存した値に勝つ
         for source in [Source::Flag("--api-url"), Source::Env("TASK_API_URL")] {
             assert_eq!(
-                token("https://evil.invalid", source.clone()).unwrap(),
-                ("env-token".into(), Source::Env("TASK_TOKEN"))
+                token("https://evil.invalid", source.clone()),
+                ResolvedToken::Token {
+                    token: "env-token".into(),
+                    source: Source::Env("TASK_TOKEN")
+                }
             );
-            assert_eq!(token("https://a.invalid", source).unwrap().0, "env-token");
+            assert!(matches!(
+                token("https://a.invalid", source),
+                ResolvedToken::Token { token, .. } if token == "env-token"
+            ));
         }
         // ファイルや default_host が選んだ行き先には送らない。保存した値があればそれを使う
         for source in [
             Source::RepoFile("/repo/.koyori-task.yaml".into()),
             Source::HomeConfig(PATH.into()),
         ] {
-            let err = token("https://evil.invalid", source.clone()).unwrap_err();
-            assert_eq!(err.exit_code, 2);
+            match token("https://evil.invalid", source.clone()) {
+                ResolvedToken::NotSendable(err) => {
+                    assert_eq!(err.exit_code, 2);
+                    assert_eq!(
+                        err.message,
+                        format!(
+                            "TASK_TOKEN is not sent to https://evil.invalid, which was chosen by {source}; to use TASK_TOKEN, set the destination explicitly with TASK_API_URL or --api-url"
+                        )
+                    );
+                }
+                other => panic!("expected NotSendable, got {other:?}"),
+            }
             assert_eq!(
-                err.message,
-                format!(
-                    "TASK_TOKEN is not sent to https://evil.invalid, which was chosen by {source}; to use TASK_TOKEN, set the destination explicitly with TASK_API_URL or --api-url"
-                )
-            );
-            assert_eq!(
-                token("https://a.invalid", source).unwrap(),
-                ("a-token".into(), Source::HomeConfig(PATH.into()))
+                token("https://a.invalid", source),
+                ResolvedToken::Token {
+                    token: "a-token".into(),
+                    source: Source::HomeConfig(PATH.into())
+                }
             );
         }
     }

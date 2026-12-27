@@ -4,7 +4,7 @@ use crate::AppState;
 use crate::client_ip::ClientIp;
 use crate::error::{AppError, ServerError};
 use crate::extractors::AuthUser;
-use crate::openapi::{DriveFolderErrors, PublicShareErrors};
+use crate::openapi::{DriveFolderErrors, DriveFolderUpdateErrors, PublicShareErrors};
 use axum::{
     Json,
     extract::{Path, Query, State},
@@ -91,7 +91,7 @@ pub async fn create_folder(
     request_body = UpdateFolderRequest,
     responses(
         (status = 200, description = "更新されたフォルダ", body = DriveFolderResponse),
-        DriveFolderErrors,
+        DriveFolderUpdateErrors,
     ),
     security(("bearerAuth" = []))
 )]

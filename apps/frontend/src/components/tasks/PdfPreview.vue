@@ -31,6 +31,16 @@ const frame = ref<HTMLIFrameElement | null>(null);
 const state = ref<ViewState>('loading');
 const pages = ref(0);
 const rendered = ref(0);
+/** 描けなかった頁の数（その頁だけに断りが出る。他の頁は見える） */
+const failedPages = ref(0);
+/** viewer がいま canvas を持っておる頁の数と、その山（見えておる頁と前後だけを描く） */
+const live = ref(0);
+const maxLive = ref(0);
+/** viewer が持つ canvas の画素の和と、その上限 */
+const pixels = ref(0);
+const budget = ref(0);
+/** viewer の段（'loading' | 'rendering' | 'done' | 'error'）。描きが一巡したかを試験が見る */
+const phase = ref('loading');
 const truncatedAt = ref<number | null>(null);
 const assets = ref<{
   requested: number;
@@ -73,12 +83,19 @@ function onMessage(event: MessageEvent) {
   if (body.type !== 'state') return;
   if (body.state === 'error') {
     state.value = 'error';
+    phase.value = 'error';
     return;
   }
   if (body.state !== 'loading' && body.state !== 'rendering' && body.state !== 'done') return;
   state.value = body.state === 'loading' ? 'loading' : 'ready';
+  phase.value = body.state;
   pages.value = count(body.pages);
   rendered.value = count(body.rendered);
+  failedPages.value = count(body.failed);
+  live.value = count(body.live);
+  maxLive.value = count(body.maxLive);
+  pixels.value = count(body.pixels);
+  budget.value = count(body.budget);
   truncatedAt.value = body.truncatedAt === null ? null : count(body.truncatedAt) || null;
   if (isRecord(body.assets)) {
     assets.value = {
@@ -116,6 +133,12 @@ onBeforeUnmount(() => {
     :data-pdf-state="state"
     :data-pdf-pages="pages"
     :data-pdf-rendered="rendered"
+    :data-pdf-failed="failedPages"
+    :data-pdf-live="live"
+    :data-pdf-max-live="maxLive"
+    :data-pdf-pixels="pixels"
+    :data-pdf-budget="budget"
+    :data-pdf-phase="phase"
     :data-pdf-assets="JSON.stringify(assets)"
   >
     <p v-if="state === 'loading'" class="py-3 text-center text-sm text-muted-foreground">
@@ -137,6 +160,9 @@ onBeforeUnmount(() => {
       class="h-[75vh] w-full border-0 bg-white"
       :class="{ hidden: state === 'error' }"
     />
+    <p v-if="failedPages > 0" class="pt-2 text-center text-xs text-muted-foreground">
+      表示できなかったページがあります。全体はダウンロードで見られます。
+    </p>
     <p v-if="truncatedAt" class="pt-2 text-center text-xs text-muted-foreground">
       先頭の {{ truncatedAt }} ページまで表示しています。全体はダウンロードで見られます。
     </p>

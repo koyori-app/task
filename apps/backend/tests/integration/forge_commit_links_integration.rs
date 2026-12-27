@@ -149,6 +149,9 @@ pub(crate) async fn insert_project(app: &TestApp, tenant_id: Uuid, key: &str) ->
         inherit_tenant_members: Set(true),
         default_status_id: Set(None),
         default_done_status_id: Set(None),
+        is_public: Set(false),
+        public_attachments: Set(false),
+        public_reviews: Set(false),
     }
     .insert(&app.state.db)
     .await
@@ -188,6 +191,7 @@ pub(crate) async fn insert_task(
         updated_at: Set(now.into()),
         completed_at: Set(None),
         deleted_at: Set(None),
+        members_only: Set(false),
     }
     .insert(&app.state.db)
     .await

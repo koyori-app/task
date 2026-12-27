@@ -14,9 +14,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use sea_orm::sea_query::{Expr, LockType, Query};
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DbErr, EntityTrait,
-    FromQueryResult, QueryFilter, QueryOrder, QuerySelect, Statement, TransactionTrait,
-    prelude::Uuid,
+    ActiveModelTrait,
+    ActiveValue::Set,
+    ColumnTrait, ConnectionTrait, DbErr, EntityTrait, FromQueryResult, QueryFilter, QueryOrder,
+    QuerySelect, Select, Statement, TransactionTrait,
+    prelude::{DateTimeWithTimeZone, Uuid},
 };
 
 use crate::events::task::{TaskEvent, TaskEventContext, dispatch};
@@ -116,7 +118,7 @@ impl From<ReviewError> for common::error::AppError {
                 "PR #{pr} にレビューラウンドがありません（PR 番号と from_repo を確かめてください）"
             )),
             ReviewError::NothingToCarryOver { from_pr, to_pr } => Self::ConflictDetail(format!(
-                "PR #{from_pr} に引き継げる指摘がありません（未解決（open / fixing / fixed）で、PR #{to_pr} へまだ引き継いでいないものが対象です）"
+                "PR #{from_pr} に引き継げる指摘がありません（未解決（open / fixing / help_wanted / fixed）で、PR #{to_pr} へまだ引き継いでいないものが対象です）"
             )),
             ReviewError::AmbiguousPullRequestHost => {
                 Self::ConflictDetail("ambiguous-pull-request-host".into())
@@ -525,7 +527,7 @@ fn carry_origin_label(
     }
 }
 
-/// 別の PR の未解決（open / fixing / fixed）の指摘を、`to_pr` の新しいラウンドへ写す。
+/// 別の PR の未解決（open / fixing / help_wanted / fixed）の指摘を、`to_pr` の新しいラウンドへ写す。
 ///
 /// 元の記録には触れない。未解決の指摘を持つ元ラウンド 1 本につき、写しのラウンドを
 /// 1 本作る（`carried_by` を持ち、[`review_rounds`] には数えない）。写しの作成者と
@@ -720,6 +722,8 @@ pub fn can_transition(from: FindingState, to: FindingState) -> bool {
         (Open, Fixed) | (Fixed, Verified) => true,
         // 修正への着手と、その取り消し（着手を経ずに fixed を宣言してもよい）
         (Open, Fixing) | (Fixing, Open) | (Fixing, Fixed) => true,
+        // 助けの要請と、その取り消し・修正の再開・修正の宣言
+        (Open | Fixing, HelpWanted) | (HelpWanted, Open | Fixing | Fixed) => true,
         // 繰り延べと取り消し（繰り延べられる重大度は [`FindingSeverity::can_defer`] で見る）
         (Open, Deferred) | (Deferred, Open) => true,
         // 指摘自体の棄却と再オープン
@@ -1113,6 +1117,7 @@ async fn create_deferred_task<C: ConnectionTrait>(
         planned_start_on: Set(None),
         require_all_assignees_done: Set(false),
         task_type_id: Set(None),
+        members_only: Set(false),
         estimated_minutes: Set(None),
         is_archived: Set(false),
         created_by: Set(actor_id),
@@ -1735,7 +1740,7 @@ pub async fn project_blocks_at_head<C: ConnectionTrait>(
     Ok(blocking_count(&counts) > 0)
 }
 
-/// マージを塞いでいる指摘の件数（High / Medium かつ open / fixed）。
+/// マージを塞いでいる指摘の件数（High / Medium かつ open / fixing / help_wanted / fixed）。
 pub fn blocking_count(counts: &[(FindingSeverity, FindingState, u64)]) -> u64 {
     counts
         .iter()
@@ -1882,6 +1887,31 @@ pub async fn round_count<C: DbConn>(
     Ok(last.unwrap_or(0))
 }
 
+/// PR 一覧の集計が使う列だけ（総評 `summary` を読まない）。
+#[derive(Debug, Clone, FromQueryResult)]
+struct RoundRow {
+    id: Uuid,
+    project_id: Uuid,
+    pull_request_id: Uuid,
+    round: i32,
+    carried_by: Option<Uuid>,
+    created_at: DateTimeWithTimeZone,
+    head_sha: String,
+}
+
+/// [`RoundRow`] の列だけを引くクエリ。
+fn round_rows() -> Select<reviews::Entity> {
+    reviews::Entity::find()
+        .select_only()
+        .column(reviews::Column::Id)
+        .column(reviews::Column::ProjectId)
+        .column(reviews::Column::PullRequestId)
+        .column(reviews::Column::Round)
+        .column(reviews::Column::CarriedBy)
+        .column(reviews::Column::CreatedAt)
+        .column(reviews::Column::HeadSha)
+}
+
 /// レビューのある PR を、集計つきで新しい順に返す。
 ///
 /// 画面の PR 一覧が使う。ラウンドと指摘をそれぞれ 1 回ずつ引いてメモリで畳む
@@ -1894,9 +1924,10 @@ pub async fn reviewed_pull_requests<C: DbConn>(
     let db = db.conn();
     // 現在の連携先のラウンドだけを見る。連携を差し替えた後に旧リポジトリの
     // PR が一覧へ混ざらないようにする（仕様 §3）
-    let rounds = reviews::Entity::find()
+    let rounds = round_rows()
         .filter(repo.condition(project_id, None))
         .order_by_asc(reviews::Column::Round)
+        .into_model::<RoundRow>()
         .all(db)
         .await?;
     let targets = round_targets(db, rounds.iter().map(|round| round.pull_request_id)).await?;
@@ -1936,13 +1967,14 @@ pub async fn reviewed_pull_requests_for_projects<C: DbConn>(
         .iter()
         .map(|id| (*id, RepoRef::from_integration(integrations.get(id))))
         .collect();
-    let mut rounds = reviews::Entity::find()
+    let mut rounds = round_rows()
         .filter(Expr::cust_with_values(
             "project_id = ANY($1)",
             [project_ids.to_vec()],
         ))
         .order_by_asc(reviews::Column::ProjectId)
         .order_by_asc(reviews::Column::Round)
+        .into_model::<RoundRow>()
         .all(db)
         .await?;
     let targets = round_targets(db, rounds.iter().map(|round| round.pull_request_id)).await?;
@@ -1957,7 +1989,7 @@ pub async fn reviewed_pull_requests_for_projects<C: DbConn>(
 async fn aggregate_reviewed_pull_requests<C: ConnectionTrait>(
     db: &C,
     targets: &HashMap<Uuid, RoundTarget>,
-    rounds: Vec<reviews::Model>,
+    rounds: Vec<RoundRow>,
 ) -> Result<Vec<ProjectReviewedPullRequest>, sea_orm::DbErr> {
     if rounds.is_empty() {
         return Ok(Vec::new());
@@ -1974,7 +2006,7 @@ async fn aggregate_reviewed_pull_requests<C: ConnectionTrait>(
         .all(db)
         .await?;
 
-    let target_of = |round: &reviews::Model| {
+    let target_of = |round: &RoundRow| {
         targets.get(&round.pull_request_id).ok_or_else(|| {
             sea_orm::DbErr::RecordNotFound(format!("forge_pull_requests {}", round.pull_request_id))
         })
@@ -2345,6 +2377,7 @@ pub fn render_summary_comment(
             for state in [
                 FindingState::Open,
                 FindingState::Fixing,
+                FindingState::HelpWanted,
                 FindingState::Fixed,
                 FindingState::Verified,
                 FindingState::Deferred,
@@ -2478,6 +2511,28 @@ pub async fn cache_summary_comment_id<C: ConnectionTrait>(
 mod tests {
     use super::*;
     use FindingState::*;
+    use sea_orm::{DbBackend, QueryTrait};
+
+    /// PR 一覧の集計は、使わない総評（最大 20,000 字）を DB から読まない。
+    #[test]
+    fn round_rows_do_not_read_summary() {
+        let sql = round_rows().build(DbBackend::Postgres).to_string();
+        assert!(!sql.contains(r#""summary""#), "{sql}");
+        for column in [
+            "id",
+            "project_id",
+            "pull_request_id",
+            "round",
+            "carried_by",
+            "created_at",
+            "head_sha",
+        ] {
+            assert!(
+                sql.contains(&format!(r#""{column}""#)),
+                "{column} が無い: {sql}"
+            );
+        }
+    }
 
     /// gate は上から順に最初に当たったもの（仕様 §5）。隣り合う条件が重なる境界を固定する。
     #[test]
@@ -2505,6 +2560,11 @@ mod tests {
             (Open, Fixing),
             (Fixing, Open),
             (Fixing, Fixed),
+            (Open, HelpWanted),
+            (Fixing, HelpWanted),
+            (HelpWanted, Open),
+            (HelpWanted, Fixing),
+            (HelpWanted, Fixed),
             (Fixed, Open),
             (Open, Deferred),
             (Deferred, Open),
@@ -2516,7 +2576,7 @@ mod tests {
         }
 
         // verified は終端。誤りは新しいラウンドで出し直す
-        for to in [Open, Fixing, Fixed, Deferred, Rejected] {
+        for to in [Open, Fixing, HelpWanted, Fixed, Deferred, Rejected] {
             assert!(
                 !can_transition(Verified, to),
                 "verified -> {to:?} は許されない"
@@ -2529,9 +2589,22 @@ mod tests {
         // 着手中のものは確認・繰り延べ・棄却へ直接進めない（fixed か open を経る）
         for to in [Verified, Deferred, Rejected] {
             assert!(!can_transition(Fixing, to), "fixing -> {to:?} は許されない");
+            assert!(
+                !can_transition(HelpWanted, to),
+                "help_wanted -> {to:?} は許されない"
+            );
+        }
+        // 助けを求められるのは open と fixing からだけ
+        for from in [Fixed, Verified, Deferred, Rejected] {
+            assert!(
+                !can_transition(from, HelpWanted),
+                "{from:?} -> help_wanted は許されない"
+            );
         }
         // 同じ状態への遷移は不可（履歴だけが増えるのを防ぐ）
-        for state in [Open, Fixing, Fixed, Verified, Deferred, Rejected] {
+        for state in [
+            Open, Fixing, HelpWanted, Fixed, Verified, Deferred, Rejected,
+        ] {
             assert!(!can_transition(state, state), "{state:?} -> 自分自身");
         }
     }
@@ -2665,6 +2738,11 @@ mod tests {
             (Open, Fixing),
             (Fixing, Open),
             (Fixing, Fixed),
+            (Open, HelpWanted),
+            (Fixing, HelpWanted),
+            (HelpWanted, Open),
+            (HelpWanted, Fixing),
+            (HelpWanted, Fixed),
             (Open, Deferred),
             (Deferred, Open),
         ] {
@@ -2863,6 +2941,18 @@ mod tests {
         assert!(!reviewed.contains("未レビュー"), "{reviewed}");
     }
 
+    /// 助けを求めている指摘も表に出し、未解決としてマージを塞ぐ。
+    #[test]
+    fn summary_comment_lists_help_wanted_as_blocking() {
+        let body = render_summary_comment(
+            &snapshot(vec![(FindingSeverity::High, HelpWanted, 1)]),
+            MARKER,
+            "2026-08-26 10:00",
+        );
+        assert!(body.contains("| High | HelpWanted | 1 |"), "{body}");
+        assert!(body.contains("マージ不可"), "{body}");
+    }
+
     #[test]
     fn summary_comment_without_findings_says_so() {
         let body = render_summary_comment(&snapshot(vec![]), MARKER, "2026-08-26 10:00");
@@ -2877,6 +2967,8 @@ mod tests {
             (FindingSeverity::Medium, Fixed, 2),
             // 着手しただけでは解消していない
             (FindingSeverity::High, Fixing, 17),
+            // 助けを求めているだけでも解消していない
+            (FindingSeverity::High, HelpWanted, 1),
             // 確認済み・繰り延べ・棄却はマージを塞がない
             (FindingSeverity::High, Verified, 5),
             (FindingSeverity::Medium, Rejected, 7),
@@ -2884,7 +2976,7 @@ mod tests {
             (FindingSeverity::Low, Open, 11),
             (FindingSeverity::Nit, Fixed, 13),
         ];
-        assert_eq!(blocking_count(&counts), 20);
+        assert_eq!(blocking_count(&counts), 21);
     }
 }
 
@@ -2943,6 +3035,7 @@ mod edit_tests {
         ));
         for state in [
             FindingState::Fixing,
+            FindingState::HelpWanted,
             FindingState::Fixed,
             FindingState::Verified,
             FindingState::Deferred,
