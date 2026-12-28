@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { flushPromises, mount } from '@vue/test-utils';
 import { createSSRApp } from 'vue';
 import { renderToString } from 'vue/server-renderer';
+import { timelineDateTime } from '@/lib/activity-timeline';
 import PublicTaskPage from '../PublicTaskPage.vue';
 import type {
   ErrorData,
@@ -62,6 +63,40 @@ function jsonResponse(body: unknown, status = 200, headers: Record<string, strin
   });
 }
 
+const ACTIVITY_AT = '2026-12-27T05:22:26.056048Z';
+// 公開では利用者・ステータスの表を引けない。表が無くても文になる種別を並べる
+const ACTIVITIES = [
+  {
+    id: 'a1',
+    event_type: 'status_changed',
+    payload: { from: '未着手', to: '完了' },
+    user: null,
+    created_at: ACTIVITY_AT,
+  },
+  {
+    id: 'a2',
+    event_type: 'assignee_added',
+    payload: { user_id: '99999999-0000-0000-0000-000000000001' },
+    user: null,
+    created_at: ACTIVITY_AT,
+  },
+  {
+    id: 'a3',
+    event_type: 'label_added',
+    payload: { name: 'bug' },
+    user: null,
+    created_at: ACTIVITY_AT,
+  },
+  { id: 'a4', event_type: 'mystery_event', payload: {}, user: null, created_at: ACTIVITY_AT },
+  {
+    id: 'a5',
+    event_type: 'forge_pull_request_linked',
+    payload: { number: 12, title: 'PR 題', html_url: 'https://github.com/acme/app/pull/12' },
+    user: null,
+    created_at: ACTIVITY_AT,
+  },
+];
+
 type Backend = {
   requests: string[];
   statusesStatus?: number;
@@ -100,10 +135,8 @@ function stubBackend(options: Backend) {
       }
       if (path === `${TASK_BASE}/activities`) {
         return jsonResponse({
-          activities: [
-            { id: 'a1', event_type: 'task_updated', created_at: '2026-01-01T00:00:00Z' },
-          ],
-          total: 1,
+          activities: ACTIVITIES,
+          total: ACTIVITIES.length,
           next_cursor: null,
         });
       }
@@ -240,7 +273,31 @@ describe('PublicTaskPage', () => {
     const html = await renderToString(app);
     expect(html).toContain('公開タスク');
     expect(html).not.toContain('読み込み中');
+    // 活動の日時は閲覧者の時間帯で変わるので、SSR では描かない
+    expect(html).not.toContain('data-public-activity');
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('renders activities as Japanese lines with the local date and time', async () => {
+    stubBackend({ requests: [] });
+    const wrapper = mount(PublicTaskPage, { props: { data: taskData() } });
+    await flushPromises();
+    await vi.waitFor(() => expect(wrapper.findAll('[data-public-activity]')).toHaveLength(5));
+    const rows = wrapper.findAll('[data-public-activity]');
+    const texts = rows.map((row) => row.text());
+    expect(texts[0]).toContain('ステータス: 未着手 → 完了');
+    expect(texts[1]).toContain('担当者を追加');
+    expect(texts[2]).toContain('ラベルを追加: bug');
+    expect(texts[3]).toContain('操作しました');
+    const pr = rows[4]!.get('a');
+    expect(pr.text()).toBe('#12');
+    expect(pr.attributes('href')).toBe('https://github.com/acme/app/pull/12');
+    for (const [index, row] of rows.entries()) {
+      expect(texts[index]).not.toMatch(/status_changed|assignee_added|label_added|mystery_event/);
+      expect(texts[index]).not.toMatch(/T\d{2}:\d{2}:\d{2}/);
+      expect(texts[index]).toContain(timelineDateTime(ACTIVITY_AT));
+      expect(row.get('time').attributes('datetime')).toBe(ACTIVITY_AT);
+    }
   });
 
   it('renders the error state with a retry button', async () => {
