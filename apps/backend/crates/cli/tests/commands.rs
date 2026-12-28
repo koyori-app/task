@@ -2453,7 +2453,15 @@ async fn tasks_create_sends_members_only_only_when_asked() {
         .expect(2)
         .mount(&harness.server)
         .await;
-    let base = ["task", "tasks", "create", "--project", "APP", "--title", "t"];
+    let base = [
+        "task",
+        "tasks",
+        "create",
+        "--project",
+        "APP",
+        "--title",
+        "t",
+    ];
     let mut hidden = base.to_vec();
     hidden.push("--members-only");
     assert_eq!(harness.run(&hidden).await.unwrap(), 0);
