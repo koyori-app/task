@@ -170,6 +170,28 @@ describe('heir', () => {
     const winner = results[0]!.copies.find(({ to }) => Y.compareIDs(to, kept))!;
     expect(winner.front).toBe(fronts.every(Boolean));
   });
+
+  /** 写しの段落を要素ごと消し、写しの item を gc させる */
+  const gcCopy = (doc: Y.Doc, to: Y.ID) => {
+    const text = (Y.getItem(doc.store, to) as Y.Item).parent as Y.XmlText;
+    const fragment = doc.getXmlFragment('default');
+    fragment.delete(fragment.toArray().indexOf(text.parent as Y.XmlElement), 1);
+    expect(Y.getItem(doc.store, to)).toBeInstanceOf(Y.GC);
+  };
+
+  it('同じ種類の写しの片方が gc 済みで残す 1 つを決められなくても、渡した葉の枝を進む', () => {
+    const { doc, leaf, copies } = tripled([true, true], [0, 1]);
+    gcCopy(doc, copies[0]!.to);
+    expect(heir(doc, copies[1]!.to)).toEqual(copies[1]!.to);
+    // 根からは、どの枝か分からないので進まない
+    expect(heir(doc, leaf)).toEqual(leaf);
+  });
+
+  it('前半の写しが gc 済みでも、それ以外の写しがあれば、記録だけでそれを残す', () => {
+    const { doc, leaf, copies } = tripled([true, false], [0, 1]);
+    gcCopy(doc, copies[0]!.to);
+    expect(heir(doc, leaf)).toEqual(copies[1]!.to);
+  });
 });
 
 describe('follow（2 重の写し）', () => {

@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 import * as Y from 'yjs';
 
 import { COLLAB_FIELD } from '@/lib/documents/editor/codec';
-import { MOVES_FIELD, liveLeaves, pushRecord } from '@/lib/documents/editor/collab-move';
+import { MOVES_FIELD, follow, liveLeaves, pushRecord } from '@/lib/documents/editor/collab-move';
 import {
   IMAGE,
   addRemoteCursor,
@@ -371,6 +371,40 @@ describe.each([false, true])(
   },
 );
 
+/** 字を、文書の先頭の新しい段落へ写す（後半を残す分割の形）。whole は元のテキストごと消す */
+const copyToFront = (doc: Y.Doc, from: Y.ID, whole: boolean) => {
+  let to = from;
+  doc.transact(() => {
+    const item = Y.getItem(doc.store, from) as Y.Item;
+    const source = item.parent as Y.XmlText;
+    const block = new Y.XmlElement('paragraph');
+    const text = new Y.XmlText();
+    doc.getXmlFragment(COLLAB_FIELD).insert(0, [block]);
+    block.insert(0, [text]);
+    text.insert(0, 'あ');
+    to = liveLeaves(block)[0]!;
+    if (whole) (source.parent as Y.XmlElement).delete(0, 1);
+    else source.delete(0, 1);
+    pushRecord(doc, [{ head: true, tail: false, runs: [[from.client, from.clock, to.clock, 1]] }]);
+  });
+  return to;
+};
+/** p の文書を持つ、エディタの無い 2 人と、その更新を p の上の人へ届ける関数 */
+const gcWriters = (p: Pair) => {
+  const writers = [10, 11].map((id) => {
+    const doc = new Y.Doc();
+    doc.clientID = id;
+    createdDocs.push(doc);
+    Y.applyUpdate(doc, Y.encodeStateAsUpdate(p.docs[0]));
+    return doc;
+  });
+  const send = async (from: Y.Doc) => {
+    Y.applyUpdate(p.docs[0], Y.encodeStateAsUpdate(from), 'relay');
+    await flushPromises();
+  };
+  return { writers, send };
+};
+
 describe('DocumentEditor: 分割の記録', () => {
   it('記録は分割と同じ更新に入り、取り消すと両方の文書が元に戻る', async () => {
     for (const tail of [false, true]) {
@@ -431,37 +465,7 @@ describe('DocumentEditor: 分割の記録', () => {
   it('残した写しが要素ごと消えて gc された後に次の分割が届いても、前に消した写しを選び直して字を消さない', async () => {
     const p = await pair('あ\n', 'none', [1, 2]);
     const leaf = liveLeaves(p.docs[0].getXmlFragment(COLLAB_FIELD).get(0) as Y.XmlElement)[0]!;
-    /** 字を、文書の先頭の新しい段落へ写す（後半を残す分割の形）。whole は元のテキストごと消す */
-    const copyToFront = (doc: Y.Doc, from: Y.ID, whole: boolean) => {
-      let to = from;
-      doc.transact(() => {
-        const item = Y.getItem(doc.store, from) as Y.Item;
-        const source = item.parent as Y.XmlText;
-        const block = new Y.XmlElement('paragraph');
-        const text = new Y.XmlText();
-        doc.getXmlFragment(COLLAB_FIELD).insert(0, [block]);
-        block.insert(0, [text]);
-        text.insert(0, 'あ');
-        to = liveLeaves(block)[0]!;
-        if (whole) (source.parent as Y.XmlElement).delete(0, 1);
-        else source.delete(0, 1);
-        pushRecord(doc, [
-          { head: true, tail: false, runs: [[from.client, from.clock, to.clock, 1]] },
-        ]);
-      });
-      return to;
-    };
-    const writers = [10, 11].map((id) => {
-      const doc = new Y.Doc();
-      doc.clientID = id;
-      createdDocs.push(doc);
-      Y.applyUpdate(doc, Y.encodeStateAsUpdate(p.docs[0]));
-      return doc;
-    });
-    const send = async (from: Y.Doc) => {
-      Y.applyUpdate(p.docs[0], Y.encodeStateAsUpdate(from), 'relay');
-      await flushPromises();
-    };
+    const { writers, send } = gcWriters(p);
     // 2 人が同時に写し、受け手が片方を消す
     const copies = writers.map((doc) => copyToFront(doc, leaf, false));
     for (const doc of writers) await send(doc);
@@ -477,6 +481,34 @@ describe('DocumentEditor: 分割の記録', () => {
     await send(writer);
     expect(texts(p.upper()).join('')).toBe('あ');
   });
+
+  it.each([false, true])(
+    '消した方の写しが段落ごと消えて gc された後の分割でも、残った写しへ同時に打った字と、そこから引く行き先は、写した先へ移る（テキストごと消す分割: %s）',
+    async (whole) => {
+      const p = await pair('あ\n', 'none', [1, 2]);
+      const leaf = liveLeaves(p.docs[0].getXmlFragment(COLLAB_FIELD).get(0) as Y.XmlElement)[0]!;
+      const { writers, send } = gcWriters(p);
+      const copies = writers.map((doc) => copyToFront(doc, leaf, false));
+      for (const doc of writers) await send(doc);
+      const kept = copies.findIndex((id) => Y.getItem(p.docs[0].store, id).deleted === false);
+      const [writer, loser] = [writers[kept]!, writers[1 - kept]!];
+      // 字の消えた方の段落を消す。受け手では、消した方の写しが gc される
+      Y.applyUpdate(loser, Y.encodeStateAsUpdate(p.docs[0]));
+      const fragment = loser.getXmlFragment(COLLAB_FIELD);
+      const text = (Y.getItem(loser.store, copies[1 - kept]!) as Y.Item).parent as Y.XmlText;
+      fragment.delete(fragment.toArray().indexOf(text.parent as Y.XmlElement), 1);
+      await send(loser);
+      expect(Y.getItem(p.docs[0].store, copies[1 - kept]!)).toBeInstanceOf(Y.GC);
+      Y.applyUpdate(writer, Y.encodeStateAsUpdate(p.docs[0]));
+      // テキストごと消す分割では、同時に打った字が親ごと消える。テキストを残す分割では、写した範囲の後ろに残る
+      p.upper().commands.insertContentAt(positionOf(p.upper(), 'あ') + 1, 'x');
+      const second = copyToFront(writer, copies[kept]!, whole);
+      await send(writer);
+      // カーソルと範囲選択の端は、消えた葉からこの関数で写した先を引く
+      expect(follow(p.docs[0], copies[kept]!)).toEqual(second);
+      if (whole) expect(blocks(p.upper())).toContain('あx');
+    },
+  );
 
   it('段落が分かれない変更では記録を書かない', async () => {
     const p = await pair('あいうえお\n', 'none');

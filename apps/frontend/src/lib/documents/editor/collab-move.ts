@@ -317,25 +317,40 @@ function outranks(doc: Y.Doc, a: Copy, b: Copy): boolean {
 }
 
 /**
- * 葉の写しのうち、残す 1 つ。gc 済みの写し（親の要素ごと消えた）は並びを引けないので、比べる相手が
- * いるのに引けなければ決めない（null）。引ける写しだけで決めると、前に消した写しを選び直す
+ * 葉の写しのうち、残す 1 つ。種類の違いは記録だけで決まるので、並びで比べるのは残す種類の中だけ。
+ * gc 済みの写し（親の要素ごと消えた）は並びを引けないので、比べる相手がいるのに引けなければ
+ * 決めない（null）。引ける写しだけで決めると、前に消した写しを選び直す
  */
 function best(doc: Y.Doc, index: Index, id: Y.ID): Copy | null {
-  const copies = index.copies.get(key(id)) ?? [];
+  const all = index.copies.get(key(id)) ?? [];
+  const rest = all.filter((copy) => !isFront(copy));
+  const copies = rest.length > 0 ? rest : all;
   if (copies.length > 1 && copies.some((copy) => !itemOf(doc, copy.to))) return null;
   let top: Copy | null = null;
   for (const copy of copies) if (!top || outranks(doc, copy, top)) top = copy;
   return top;
 }
 
-/** 葉の系譜（根と、そこからたどれる写し）のうち、残す葉。生死は見ない */
+/**
+ * 葉の系譜（根と、そこからたどれる写し）のうち、残す葉。生死は見ない。
+ * 残す 1 つを決められない段では、id の属する枝を進む（id がその先に無ければ止まる）
+ */
 export function heir(doc: Y.Doc, id: Y.ID): Y.ID {
   const index = moveIndex(doc);
-  let at = rootOf(index, id);
+  // 根から id までの道
+  let path = [id];
   for (let hops = MAX_HOPS; hops > 0; hops -= 1) {
-    const top = best(doc, index, at);
-    if (!top) break;
-    at = top.to;
+    const from = index.origin.get(key(path[0]!));
+    if (!from) break;
+    path.unshift(from);
+  }
+  let at = path.shift()!;
+  for (let hops = MAX_HOPS; hops > 0; hops -= 1) {
+    const next = best(doc, index, at)?.to ?? path[0];
+    if (!next) break;
+    // 道を外れたら、決められない段で止まる
+    path = path[0] && Y.compareIDs(next, path[0]) ? path.slice(1) : [];
+    at = next;
   }
   return at;
 }
