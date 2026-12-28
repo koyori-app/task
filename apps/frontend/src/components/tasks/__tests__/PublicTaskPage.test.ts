@@ -95,6 +95,9 @@ const ACTIVITIES = [
     user: null,
     created_at: ACTIVITY_AT,
   },
+  // 公開では名前を出さないので、短い形（「コメント」「自分の担当分を完了に」）にしない
+  { id: 'a6', event_type: 'comment_added', payload: {}, user: null, created_at: ACTIVITY_AT },
+  { id: 'a7', event_type: 'assignee_completed', payload: {}, user: null, created_at: ACTIVITY_AT },
 ];
 
 type Backend = {
@@ -282,7 +285,7 @@ describe('PublicTaskPage', () => {
     stubBackend({ requests: [] });
     const wrapper = mount(PublicTaskPage, { props: { data: taskData() } });
     await flushPromises();
-    await vi.waitFor(() => expect(wrapper.findAll('[data-public-activity]')).toHaveLength(5));
+    await vi.waitFor(() => expect(wrapper.findAll('[data-public-activity]')).toHaveLength(7));
     const rows = wrapper.findAll('[data-public-activity]');
     const texts = rows.map((row) => row.text());
     expect(texts[0]).toContain('ステータス: 未着手 → 完了');
@@ -292,6 +295,10 @@ describe('PublicTaskPage', () => {
     const pr = rows[4]!.get('a');
     expect(pr.text()).toBe('#12');
     expect(pr.attributes('href')).toBe('https://github.com/acme/app/pull/12');
+    expect(texts[5]).toContain('コメントしました');
+    expect(texts[6]).toContain('担当者が担当分を完了にしました');
+    // 長いコミットメッセージや題が狭い画面で横にはみ出さない
+    expect(rows[0]!.element.parentElement!.classList).toContain('wrap-anywhere');
     for (const [index, row] of rows.entries()) {
       expect(texts[index]).not.toMatch(/status_changed|assignee_added|label_added|mystery_event/);
       expect(texts[index]).not.toMatch(/T\d{2}:\d{2}:\d{2}/);

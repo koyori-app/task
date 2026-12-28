@@ -6,7 +6,7 @@ import { publicClient } from '@/lib/api';
 import { lookup, toPlainText, type MentionTable } from '@/lib/comment-mention';
 import { collectPages } from '@/lib/cursor-pages';
 import { activityLine, timelineDateTime } from '@/lib/activity-timeline';
-import type { ActivityItem } from '@/lib/task-activity';
+import { activityText, type ActivityItem } from '@/lib/task-activity';
 import { signInUrl } from '@/composables/useRedirectAfter';
 import type {
   ErrorData,
@@ -44,7 +44,16 @@ const mentions = ref<MentionTable>({});
 const activities = ref<ActivityItem[]>([]);
 // 公開では利用者やステータスの表を引けないので lookups は渡さない（無くても文になる）
 const activityLines = computed(() =>
-  activities.value.map((item) => ({ id: item.id, at: item.created_at, line: activityLine(item) })),
+  activities.value.map((item) => {
+    const line = activityLine(item);
+    // 公開では操作した人の名前を行の頭に出さないので、短い形でなく主語の通る文で出す
+    const text = activityText(item).replace(/^自分の担当分/, '担当者が担当分');
+    return {
+      id: item.id,
+      at: item.created_at,
+      line: line.kind === 'text' ? { ...line, text } : line,
+    };
+  }),
 );
 const relations = ref<TaskRelations | null>(null);
 const attachments = ref<Attachment[]>([]);
@@ -379,7 +388,7 @@ function retry() {
 
     <section v-if="activities.length" class="flex flex-col gap-2">
       <h2 class="font-medium">活動</h2>
-      <ul class="flex flex-col gap-1 text-muted-foreground text-xs">
+      <ul class="flex flex-col gap-1 text-muted-foreground text-xs wrap-anywhere">
         <li v-for="{ id, at, line } in activityLines" :key="id" data-public-activity>
           <template v-if="line.kind === 'text'">{{ line.text }}</template>
           <template v-else-if="line.kind === 'change'"
