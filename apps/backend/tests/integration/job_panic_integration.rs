@@ -274,10 +274,24 @@ fn final_panic_is_reported_once() {
         })
         .count();
     assert_eq!(reports, 1, "{events:?}");
-    let panics: Vec<_> = events
+    let panic_events: Vec<_> = events
+        .iter()
+        .filter(|e| {
+            e.exception
+                .iter()
+                .any(|x| x.mechanism.as_ref().is_some_and(|m| m.ty == "panic"))
+        })
+        .collect();
+    // panic したスレッドの名前が、例外にひも付いたスレッドとして載る
+    for event in &panic_events {
+        let thread = event.threads.first().expect("thread");
+        assert!(thread.name.is_some(), "{event:?}");
+        assert!(thread.id.is_some(), "{event:?}");
+        assert_eq!(event.exception[0].thread_id, thread.id, "{event:?}");
+    }
+    let panics: Vec<_> = panic_events
         .iter()
         .flat_map(|e| e.exception.iter())
-        .filter(|x| x.mechanism.as_ref().is_some_and(|m| m.ty == "panic"))
         .map(|x| x.value.clone().unwrap_or_default())
         .collect();
     assert_eq!(panics.len(), job::DEFAULT_MAX_ATTEMPTS, "{events:?}");

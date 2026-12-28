@@ -475,7 +475,11 @@ pub async fn run(
         issue_sync_worker,
     ] {
         if let Err(e) = handle.await {
-            warn!("apalis worker supervisor join error: {e}");
+            // `JoinError` を書式化すると panic の文言が出る
+            warn!(
+                "apalis worker supervisor join error: {}",
+                service::join_error::join_error_cause(&e)
+            );
         }
     }
     info!("apalis workers stopped");

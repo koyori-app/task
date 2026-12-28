@@ -25,6 +25,12 @@ fn child_panics() {
 }
 
 fn child_stderr(mode: &str) -> String {
+    child_stderr_with(mode, None)
+}
+
+/// `backtrace` は子の `RUST_BACKTRACE`。`RUST_LIB_BACKTRACE` は常に 0 にして、
+/// フックがそちらに従わないことを見る
+fn child_stderr_with(mode: &str, backtrace: Option<&str>) -> String {
     let output = Command::new(std::env::current_exe().expect("current exe"))
         .args([
             "--exact",
@@ -32,6 +38,9 @@ fn child_stderr(mode: &str) -> String {
             "--nocapture",
         ])
         .env(CHILD_ENV, mode)
+        .env_remove("RUST_BACKTRACE")
+        .envs(backtrace.map(|v| ("RUST_BACKTRACE", v)))
+        .env("RUST_LIB_BACKTRACE", "0")
         .output()
         .expect("spawn child");
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -58,4 +67,15 @@ fn hook_withholds_runtime_messages_from_stderr() {
 fn without_the_hook_the_message_reaches_stderr() {
     let stderr = child_stderr("default");
     assert!(stderr.contains(SECRET), "{stderr}");
+}
+
+/// バックトレースは std の既定のフックと同じく `RUST_BACKTRACE` に従う。
+/// `report_panic` の枠は、バックトレースにだけ現れる
+#[test]
+fn hook_prints_backtrace_only_when_rust_backtrace_is_set() {
+    assert!(child_stderr_with("hook", Some("1")).contains("report_panic"));
+    for off in [None, Some("0")] {
+        let stderr = child_stderr_with("hook", off);
+        assert!(!stderr.contains("report_panic"), "{stderr}");
+    }
 }

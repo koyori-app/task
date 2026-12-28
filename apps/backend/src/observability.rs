@@ -1,7 +1,7 @@
 //! Sentry の初期化と、tracing・HTTP レイヤーへの組み込み。
 
 use std::any::Any;
-use std::backtrace::{Backtrace, BacktraceStatus};
+use std::backtrace::Backtrace;
 use std::borrow::Cow;
 use std::io::Write;
 use std::panic::PanicHookInfo;
@@ -138,17 +138,21 @@ pub fn report_panic(info: &PanicHookInfo<'_>) {
     // フックの中で panic すると abort になるので、書き込みの失敗は無視する
     let mut stderr = std::io::stderr().lock();
     let _ = writeln!(stderr, "thread '{name}' panicked at {location}: {message}");
-    let backtrace = Backtrace::capture();
-    if backtrace.status() == BacktraceStatus::Captured {
-        let _ = writeln!(stderr, "{backtrace}");
+    // std の既定のフックと同じく `RUST_BACKTRACE` だけで決める（`Backtrace::capture` は
+    // `RUST_LIB_BACKTRACE` を優先するので使わない）
+    if std::env::var_os("RUST_BACKTRACE").is_some_and(|v| v != "0") {
+        let _ = writeln!(stderr, "{}", Backtrace::force_capture());
     }
     drop(stderr);
 
     // Sentry の panic 連携と同じ形のイベント。クライアントが無ければ何もしない
     sentry::Hub::with_active(|hub| {
+        // スレッド名は例外にひも付けたスレッドとして載せる
+        let thread = sentry::integrations::backtrace::current_thread(false);
         hub.capture_event(Event {
             exception: vec![Exception {
                 ty: "panic".into(),
+                thread_id: thread.id.clone(),
                 mechanism: Some(Mechanism {
                     ty: "panic".into(),
                     handled: Some(false),
@@ -159,6 +163,7 @@ pub fn report_panic(info: &PanicHookInfo<'_>) {
                 ..Default::default()
             }]
             .into(),
+            threads: vec![thread].into(),
             level: sentry::Level::Fatal,
             ..Default::default()
         });
