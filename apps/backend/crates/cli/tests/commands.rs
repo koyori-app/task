@@ -2603,6 +2603,16 @@ fn tasks_visibility_needs_exactly_one_flag_and_a_uuid_comment() {
             "--comment",
             "not-a-uuid",
         ],
+        // 空の --comment をタスクの切り替えと読まない
+        &[
+            "task",
+            "tasks",
+            "visibility",
+            "APP-7",
+            "--members-only",
+            "--comment",
+            "",
+        ],
     ] {
         let error = task_cli::cli::Cli::parse_args(args.iter().map(|arg| arg.to_string()))
             .err()
