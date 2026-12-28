@@ -681,7 +681,11 @@ function planLost(doc: Y.Doc, ledger: Ledger, index: Index, blocks: Block[]): In
     if (!after && !before) return true;
     inserts.push({
       ids: ids.filter((_, i) => left[i]),
-      text: [...text].filter((_, i) => left[i]).join(''),
+      // ID は UTF-16 の 1 単位ごとに振られる
+      text: text
+        .split('')
+        .filter((_, i) => left[i])
+        .join(''),
       after,
       before,
     });

@@ -288,7 +288,7 @@ describe.each([false, true])(
       ]);
     });
 
-    it('移す当て直しは取り消せる。消す当て直しは、行った人の取り消しで戻らない', async () => {
+    it('移した字は 1 回の取り消しで消える。消す当て直しは、行った人の取り消しで戻らない', async () => {
       const p = await pair('あいうえお\n', 'none');
       p.lower().commands.insertContentAt(6, 'y');
       enterAt(p.upper(), 3);
@@ -297,18 +297,18 @@ describe.each([false, true])(
         ['あい', 'うえおy'],
         ['あい', 'うえおy'],
       ]);
-      // 他の人の変更を受けた後の当て直しは、入力とは別の取り消しの単位になることがある。
-      // そのときは 1 回目で字が元の段落へ戻り、2 回目で消える
+      // 移した字は、打った取り消しの単位に入る。1 回で消え、やり直すと写した先へ戻る
       p.lower().commands.undo();
       await settle(p);
-      if (blocks(p.lower()).join('').includes('y')) {
-        expect(blocks(p.lower())).toEqual(['あいy', 'うえお']);
-        p.lower().commands.undo();
-        await settle(p);
-      }
       expect(both(p)).toEqual([
         ['あい', 'うえお'],
         ['あい', 'うえお'],
+      ]);
+      p.lower().commands.redo();
+      await settle(p);
+      expect(both(p)).toEqual([
+        ['あい', 'うえおy'],
+        ['あい', 'うえおy'],
       ]);
 
       const q = await pair('あいうえお\n', 'none');
@@ -527,6 +527,260 @@ describe('DocumentEditor: 分割の記録（境界）', () => {
   }, 120_000);
 });
 
+/** 文書が出した更新（中継で受けた分を除く） */
+const outgoing = (doc: Y.Doc) => {
+  const out: Uint8Array[] = [];
+  doc.on('update', (update: Uint8Array, origin: unknown) => {
+    if (origin !== 'relay') out.push(update);
+  });
+  return out;
+};
+
+/** p の文書を持つ 3 人目。別の組の上の人を使う。初めから持っている段落「か」は比べるときに除く */
+const third = async (p: Pair) => {
+  const q = await pair('か\n', 'none', [3, 4]);
+  Y.applyUpdate(q.docs[0], Y.encodeStateAsUpdate(p.docs[0]), 'relay');
+  await flushPromises();
+  return { editor: q.upper, doc: q.docs[0] };
+};
+
+const syncAll = async (docs: Y.Doc[]) => {
+  for (let round = 0; round < 4; round += 1) {
+    for (const to of docs) {
+      for (const from of docs) {
+        if (to !== from) Y.applyUpdate(to, Y.encodeStateAsUpdate(from), 'relay');
+      }
+    }
+  }
+  await flushPromises();
+};
+
+const withoutKa = (editor: Editor) => inlines(editor).filter((text) => text !== 'か');
+
+describe('DocumentEditor: 分割の当て直しは、変更をした本人だけが行う', () => {
+  it.each([
+    ['入力の更新で埋める', false, false],
+    ['状態の取り直しで埋める', true, false],
+    ['受け手が後半の字を先に消していた', false, true],
+  ] as const)(
+    '分割の削除だけが先に当たっても、受け手は消していない字の写しを消さない（%s）',
+    async (_name, resync, deletes) => {
+      const p = await pair('あいうえお\n', 'none');
+      const sent = outgoing(p.docs[0]);
+      if (deletes) p.lower().commands.deleteRange({ from: 5, to: 6 });
+      p.upper().commands.insertContentAt(1, 'z');
+      enterAt(p.upper(), 4);
+      expect(sent).toHaveLength(2);
+      const received = outgoing(p.docs[1]);
+      // 分割の更新は入力の更新に続くので、item は保留になり、削除だけが当たる
+      Y.applyUpdate(p.docs[1], sent[1]!, 'relay');
+      await flushPromises();
+      expect(blocks(p.lower())).toEqual(['あい']);
+      Y.applyUpdate(p.docs[1], resync ? Y.encodeStateAsUpdate(p.docs[0]) : sent[0]!, 'relay');
+      await flushPromises();
+      // 消した本人の当て直しは、届く順に依らない
+      expect(received).toHaveLength(deletes ? 1 : 0);
+      p.relay();
+      await flushPromises();
+      const want = ['zあい', deletes ? 'うえ' : 'うえお'];
+      expect(both(p)).toEqual([want, want]);
+    },
+  );
+
+  it('字を消していない人は写しを消さず、消した本人が分割を受けて消す', async () => {
+    const p = await pair('あいうえお\n', 'none');
+    const c = await third(p);
+    const [fromA, fromB, fromC] = [p.docs[0], p.docs[1], c.doc].map(outgoing);
+    p.lower().commands.deleteRange({ from: 5, to: 6 });
+    enterAt(p.upper(), 3);
+    // 3 人目は、削除を先に受けてから分割を受ける
+    Y.applyUpdate(c.doc, fromB![0]!, 'relay');
+    Y.applyUpdate(c.doc, fromA![0]!, 'relay');
+    await flushPromises();
+    expect(fromC).toHaveLength(0);
+    expect(withoutKa(c.editor())).toEqual(['あい', 'うえお']);
+    p.relay();
+    await flushPromises();
+    await syncAll([p.docs[0], p.docs[1], c.doc]);
+    for (const editor of [p.upper(), p.lower(), c.editor()]) {
+      expect(withoutKa(editor)).toEqual(['あい', 'うえ']);
+    }
+  });
+
+  it('エディタを同じ Y.Doc で作り直した後に届いた分割でも、作り直す前に消した字の写しが消える', async () => {
+    const p = await pair('あいうえお\n', 'none');
+    p.lower().commands.deleteRange({ from: 5, to: 6 });
+    await p.reopen(1);
+    enterAt(p.upper(), 3);
+    p.relay();
+    await flushPromises();
+    expect(both(p)).toEqual([
+      ['あい', 'うえ'],
+      ['あい', 'うえ'],
+    ]);
+  });
+
+  it('3 人目が元の字を消していて、2 件の分割をまとめて受けると、その字の写しが全部消える', async () => {
+    const p = await pair('あいうえお\n', 'none', [1, 2]);
+    const c = await third(p);
+    const docs = [p.docs[0], p.docs[1], c.doc];
+    const before = docs.map((doc) => Y.encodeStateVector(doc));
+    enterAt(p.upper(), 3);
+    enterAt(p.lower(), 3);
+    const at = positionOf(c.editor(), 'お');
+    c.editor().commands.deleteRange({ from: at, to: at + 1 });
+    const splits = [0, 1].map((i) => Y.encodeStateAsUpdate(docs[i]!, before[i]));
+    Y.applyUpdate(c.doc, Y.mergeUpdates(splits), 'relay');
+    await flushPromises();
+    await syncAll(docs);
+    for (const editor of [p.upper(), p.lower(), c.editor()]) {
+      expect(withoutKa(editor).join('')).toBe('あいうえ');
+    }
+  });
+});
+
+describe('DocumentEditor: 親の要素ごと消えた字', () => {
+  it('分割の削除だけが先に当たり、記録が後から届いても、同時に打った字は写しに残る', async () => {
+    const p = await pair(`あい${IMAGE}うえ\n`, 'none');
+    keepLastText(p, 0);
+    const sent = outgoing(p.docs[0]);
+    p.lower().commands.insertContentAt(2, 'x');
+    p.upper().commands.insertContentAt(positionOf(p.upper(), 'え') + 1, 'z');
+    enterAt(p.upper(), positionOf(p.upper(), 'う'));
+    expect(sent).toHaveLength(2);
+    // 前半のテキストごと消す削除だけが当たる。写しと記録は、入力の更新が届くまで保留になる
+    Y.applyUpdate(p.docs[1], sent[1]!, 'relay');
+    await flushPromises();
+    expect(inlines(p.lower())).toEqual(['うえ']);
+    Y.applyUpdate(p.docs[1], sent[0]!, 'relay');
+    await flushPromises();
+    p.relay();
+    await flushPromises();
+    expect([inlines(p.upper()), inlines(p.lower())]).toEqual([
+      ['あxい画', 'うえz'],
+      ['あxい画', 'うえz'],
+    ]);
+  });
+
+  it('移した後に、その字ごと消していた別の人が記録を受けると、移した先が消える', async () => {
+    const p = await pair(`あい${IMAGE}うえ\n`, 'none');
+    const c = await third(p);
+    keepLastText(p, 0);
+    const fromB = outgoing(p.docs[1]);
+    p.lower().commands.insertContentAt(2, 'x');
+    // 3 人目は字を受け取って消す。上の人は、その字を見ないまま分ける
+    Y.applyUpdate(c.doc, fromB[0]!, 'relay');
+    await flushPromises();
+    const at = positionOf(c.editor(), 'x');
+    c.editor().commands.deleteRange({ from: at, to: at + 1 });
+    enterAt(p.upper(), positionOf(p.upper(), 'う'));
+    p.deliver(1);
+    await flushPromises();
+    expect(inlines(p.lower())).toEqual(['あxい画', 'うえ']);
+    await syncAll([p.docs[0], p.docs[1], c.doc]);
+    for (const editor of [p.upper(), p.lower(), c.editor()]) {
+      expect(withoutKa(editor)).toEqual(['あい画', 'うえ']);
+    }
+  });
+});
+
+describe('DocumentEditor: 移した字の取り消し', () => {
+  it.each(['入力から 500 ms を越えて分割が届く', 'IME の確定の後に移す'] as const)(
+    '%s 場合も、1 回の取り消しで消え、やり直すと写した先の段落へ戻る',
+    async (when) => {
+      const ime = when === 'IME の確定の後に移す';
+      const p = await pair('あいうえお\n', 'none');
+      const settle = async () => {
+        p.relay();
+        await flushPromises();
+      };
+      p.lower().commands.insertContentAt(6, 'y');
+      if (ime) p.lower().view.dom.dispatchEvent(new CompositionEvent('compositionstart'));
+      enterAt(p.upper(), 3);
+      // 取り消しの単位をまとめる時間（500 ms）を越えさせる
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        vi.setSystemTime(new Date().getTime() + 5_000);
+        await settle();
+        if (ime) {
+          expect(blocks(p.lower())).toEqual(['あいy', 'うえお']);
+          p.lower().view.dom.dispatchEvent(new CompositionEvent('compositionend'));
+          await new Promise((resolve) => setTimeout(resolve, 80));
+          await settle();
+        }
+        const moved = [
+          ['あい', 'うえおy'],
+          ['あい', 'うえおy'],
+        ];
+        const gone = [
+          ['あい', 'うえお'],
+          ['あい', 'うえお'],
+        ];
+        expect(both(p)).toEqual(moved);
+        p.lower().commands.undo();
+        await settle();
+        expect(both(p)).toEqual(gone);
+        p.lower().commands.redo();
+        await settle();
+        expect(both(p)).toEqual(moved);
+        p.lower().commands.undo();
+        await settle();
+        expect(both(p)).toEqual(gone);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+});
+
+// 新しい要素の並びは client ID の大小で決まり、どちらの写しが残るかも変わるので、両方の順で確かめる
+describe.each([
+  [1, 2],
+  [2, 1],
+] as const)('DocumentEditor: 2 重の写しで消す側の段落（client ID = %i, %i）', (...ids) => {
+  const split = async (tail: boolean) => {
+    const p = await pair('abcde\n', 'none', [...ids]);
+    if (tail) for (const who of [0, 1] as const) keepTail(p, who);
+    enterAt(p.upper(), 3);
+    enterAt(p.lower(), 3);
+    return p;
+  };
+  const settled = async (p: Pair) => {
+    p.relay();
+    await flushPromises();
+    expect(texts(p.lower())).toEqual(texts(p.upper()));
+    // 消した側の段落は空で残る。字だけの段落は残らない
+    return texts(p.upper()).filter(Boolean);
+  };
+
+  it.each([
+    ['後半の写しの途中', false, 6, ['ab', 'cxde']],
+    ['後半の写しの末尾', false, 8, ['ab', 'cdex']],
+    ['前半の写しの途中', true, 2, ['axb', 'cde']],
+  ] as const)('%s へ打った字は、残す側の同じ位置へ移る', async (_name, tail, at, want) => {
+    const p = await split(tail);
+    p.upper().commands.insertContentAt(at, 'x');
+    expect(await settled(p)).toEqual(want);
+  });
+
+  it('自分の写しの 2 字を選んだまま相手の分割を受けて打つと、選んだ字だけが置き換わる', async () => {
+    const p = await split(false);
+    p.upper().commands.setTextSelection({ from: 6, to: 8 });
+    await settled(p);
+    p.upper().commands.insertContent('X');
+    expect(await settled(p)).toEqual(['ab', 'cX']);
+  });
+
+  it('自分の写しにカーソルを置いたまま相手の分割を受けて打つと、残す側の同じ位置に入る', async () => {
+    const p = await split(false);
+    p.upper().commands.setTextSelection(6);
+    await settled(p);
+    p.upper().commands.insertContent('X');
+    p.upper().commands.insertContent('Y');
+    expect(await settled(p)).toEqual(['ab', 'cXYde']);
+  });
+});
+
 const ORIGINAL = 'あいうえおかきくけこ';
 const FUZZ_SEEDS = Number(process.env.COLLAB_FUZZ_SEEDS ?? 20);
 
@@ -538,10 +792,10 @@ describe.each([`${ORIGINAL}\n`, `- ${ORIGINAL}\n`])(
       for (let seed = 1; seed <= FUZZ_SEEDS; seed += 1) {
         const random = rng(seed);
         const p = await pair(markdown, 'none');
-        // 種の半分では、後半の要素を残す分割を通す。3 つに 1 つは束ねて届ける
+        // 種の半分では、後半の要素を残す分割を通す。3 つに 1 つは束ねて、3 つに 1 つは逆順に届ける
         const tails = seed % 2 === 0;
         if (tails) for (const who of [0, 1] as const) keepTail(p, who);
-        const merged = seed % 3 === 0;
+        const merged = seed % 3 === 0 || (seed % 3 === 1 && 'reversed');
         const alive = new Set(ORIGINAL);
         const dead = new Set<string>();
         let next = 0x4e00;

@@ -6,10 +6,14 @@ import {
   MOVE_TTL_MS,
   type MoveBlock,
   type MoveRecord,
+  REPAIR_ORIGIN,
   blockOf,
   follow,
+  heir,
+  joinUndo,
   liveLeaves,
   pushRecord,
+  userDeleted,
 } from '../collab-move';
 
 const docs: Y.Doc[] = [];
@@ -98,6 +102,156 @@ describe('follow', () => {
     expect(follow(p.doc, first)).toEqual(last);
     copyLast(p);
     expect(follow(p.doc, first)).toBeNull();
+  });
+});
+
+/** 段落「あ」を持つ文書へ、3 人が同じ字を新しい段落へ写した更新を、渡した順に当てる */
+function tripled(fronts: boolean[], order: number[]) {
+  const base = paragraph('あ');
+  const leaf = liveLeaves(base.block)[0]!;
+  const state = Y.encodeStateAsUpdate(base.doc);
+  const copies = fronts.map((front, i) => {
+    const doc = new Y.Doc();
+    docs.push(doc);
+    doc.clientID = i + 1;
+    Y.applyUpdate(doc, state);
+    const fragment = doc.getXmlFragment('default');
+    const source = (fragment.get(0) as Y.XmlElement).get(0) as Y.XmlText;
+    let to = leaf;
+    doc.transact(() => {
+      const block = new Y.XmlElement('paragraph');
+      const text = new Y.XmlText();
+      // 前半の写しは元の段落の前に、後半の写しは後ろに入る
+      fragment.insert(front ? 0 : 1, [block]);
+      block.insert(0, [text]);
+      text.insert(0, 'あ');
+      to = liveLeaves(block)[0]!;
+      source.delete(0, 1);
+      pushRecord(doc, [
+        { head: front, tail: !front, runs: [[leaf.client, leaf.clock, to.clock, 1]] },
+      ]);
+    });
+    return { to, front, update: Y.encodeStateAsUpdate(doc, Y.encodeStateVector(base.doc)) };
+  });
+  const doc = new Y.Doc();
+  docs.push(doc);
+  Y.applyUpdate(doc, state);
+  const heirs = order.map((i) => {
+    Y.applyUpdate(doc, copies[i]!.update);
+    return heir(doc, leaf);
+  });
+  return { doc, leaf, copies, heirs };
+}
+
+const ORDERS = [
+  [0, 1, 2],
+  [0, 2, 1],
+  [1, 0, 2],
+  [1, 2, 0],
+  [2, 0, 1],
+  [2, 1, 0],
+];
+
+describe('heir', () => {
+  it.each([
+    ['前半の写しが 3 つ', [true, true, true]],
+    ['後半の写しが 3 つ', [false, false, false]],
+    ['前半の写しが 1 つと後半の写しが 2 つ', [true, false, false]],
+    ['前半の写しが 2 つと後半の写しが 1 つ', [true, true, false]],
+  ])('%s: 残す写しは届く順に依らず、前に消した写しへ戻らない', (_name, fronts) => {
+    const results = ORDERS.map((order) => ({ order, ...tripled(fronts, order) }));
+    const kept = results[0]!.heirs[2]!;
+    for (const { order, copies, heirs } of results) {
+      expect(heirs[2]).toEqual(kept);
+      // 3 つ目が届いた後に残るのは、2 つのときに残した写しか、3 つ目の写し
+      expect([heirs[1], copies[order[2]!]!.to]).toContainEqual(heirs[2]);
+    }
+    // 種類が違えば、前半の写しでない方を残す
+    const winner = results[0]!.copies.find(({ to }) => Y.compareIDs(to, kept))!;
+    expect(winner.front).toBe(fronts.every(Boolean));
+  });
+});
+
+describe('follow（2 重の写し）', () => {
+  it('消えた写しから根へ戻り、残す側の生きている葉を返す', () => {
+    const { doc, leaf, copies, heirs } = tripled([false, false, false], [0, 1, 2]);
+    const kept = heirs[2]!;
+    // 残す写しのほかを消す（整理の後の形）
+    for (const block of doc.getXmlFragment('default').toArray() as Y.XmlElement[]) {
+      const [id] = liveLeaves(block);
+      if (id && !Y.compareIDs(id, kept)) (block.get(0) as Y.XmlText).delete(0, 1);
+    }
+    for (const { to } of copies) expect(follow(doc, to)).toEqual(kept);
+    expect(follow(doc, leaf)).toEqual(kept);
+  });
+});
+
+describe('userDeleted', () => {
+  it('手元の操作で消した字だけが真になる。自分の分割・当て直し・他の人が消した字は入らない', () => {
+    const { doc, block, text } = paragraph('あいうえ');
+    const [a, i, u, e] = liveLeaves(block) as [Y.ID, Y.ID, Y.ID, Y.ID];
+    expect(userDeleted(doc, a)).toBe(false);
+    text.delete(0, 1);
+    expect(userDeleted(doc, a)).toBe(true);
+    // 自分の分割: 写しと記録を同じトランザクションで書く
+    doc.transact(() => {
+      text.insert(text.length, 'x');
+      const to = liveLeaves(block).at(-1)!;
+      text.delete(0, 1);
+      pushRecord(doc, [one(i, to)]);
+    });
+    expect(userDeleted(doc, i)).toBe(false);
+    doc.transact(() => text.delete(0, 1), REPAIR_ORIGIN);
+    expect(userDeleted(doc, u)).toBe(false);
+    const other = new Y.Doc();
+    docs.push(other);
+    Y.applyUpdate(other, Y.encodeStateAsUpdate(doc));
+    const theirs = (other.getXmlFragment('default').get(0) as Y.XmlElement).get(0) as Y.XmlText;
+    theirs.delete(0, 1);
+    Y.applyUpdate(doc, Y.encodeStateAsUpdate(other));
+    expect(text.toString()).toBe('x');
+    expect(userDeleted(doc, e)).toBe(false);
+  });
+});
+
+describe('joinUndo', () => {
+  it('移した先を、元の字を打った取り消しの単位へだけ足す。単位が無ければ何もしない', () => {
+    const { doc, block, text } = paragraph('あ');
+    const undoManager = new Y.UndoManager(text, {
+      trackedOrigins: new Set(['me']),
+      captureTimeout: 0,
+    });
+    doc.transact(() => text.insert(1, 'a'), 'me');
+    doc.transact(() => text.insert(2, 'b'), 'me');
+    const from = liveLeaves(block)[1]!;
+    doc.transact(() => {
+      text.delete(1, 1);
+      text.insert(text.length, 'A');
+    }, REPAIR_ORIGIN);
+    const to = liveLeaves(block).at(-1)!;
+    expect(text.toString()).toBe('あbA');
+    joinUndo(undoManager, [
+      [from, to],
+      // 取り消しの単位に無い字
+      [Y.createID(doc.clientID + 1, 0), Y.createID(doc.clientID, 99)],
+    ]);
+    expect(undoManager.undoStack).toHaveLength(2);
+    expect(undoManager.undoStack.map((unit) => Y.isDeleted(unit.insertions, to))).toEqual([
+      true,
+      false,
+    ]);
+    expect(
+      undoManager.undoStack.some((unit) =>
+        Y.isDeleted(unit.insertions, Y.createID(doc.clientID, 99)),
+      ),
+    ).toBe(false);
+    undoManager.undo();
+    expect(text.toString()).toBe('あA');
+    undoManager.undo();
+    expect(text.toString()).toBe('あ');
+    undoManager.redo();
+    expect(text.toString()).toBe('あA');
+    undoManager.destroy();
   });
 });
 

@@ -58,11 +58,11 @@ export async function pair(
       }),
     );
   }
-  const editors = docs.map((doc, i) => {
-    const wrapper = mount(DocumentEditor, {
+  const open = (i: number) =>
+    mount(DocumentEditor, {
       attachTo: document.body,
       props: {
-        doc,
+        doc: docs[i]!,
         awareness: awarenesses[i]!,
         user: { name: i === 0 ? '上の人' : '下の人', color: '#ef4444' },
         disabled: false,
@@ -72,13 +72,23 @@ export async function pair(
         mentionCandidates: [{ id: '00000000-0000-4000-8000-000000000001', username: 'hanako' }],
       },
     });
-    return () =>
+  const wrappers = docs.map((_, i) => open(i));
+  const editors = docs.map(
+    (_, i) => () =>
       (
-        (wrapper.element as HTMLElement).querySelector('[data-document-editor]') as unknown as {
+        (wrappers[i]!.element as HTMLElement).querySelector(
+          '[data-document-editor]',
+        ) as unknown as {
           editor: Editor;
         }
-      ).editor;
-  });
+      ).editor,
+  );
+  /** エディタを、同じ Y.Doc のまま作り直す */
+  const reopen = async (who: 0 | 1) => {
+    wrappers[who]!.unmount();
+    wrappers[who] = open(who);
+    await flushPromises();
+  };
   await flushPromises();
   const deliver = (to: 0 | 1, count = Infinity) => {
     for (let n = 0; n < count && queues[to].length > 0; n += 1) {
@@ -90,8 +100,12 @@ export async function pair(
     const updates = queues[to].splice(0);
     if (updates.length > 0) Y.applyUpdate(docs[to], Y.mergeUpdates(updates), 'relay');
   };
-  const relay = (merged = false) => {
-    const send = merged ? deliverMerged : deliver;
+  /** 溜まった更新を逆順に届ける（欠番の間は、後の更新の削除だけが先に当たる） */
+  const deliverReversed = (to: 0 | 1) => {
+    for (const update of queues[to].splice(0).reverse()) Y.applyUpdate(docs[to], update, 'relay');
+  };
+  const relay = (merged: boolean | 'reversed' = false) => {
+    const send = merged === 'reversed' ? deliverReversed : merged ? deliverMerged : deliver;
     send(0);
     send(1);
     send(0);
@@ -116,6 +130,7 @@ export async function pair(
     deliverMerged,
     deliverAwareness,
     relay,
+    reopen,
     focusLower,
   };
 }
