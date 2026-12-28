@@ -22,7 +22,15 @@ import { relativePositionToAbsolutePosition, ySyncPluginKey } from '@tiptap/y-ti
 import type { Awareness } from 'y-protocols/awareness';
 import * as Y from 'yjs';
 
-import { blockOf, follow, leavesAt, liveLeaves, pushRecord, yBlockAt } from './collab-move';
+import {
+  blockOf,
+  follow,
+  followPair,
+  leavesAt,
+  liveLeaves,
+  pushRecord,
+  yBlockAt,
+} from './collab-move';
 
 type Delta = { insert: string; attributes?: Record<string, unknown> }[];
 type Sync = {
@@ -280,15 +288,15 @@ export const CollabSplit = Extension.create<{ awareness: Awareness | null }>({
               const at = live && absolute(sync, new Y.RelativePosition(null, null, live, assoc));
               return at ?? fallback;
             };
-            // 2 重の写しの残す 1 つが決まらない端は、相手の端が進んだ枝へ寄せる。別々の枝へ
-            // 分かれると、間に挟まった写しの段落が選択に入る
-            const pair = (id: Y.ID | null, near: Y.ID | null) => id && follow(sync.doc, id, near);
-            const start = pair(range.from, pair(range.to, null));
-            const end = pair(range.to, start);
-            const from = edge(start, 0, Math.min(anchor, head));
-            const to = Math.max(from, edge(end, -1, Math.max(anchor, head)));
-            anchor = range.forward ? from : to;
-            head = range.forward ? to : from;
+            // 両端は組で決める。2 重の写しの同じ枝にそろう組が無ければ、カーソルへ畳む。別々の枝に
+            // またがる範囲は、置き換えたときに間の写しの段落（他の人の字）を消す
+            const ends = followPair(sync.doc, range.from, range.to);
+            if (ends) {
+              const from = edge(ends.from, 0, Math.min(anchor, head));
+              const to = Math.max(from, edge(ends.to, -1, Math.max(anchor, head)));
+              anchor = range.forward ? from : to;
+              head = range.forward ? to : from;
+            } else anchor = head;
           }
           if (anchor === state.selection.anchor && head === state.selection.head) return null;
           return state.tr.setSelection(

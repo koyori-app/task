@@ -1,11 +1,18 @@
 import type { Editor } from '@tiptap/core';
 import { Fragment, Slice } from '@tiptap/pm/model';
+import { TextSelection } from '@tiptap/pm/state';
 import { flushPromises } from '@vue/test-utils';
 import { describe, expect, it, vi } from 'vitest';
 import * as Y from 'yjs';
 
 import { COLLAB_FIELD } from '@/lib/documents/editor/codec';
-import { MOVES_FIELD, follow, liveLeaves, pushRecord } from '@/lib/documents/editor/collab-move';
+import {
+  MOVES_FIELD,
+  follow,
+  followPair,
+  liveLeaves,
+  pushRecord,
+} from '@/lib/documents/editor/collab-move';
 import {
   IMAGE,
   addRemoteCursor,
@@ -605,8 +612,83 @@ describe('DocumentEditor: 分割の記録', () => {
     expect(Y.getItem(p.docs[0].store, kept[0])).toBeInstanceOf(Y.GC);
     const { state } = p.upper();
     expect(state.doc.textBetween(state.selection.from, state.selection.to)).toBe('いう');
-    expect(follow(p.docs[0], left, follow(p.docs[0], right))).toEqual(again);
+    expect(followPair(p.docs[0], left, right)?.from).toEqual(again);
   });
+
+  /** froms の字を 1 字ずつ別のテキストに入れた段落を at の位置へ足し、写しとして記録する */
+  const copyApart = (doc: Y.Doc, at: number, froms: Y.ID[], front: boolean) => {
+    const block = new Y.XmlElement('paragraph');
+    doc.getXmlFragment(COLLAB_FIELD).insert(at, [block]);
+    block.insert(
+      0,
+      froms.map(() => new Y.XmlText()),
+    );
+    (block.toArray() as Y.XmlText[]).forEach((text, i) => text.insert(0, 'いう'[i]!));
+    const to = liveLeaves(block);
+    pushRecord(doc, [
+      {
+        head: front,
+        tail: !front,
+        runs: froms.map((from, i) => [from.client, from.clock, to[i]!.clock, 1]),
+      },
+    ]);
+    return { block, to };
+  };
+  /**
+   * 「あいう」の「いう」を選んだ受け手が、同じ種類の写しが残った gc 後の状態を 1 回で取り直す。
+   * B の枝は、もう一度写した「い」（後ろに他の人の x）だけ、C の枝は「う」だけが生きている。
+   * whole なら、両端とも生きている D の枝がある
+   */
+  const takeBranches = async (backward: boolean, whole: boolean) => {
+    const p = await pair('あいう\n', 'none', [1, 2]);
+    const editor = p.upper();
+    const base = p.docs[0].getXmlFragment(COLLAB_FIELD).get(0) as Y.XmlElement;
+    const [, left, right] = liveLeaves(base) as [Y.ID, Y.ID, Y.ID];
+    const at = positionOf(editor, 'あいう');
+    const ends = backward ? [at + 3, at + 1] : [at + 1, at + 3];
+    editor.view.dispatch(
+      editor.state.tr.setSelection(TextSelection.create(editor.state.doc, ends[0]!, ends[1])),
+    );
+    const { writers, send } = gcWriters(p);
+    const writer = writers[0]!;
+    writer.transact(() => {
+      const b = copyApart(writer, 1, [left, right], false);
+      const c = copyApart(writer, 2, [left, right], false);
+      if (whole) copyApart(writer, 3, [left, right], false);
+      ((Y.getItem(writer.store, left) as Y.Item).parent as Y.XmlText).delete(1, 2);
+      const again = copyApart(writer, 1, [b.to[0]!], true);
+      const typed = new Y.XmlText();
+      again.block.insert(1, [typed]);
+      typed.insert(0, 'x');
+      b.block.delete(0, 2);
+      c.block.delete(0, 1);
+    });
+    await send(writer);
+    expect(blocks(editor).filter(Boolean)).toEqual(['あ', 'いx', 'う', ...(whole ? ['いう'] : [])]);
+    return editor;
+  };
+
+  it.each([false, true])(
+    '同じ種類の写しが 3 つ残り、両端のそろう写しが 1 つだけなら、範囲選択はその写しへ移り、置き換えても他の人の字を消さない（逆向きの選択: %s）',
+    async (backward) => {
+      const editor = await takeBranches(backward, true);
+      const { selection, doc } = editor.state;
+      expect(doc.textBetween(selection.from, selection.to, '|')).toBe('いう');
+      expect(selection.anchor > selection.head).toBe(backward);
+      editor.commands.insertContent('z');
+      expect(blocks(editor).filter(Boolean)).toEqual(['あ', 'いx', 'う', 'z']);
+    },
+  );
+
+  it.each([false, true])(
+    '同じ種類の写しのどれにも両端がそろわなければ、範囲選択はカーソルになり、打っても何も置き換えない（逆向きの選択: %s）',
+    async (backward) => {
+      const editor = await takeBranches(backward, false);
+      expect(editor.state.selection.empty).toBe(true);
+      editor.commands.insertContent('z');
+      expect(blocks(editor).join('').replace('z', '')).toBe('あいxう');
+    },
+  );
 
   it('段落が分かれない変更では記録を書かない', async () => {
     const p = await pair('あいうえお\n', 'none');

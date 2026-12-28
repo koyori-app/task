@@ -9,6 +9,7 @@ import {
   REPAIR_ORIGIN,
   blockOf,
   follow,
+  followPair,
   heir,
   joinUndo,
   liveLeaves,
@@ -217,71 +218,6 @@ describe('heir', () => {
     expect(heir(doc, copies[0]!.to)).toEqual(last);
   });
 
-  it('決められない段では、相手の端が進んだ記録の枝を先に見るので、範囲の両端が別々の写しへ分かれない', () => {
-    // 段落「いう」を 2 人が同時に後半の写しにする。字ごとに別のテキストへ写す
-    const base = paragraph('いう');
-    const [left, right] = liveLeaves(base.block) as [Y.ID, Y.ID];
-    const state = Y.encodeStateAsUpdate(base.doc);
-    const doc = new Y.Doc();
-    docs.push(doc);
-    Y.applyUpdate(doc, state);
-    const copies = [1, 2].map((client) => {
-      const writer = new Y.Doc();
-      docs.push(writer);
-      writer.clientID = client;
-      Y.applyUpdate(writer, state);
-      const fragment = writer.getXmlFragment('default');
-      let to: Y.ID[] = [];
-      writer.transact(() => {
-        const block = new Y.XmlElement('paragraph');
-        const texts = [new Y.XmlText(), new Y.XmlText()];
-        fragment.insert(1, [block]);
-        block.insert(0, texts);
-        texts[0]!.insert(0, 'い');
-        texts[1]!.insert(0, 'う');
-        to = liveLeaves(block);
-        ((fragment.get(0) as Y.XmlElement).get(0) as Y.XmlText).delete(0, 2);
-        pushRecord(writer, [
-          {
-            head: true,
-            tail: true,
-            runs: [
-              [left.client, left.clock, to[0]!.clock, 1],
-              [right.client, right.clock, to[1]!.clock, 1],
-            ],
-          },
-        ]);
-      });
-      Y.applyUpdate(doc, Y.encodeStateAsUpdate(writer, Y.encodeStateVector(base.doc)));
-      return to as [Y.ID, Y.ID];
-    });
-    // 右端は並びで決まる。その写しの「い」を、テキストごと消す分割でもう一度写す
-    const kept = copies.findIndex(([, to]) => Y.compareIDs(to, heir(doc, right)));
-    const other = copies[1 - kept]!;
-    const [gone] = copies[kept]!;
-    const fragment = doc.getXmlFragment('default');
-    const block = new Y.XmlElement('paragraph');
-    const text = new Y.XmlText();
-    fragment.insert(0, [block]);
-    block.insert(0, [text]);
-    text.insert(0, 'い');
-    const again = liveLeaves(block)[0]!;
-    pushRecord(doc, [
-      { head: true, tail: false, runs: [[gone.client, gone.clock, again.clock, 1]] },
-    ]);
-    const source = (Y.getItem(doc.store, gone) as Y.Item).parent as Y.XmlText;
-    (source.parent as Y.XmlElement).delete(0, 1);
-    expect(Y.getItem(doc.store, gone)).toBeInstanceOf(Y.GC);
-    // 相手の端を渡さなければ記録の順で枝を選ぶので、渡したときだけ結果が変わる向きを確かめる
-    const alone = heir(doc, left);
-    const paired = heir(doc, left, heir(doc, right));
-    expect(paired).toEqual(again);
-    expect([again, other[0]]).toContainEqual(alone);
-    // 相手の端の枝が生きていなければ、ほかの生きている枝へ進む
-    text.delete(0, 1);
-    expect(heir(doc, left, heir(doc, right))).toEqual(other[0]);
-  });
-
   it('前半の写しが gc 済みでも、それ以外の写しがあれば、記録だけでそれを残す', () => {
     const { doc, leaf, copies } = tripled([true, false], [0, 1]);
     gcCopy(doc, copies[0]!.to);
@@ -300,6 +236,139 @@ describe('follow（2 重の写し）', () => {
     }
     for (const { to } of copies) expect(follow(doc, to)).toEqual(kept);
     expect(follow(doc, leaf)).toEqual(kept);
+  });
+});
+
+/** 葉を 1 字ずつ別のテキストに入れた段落を文書の末尾へ足し、froms の写しとして記録する */
+function copyTo(doc: Y.Doc, froms: Y.ID[], front = false) {
+  const fragment = doc.getXmlFragment('default');
+  const block = new Y.XmlElement('paragraph');
+  fragment.insert(fragment.length, [block]);
+  block.insert(
+    0,
+    froms.map(() => new Y.XmlText()),
+  );
+  for (const text of block.toArray() as Y.XmlText[]) text.insert(0, 'あ');
+  const to = liveLeaves(block);
+  pushRecord(doc, [
+    {
+      head: front,
+      tail: !front,
+      runs: froms.map((from, i) => [from.client, from.clock, to[i]!.clock, 1]),
+    },
+  ]);
+  return to;
+}
+const textOf = (doc: Y.Doc, id: Y.ID) => (Y.getItem(doc.store, id) as Y.Item).parent as Y.XmlText;
+/** copyTo の写しの字を消す。item は残るので、並びは引ける */
+const kill = (doc: Y.Doc, id: Y.ID) => textOf(doc, id).delete(0, 1);
+/** copyTo の写しの字を、テキストごと消して gc させる。並びを引けなくなる */
+const gcLeaf = (doc: Y.Doc, id: Y.ID) => {
+  const text = textOf(doc, id);
+  const block = text.parent as Y.XmlElement;
+  block.delete(block.toArray().indexOf(text), 1);
+  expect(Y.getItem(doc.store, id)).toBeInstanceOf(Y.GC);
+};
+/** 段落「いう」の 2 字を消した文書と、その 2 字（範囲選択の両端） */
+function twoEnds() {
+  const p = paragraph('いう');
+  const [left, right] = liveLeaves(p.block) as [Y.ID, Y.ID];
+  p.text.delete(0, 2);
+  return { doc: p.doc, left, right };
+}
+
+describe('followPair', () => {
+  it.each([
+    ['B・C・D', [0, 1, 2]],
+    ['D・B・C', [2, 0, 1]],
+    ['B・D・C', [0, 2, 1]],
+  ])(
+    '枝が 3 本あり、両端のそろう枝が 1 本だけなら、記録の順（%s）に依らずその枝の組を返す',
+    (_name, order) => {
+      const { doc, left, right } = twoEnds();
+      const made: [Y.ID, Y.ID][] = [];
+      for (const i of order) made[i] = copyTo(doc, [left, right]) as [Y.ID, Y.ID];
+      const [b, c, d] = made as [[Y.ID, Y.ID], [Y.ID, Y.ID], [Y.ID, Y.ID]];
+      // B の枝は、もう一度写した左端だけが生きている。C の枝は右端だけ。D の枝は両端
+      const [again] = copyTo(doc, [b[0]], true);
+      gcLeaf(doc, b[0]);
+      gcLeaf(doc, b[1]);
+      gcLeaf(doc, c[0]);
+      expect(followPair(doc, left, right)).toEqual({ from: d[0], to: d[1] });
+      // D の枝が無ければ、そろう組は無い
+      kill(doc, d[0]);
+      kill(doc, d[1]);
+      expect(follow(doc, left)).toEqual(again);
+      expect(follow(doc, right)).toEqual(c[1]);
+      expect(followPair(doc, left, right)).toBeNull();
+    },
+  );
+
+  /** 2 人が「いう」を後半の写しにし、右端が並びで決まる方の「い」を、テキストごと消す分割でもう一度写す */
+  function twoBranches() {
+    const { doc, left, right } = twoEnds();
+    const other = copyTo(doc, [left, right]) as [Y.ID, Y.ID];
+    const kept = copyTo(doc, [left, right]) as [Y.ID, Y.ID];
+    expect(heir(doc, right)).toEqual(kept[1]);
+    const [again] = copyTo(doc, [kept[0]], true) as [Y.ID];
+    gcLeaf(doc, kept[0]);
+    return { doc, left, right, other, kept, again };
+  }
+
+  it('枝が 2 本で、右端が並びで決まれば、左端も同じ記録の写しの先へ進む。そろう組が無ければ null', () => {
+    const { doc, left, right, other, kept, again } = twoBranches();
+    expect(followPair(doc, left, right)).toEqual({ from: again, to: kept[1] });
+    // 右端の決まった枝に左端が残っていなければ、別々の枝にまたがる組は返さない
+    kill(doc, again);
+    expect(follow(doc, left)).toEqual(other[0]);
+    expect(followPair(doc, left, right)).toBeNull();
+  });
+
+  it('自分の枝の先が生きていても、相手の端が決まった記録の写しへ進む', () => {
+    const { doc, other, kept, again } = twoBranches();
+    // 範囲は消す側の写しにあった。その「う」は整理で消え、「い」は前半の写しとしてもう一度写される
+    kill(doc, other[1]);
+    const [own] = copyTo(doc, [other[0]], true) as [Y.ID];
+    kill(doc, other[0]);
+    expect(follow(doc, other[0])).toEqual(own);
+    expect(followPair(doc, other[0], other[1])).toEqual({ from: again, to: kept[1] });
+  });
+
+  it('どの段も残す 1 つが決まれば、両端が別々の記録の写しへ進む組をそのまま返す', () => {
+    // 「えお」の前で分けた人（えお を写す）と、「お」の前で分けた人（お を写す）
+    const { doc, left, right } = twoEnds();
+    const [e, o] = copyTo(doc, [left, right]) as [Y.ID, Y.ID];
+    const [last] = copyTo(doc, [right]) as [Y.ID];
+    kill(doc, o);
+    expect(followPair(doc, left, right)).toEqual({ from: e, to: last });
+  });
+
+  it('生きている端は動かさない。系譜に生きている葉の無い端は null にし、相手は follow と同じ葉を返す', () => {
+    const p = paragraph('あい');
+    const [first, second] = liveLeaves(p.block) as [Y.ID, Y.ID];
+    expect(followPair(p.doc, first, second)).toEqual({ from: first, to: second });
+    expect(followPair(p.doc, null, second)).toEqual({ from: null, to: second });
+    const copied = copyLast(p);
+    expect(followPair(p.doc, first, second)).toEqual({ from: first, to: copied });
+    p.text.delete(0, 1);
+    expect(followPair(p.doc, first, second)).toEqual({ from: null, to: follow(p.doc, second) });
+    expect(followPair(p.doc, first, null)).toEqual({ from: null, to: null });
+  });
+
+  it('上限を超える長さの消えた枝が記録の順で前にあっても、短い生きている枝の組を返す', () => {
+    const { doc, left, right } = twoEnds();
+    const long = copyTo(doc, [left, right]) as [Y.ID, Y.ID];
+    const short = copyTo(doc, [left, right]) as [Y.ID, Y.ID];
+    let [at] = long;
+    for (let hop = 0; hop < 40; hop += 1) {
+      const [next] = copyTo(doc, [at], true) as [Y.ID];
+      if (hop === 0) gcLeaf(doc, at);
+      else kill(doc, at);
+      at = next;
+    }
+    kill(doc, at);
+    gcLeaf(doc, long[1]);
+    expect(followPair(doc, left, right)).toEqual({ from: short[0], to: short[1] });
   });
 });
 

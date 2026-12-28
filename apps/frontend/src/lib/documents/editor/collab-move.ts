@@ -335,20 +335,10 @@ function best(doc: Y.Doc, index: Index, id: Y.ID): Copy | null {
  * 葉の系譜（根と、そこからたどれる写し）のうち、残す葉。残す 1 つが決まる段では生死を見ない。
  * 決められない段では、id の属する枝、ほかの枝の順に先を見て、生きている葉に着く枝を進む
  * （行き先を引くだけで、消す写しは planKills が決める）。どの枝も生きていなければ、id の枝の先か、
- * id がその先に無ければその段で止まる。near（範囲選択の相手の端の葉）を渡すと、ほかの枝のうち、
- * near の系譜が通った記録の枝を先に見る。両端が 2 重の写しの別々の枝へ分かれない
+ * id がその先に無ければその段で止まる
  */
-export function heir(doc: Y.Doc, id: Y.ID, near?: Y.ID | null): Y.ID {
+export function heir(doc: Y.Doc, id: Y.ID): Y.ID {
   const index = moveIndex(doc);
-  const along = new Set<Block>();
-  for (let at = near, hops = MAX_HOPS; at && hops > 0; hops -= 1) {
-    const to = at;
-    const from = index.origin.get(key(to));
-    const copy = from && index.copies.get(key(from))?.find((c) => Y.compareIDs(c.to, to));
-    if (!copy) break;
-    along.add(copy.block);
-    at = from;
-  }
   // 根から id までの道
   const way = [id];
   for (let hops = MAX_HOPS; hops > 0; hops -= 1) {
@@ -368,9 +358,7 @@ export function heir(doc: Y.Doc, id: Y.ID, near?: Y.ID | null): Y.ID {
         continue;
       }
       const own = path[0];
-      const others = [...(index.copies.get(key(at)) ?? [])]
-        .sort((a, b) => Number(along.has(b.block)) - Number(along.has(a.block)))
-        .map((copy) => copy.to);
+      const others = (index.copies.get(key(at)) ?? []).map((copy) => copy.to);
       let stop = at;
       for (const to of own
         ? [own, ...others.filter((other) => !Y.compareIDs(other, own))]
@@ -388,11 +376,91 @@ export function heir(doc: Y.Doc, id: Y.ID, near?: Y.ID | null): Y.ID {
   return walk(way[0]!, way.slice(1));
 }
 
-/** 葉が生きていればそれを、消えていれば系譜の残す葉を返す。それも消えていれば null。near は heir と同じ */
-export function follow(doc: Y.Doc, id: Y.ID, near?: Y.ID | null): Y.ID | null {
+/** 葉が生きていればそれを、消えていれば系譜の残す葉を返す。それも消えていれば null */
+export function follow(doc: Y.Doc, id: Y.ID): Y.ID | null {
   if (isLive(doc, id)) return id;
-  const kept = heir(doc, id, near);
+  const kept = heir(doc, id);
   return isLive(doc, kept) ? kept : null;
+}
+
+/** 根から葉までにたどった記録の 1 段。from は写された元の葉、free は残す 1 つが決まらなかった段 */
+type Step = { block: Block; from: Y.ID; free: boolean };
+type Cand = { id: Y.ID; steps: Step[] };
+
+/**
+ * 消えた葉の行き先の候補（系譜の先の、生きている葉）。残す 1 つが決まる段は残す写しだけへ、
+ * 決まらない段は写しの全部へ進む。幅優先なので、長い消えた枝の後ろの短い枝も上限の中で拾う。
+ * id を通る候補（自分の枝）を前に、あとは記録の順に並べる
+ */
+function candidates(doc: Y.Doc, index: Index, id: Y.ID): Cand[] {
+  const queue: Cand[] = [{ id: rootOf(index, id), steps: [] }];
+  const out: Cand[] = [];
+  for (let seen = 0; seen < queue.length && seen < MAX_HOPS; seen += 1) {
+    const at = queue[seen]!;
+    const copies = index.copies.get(key(at.id)) ?? [];
+    if (copies.length === 0 && isLive(doc, at.id)) out.push(at);
+    const top = best(doc, index, at.id);
+    for (const { to, block } of top ? [top] : copies) {
+      queue.push({ id: to, steps: [...at.steps, { block, from: at.id, free: !top }] });
+    }
+  }
+  const own = ({ steps }: Cand) => Number(steps.some((step) => Y.compareIDs(step.from, id)));
+  return out.sort((a, b) => own(b) - own(a));
+}
+
+/**
+ * 範囲選択の両端の候補が、2 重の写しの同じ枝にそろうなら真。たどった記録が初めて食い違う段で、
+ * 枝を選べた（free）側が、相手の進んだ記録へ一緒に進めたのに別の枝へ進んでいたら、そろわない。
+ * 残す 1 つが決まった段で別々の記録へ進むのは、整理の後に写しが 1 つずつ残る形なので、そろう
+ */
+function aligned(index: Index, a: Cand, b: Cand): boolean {
+  const k = a.steps.findIndex((step, i) => step.block !== b.steps[i]?.block);
+  const [mine, theirs] = k < 0 ? [undefined, b.steps[a.steps.length]] : [a.steps[k], b.steps[k]];
+  const strays = (free: Step | undefined, other: Step | undefined) =>
+    free?.free === true &&
+    other !== undefined &&
+    index.copies.get(key(free.from))?.some((copy) => copy.block === other.block) === true;
+  return !strays(mine, theirs) && !strays(theirs, mine);
+}
+
+/**
+ * 範囲選択の両端の葉の移り先を、組で決める。生きている端と null の端は動かさない。消えた端は
+ * 候補のうち、相手の端とそろう最初の組を採る。候補の無い端は null（呼び出し元が今の位置のままに
+ * する）。両端に候補があるのに、そろう組が無ければ全体が null。別々の写しにまたがる範囲を作ると、
+ * 置き換えたときに間の他の人の字が消えるので、呼び出し元は選択をカーソルへ畳む
+ */
+export function followPair(
+  doc: Y.Doc,
+  from: Y.ID | null,
+  to: Y.ID | null,
+): { from: Y.ID | null; to: Y.ID | null } | null {
+  const still = (id: Y.ID | null) => !id || isLive(doc, id);
+  if (still(from) && still(to)) return { from, to };
+  const index = moveIndex(doc);
+  // 生きている端は、根からその葉までの列を持つ候補 1 つ。null の端は相手に制約を掛けない
+  const options = (id: Y.ID | null): Cand[] | null => {
+    if (!id) return null;
+    if (!isLive(doc, id)) return candidates(doc, index, id);
+    const steps: Step[] = [];
+    for (let at = id, hops = MAX_HOPS; hops > 0; hops -= 1) {
+      const leaf = at;
+      const source = index.origin.get(key(leaf));
+      const copy = source && index.copies.get(key(source))?.find((c) => Y.compareIDs(c.to, leaf));
+      if (!copy) break;
+      steps.unshift({ block: copy.block, from: source, free: !best(doc, index, source) });
+      at = source;
+    }
+    return [{ id, steps }];
+  };
+  const [lefts, rights] = [options(from), options(to)];
+  if (!lefts?.length || !rights?.length) {
+    return { from: lefts?.[0]?.id ?? null, to: rights?.[0]?.id ?? null };
+  }
+  for (const left of lefts) {
+    const right = rights.find((other) => aligned(index, left, other));
+    if (right) return { from: left.id, to: right.id };
+  }
+  return null;
 }
 
 function toRuns(pairs: [Y.ID, Y.ID][]): Run[] {
