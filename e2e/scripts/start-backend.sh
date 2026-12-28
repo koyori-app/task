@@ -12,7 +12,7 @@ E2E_REDIS_URL="$(printf '%s\n' "$endpoints" | sed -n 2p)"
 E2E_LISTEN_ADDR="$(printf '%s\n' "$endpoints" | sed -n 3p)"
 : "${E2E_DATABASE_URL:?e2e/env.ts printed no database URL}" "${E2E_REDIS_URL:?e2e/env.ts printed no Redis URL}"
 : "${E2E_LISTEN_ADDR:?e2e/env.ts printed no listen address}"
-# The URL carries host, port, user and DB name, so PG* cannot move the target; drop the rest (PGSSLMODE, PGOPTIONS, ...).
+# The URL carries host, port, user and DB name, so PG* cannot move the target; drop the rest (PGSSLMODE, PGOPTIONS, ...). env.ts already put PGPASSWORD into the URL if it had none.
 unset "${!PG@}"
 # Both cases: backend's dotenvy would otherwise add apps/backend/.env's lowercase names, which win.
 export E2E_DATABASE_URL DATABASE_URL="$E2E_DATABASE_URL" database_url="$E2E_DATABASE_URL"

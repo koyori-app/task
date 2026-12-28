@@ -142,6 +142,22 @@ describe('resolveE2eEndpoints', () => {
     }
     assert.equal(parsePostgresTarget('X', 'postgresql://u:p%40ss@localhost/db').password, 'p@ss');
   });
+
+  test('fills a password left out of the URL from PGPASSWORD; the URL password wins', () => {
+    const noPass = resolveE2eEndpoints(
+      { E2E_DATABASE_URL: 'postgresql://test@127.0.0.1:5432/task_e2e', PGPASSWORD: 'p@ss' },
+      MISSING,
+    );
+    assert.equal(noPass.database.password, 'p@ss');
+    assert.equal(noPass.databaseUrl, 'postgresql://test:p%40ss@127.0.0.1:5432/task_e2e');
+    assert.equal(
+      resolveE2eEndpoints({ E2E_DATABASE_URL: DEFAULT_E2E_DATABASE_URL, PGPASSWORD: 'other' }, MISSING).databaseUrl,
+      DEFAULT_E2E_DATABASE_URL,
+    );
+    const none = resolveE2eEndpoints({ E2E_DATABASE_URL: 'postgresql://test@127.0.0.1:5432/task_e2e' }, MISSING);
+    assert.equal(none.database.password, undefined);
+    assert.equal(none.databaseUrl, 'postgresql://test@127.0.0.1:5432/task_e2e');
+  });
 });
 
 describe('accepted forms', () => {

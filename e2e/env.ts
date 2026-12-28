@@ -96,6 +96,8 @@ export function resolveE2eEndpoints(
   const fileEnv = readEnvFile(envFile);
   const pick = (key: string, fallback: string) => env[key] || fileEnv[key] || fallback;
   const database = parsePostgresTarget('E2E_DATABASE_URL', pick('E2E_DATABASE_URL', DEFAULT_E2E_DATABASE_URL));
+  // start-backend.sh drops PG*, so hand a URL-less password from PGPASSWORD to SQLx and pg alike.
+  if (database.password === undefined && env.PGPASSWORD) database.password = env.PGPASSWORD;
   const redis = parseRedis('E2E_REDIS_URL', pick('E2E_REDIS_URL', DEFAULT_E2E_REDIS_URL));
 
   // start-backend.sh runs `migration fresh` on this target, so refuse anything off this machine.
