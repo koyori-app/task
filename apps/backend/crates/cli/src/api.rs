@@ -506,7 +506,11 @@ fn redirect_error(response: &reqwest::Response) -> CliError {
         .headers()
         .get(reqwest::header::LOCATION)
         .and_then(|value| value.to_str().ok())
-        .map(crate::probe::display_url)
+        // 相対・スキームなしの参照は要求の URL で解決してから userinfo を落として出す
+        .map(|location| match response.url().join(location) {
+            Ok(url) => crate::probe::display_url(url.as_str()),
+            Err(_) => crate::probe::display_url(location),
+        })
         .unwrap_or_else(|| "(no Location)".to_string());
     CliError::validation(format!(
         "The API answered {} and redirected to {location}; the request was not followed. \
@@ -806,6 +810,37 @@ mod tests {
         let err = api.get::<Value>(&["v1", "y"], &[]).await.unwrap_err();
         assert!(err.message.contains("(no Location)"), "{}", err.message);
         assert_eq!(err.exit_code, 2);
+    }
+
+    #[tokio::test]
+    async fn resolves_a_relative_location_before_showing_it() {
+        let server = MockServer::start().await;
+        Mock::given(path("/v1/x"))
+            .respond_with(ResponseTemplate::new(301).insert_header("Location", "/teams/@ops/api"))
+            .mount(&server)
+            .await;
+        Mock::given(path("/v1/y"))
+            .respond_with(
+                ResponseTemplate::new(301)
+                    .insert_header("Location", "//alice:secret@new.example.com/api"),
+            )
+            .mount(&server)
+            .await;
+        let api = client(&server.uri());
+        let err = get_x(&api).await.unwrap_err();
+        let expected = format!("{}/teams/@ops/api", server.uri());
+        assert!(err.message.contains(&expected), "{}", err.message);
+        let err = api.get::<Value>(&["v1", "y"], &[]).await.unwrap_err();
+        assert!(
+            err.message.contains("http://new.example.com/api"),
+            "{}",
+            err.message
+        );
+        assert!(
+            !err.message.contains("secret") && !err.message.contains("alice"),
+            "{}",
+            err.message
+        );
     }
 
     /// 1 接続だけ受け、要求を読み切ってから `response` を書いて閉じる。
