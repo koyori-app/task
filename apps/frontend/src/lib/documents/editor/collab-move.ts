@@ -332,27 +332,48 @@ function best(doc: Y.Doc, index: Index, id: Y.ID): Copy | null {
 }
 
 /**
- * 葉の系譜（根と、そこからたどれる写し）のうち、残す葉。生死は見ない。
- * 残す 1 つを決められない段では、id の属する枝を進む（id がその先に無ければ止まる）
+ * 葉の系譜（根と、そこからたどれる写し）のうち、残す葉。残す 1 つが決まる段では生死を見ない。
+ * 決められない段では、id の属する枝、ほかの枝の順に先を見て、生きている葉に着く枝を進む
+ * （行き先を引くだけで、消す写しは planKills が決める）。どの枝も生きていなければ、id の枝の先か、
+ * id がその先に無ければその段で止まる
  */
 export function heir(doc: Y.Doc, id: Y.ID): Y.ID {
   const index = moveIndex(doc);
   // 根から id までの道
-  let path = [id];
+  const way = [id];
   for (let hops = MAX_HOPS; hops > 0; hops -= 1) {
-    const from = index.origin.get(key(path[0]!));
+    const from = index.origin.get(key(way[0]!));
     if (!from) break;
-    path.unshift(from);
+    way.unshift(from);
   }
-  let at = path.shift()!;
-  for (let hops = MAX_HOPS; hops > 0; hops -= 1) {
-    const next = best(doc, index, at)?.to ?? path[0];
-    if (!next) break;
-    // 道を外れたら、決められない段で止まる
-    path = path[0] && Y.compareIDs(next, path[0]) ? path.slice(1) : [];
-    at = next;
-  }
-  return at;
+  // 枝を見る分も合わせて数える。輪になった壊れた記録でも止まる
+  let hops = MAX_HOPS;
+  const walk = (from: Y.ID, path: Y.ID[]): Y.ID => {
+    let at = from;
+    for (; hops > 0; hops -= 1) {
+      const top = best(doc, index, at);
+      if (top) {
+        path = path[0] && Y.compareIDs(top.to, path[0]) ? path.slice(1) : [];
+        at = top.to;
+        continue;
+      }
+      const own = path[0];
+      const others = (index.copies.get(key(at)) ?? []).map((copy) => copy.to);
+      let stop = at;
+      for (const to of own
+        ? [own, ...others.filter((other) => !Y.compareIDs(other, own))]
+        : others) {
+        if (hops <= 0) break;
+        hops -= 1;
+        const end = walk(to, to === own ? path.slice(1) : []);
+        if (isLive(doc, end)) return end;
+        if (to === own) stop = end;
+      }
+      return stop;
+    }
+    return at;
+  };
+  return walk(way[0]!, way.slice(1));
 }
 
 /** 葉が生きていればそれを、消えていれば系譜の残す葉を返す。それも消えていれば null */

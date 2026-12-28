@@ -183,8 +183,38 @@ describe('heir', () => {
     const { doc, leaf, copies } = tripled([true, true], [0, 1]);
     gcCopy(doc, copies[0]!.to);
     expect(heir(doc, copies[1]!.to)).toEqual(copies[1]!.to);
-    // 根からは、どの枝か分からないので進まない
+    // 根からは、生きている葉に着く枝を進む
+    expect(heir(doc, leaf)).toEqual(copies[1]!.to);
+    // どの枝も生きていなければ、決められない段で止まる
+    gcCopy(doc, copies[1]!.to);
     expect(heir(doc, leaf)).toEqual(leaf);
+  });
+
+  it('残す種類の写しの先が gc で決められなくても、消す側の写しから、生きている写しを引く', () => {
+    // 前半の写し（消す側）と後半の写し（残す側）。後半の写しを、さらに 2 人が前半の写しにする
+    const { doc, leaf, copies } = tripled([true, false], [0, 1]);
+    const fragment = doc.getXmlFragment('default');
+    const kept = copies[1]!.to;
+    const again = [0, 1].map(() => {
+      const block = new Y.XmlElement('paragraph');
+      const text = new Y.XmlText();
+      fragment.insert(0, [block]);
+      block.insert(0, [text]);
+      text.insert(0, 'あ');
+      const to = liveLeaves(block)[0]!;
+      pushRecord(doc, [
+        { head: true, tail: false, runs: [[kept.client, kept.clock, to.clock, 1]] },
+      ]);
+      return to;
+    });
+    gcCopy(doc, kept);
+    gcCopy(doc, again[0]!);
+    expect(heir(doc, copies[0]!.to)).toEqual(again[1]);
+    expect(heir(doc, leaf)).toEqual(again[1]);
+    // 決められない段の先がもう一度写されていても、その先の生きている葉まで進む
+    const text = (Y.getItem(doc.store, again[1]!) as Y.Item).parent as Y.XmlText;
+    const last = copyLast({ doc, block: text.parent as Y.XmlElement, text });
+    expect(heir(doc, copies[0]!.to)).toEqual(last);
   });
 
   it('前半の写しが gc 済みでも、それ以外の写しがあれば、記録だけでそれを残す', () => {

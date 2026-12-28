@@ -510,6 +510,43 @@ describe('DocumentEditor: 分割の記録', () => {
     },
   );
 
+  it('残す側の写しの先が gc で決められない状態を取り直しても、消す側の写しへ打った字は、生きている写しへ移る', async () => {
+    const p = await pair('あ\n', 'none', [1, 2]);
+    const leaf = liveLeaves(p.docs[0].getXmlFragment(COLLAB_FIELD).get(0) as Y.XmlElement)[0]!;
+    const { writers, send } = gcWriters(p);
+    const [front, back] = writers as [Y.Doc, Y.Doc];
+    // 受け手は前半の写し（種類の違いで消す側）だけを受け、そこへ打つ
+    const mine = copyToFront(front, leaf, false);
+    await send(front);
+    p.upper().commands.insertContentAt(positionOf(p.upper(), 'あ') + 1, 'x');
+    // 相手は後半の写し（残す側）を作り、それを 2 回、前半の写しにする。元のテキストと片方の段落は消す
+    let kept = leaf;
+    back.transact(() => {
+      const fragment = back.getXmlFragment(COLLAB_FIELD);
+      const block = new Y.XmlElement('paragraph');
+      const text = new Y.XmlText();
+      fragment.insert(fragment.length, [block]);
+      block.insert(0, [text]);
+      text.insert(0, 'あ');
+      kept = liveLeaves(block)[0]!;
+      ((Y.getItem(back.store, leaf) as Y.Item).parent as Y.XmlText).delete(0, 1);
+      pushRecord(back, [
+        { head: false, tail: true, runs: [[leaf.client, leaf.clock, kept.clock, 1]] },
+      ]);
+    });
+    const gone = copyToFront(back, kept, false);
+    const live = copyToFront(back, kept, true);
+    const fragment = back.getXmlFragment(COLLAB_FIELD);
+    const text = (Y.getItem(back.store, gone) as Y.Item).parent as Y.XmlText;
+    fragment.delete(fragment.toArray().indexOf(text.parent as Y.XmlElement), 1);
+    await send(back);
+    expect(Y.getItem(p.docs[0].store, kept)).toBeInstanceOf(Y.GC);
+    expect(Y.getItem(p.docs[0].store, gone)).toBeInstanceOf(Y.GC);
+    // カーソルと範囲選択の端は、消えた葉からこの関数で写した先を引く
+    expect(follow(p.docs[0], mine)).toEqual(live);
+    expect(blocks(p.upper()).filter(Boolean)).toEqual(['あx']);
+  });
+
   it('段落が分かれない変更では記録を書かない', async () => {
     const p = await pair('あいうえお\n', 'none');
     p.upper().commands.insertContentAt(3, 'x');
