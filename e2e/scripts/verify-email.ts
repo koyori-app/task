@@ -1,6 +1,5 @@
 import { fileURLToPath } from 'node:url';
 import { Client } from 'pg';
-import { resolveE2eDatabaseUrl } from '../env';
 
 export async function setEmailVerified(email: string, dbUrl: string): Promise<number> {
   const db = new Client({ connectionString: dbUrl });
@@ -14,16 +13,18 @@ export async function setEmailVerified(email: string, dbUrl: string): Promise<nu
   }
 }
 
+// Dev tool (scripts/verify-email.sh): targets the dev DB via DATABASE_URL, not the e2e DB.
 async function main() {
   const email = process.argv[2];
+  const dbUrl = process.env.DATABASE_URL;
 
-  if (!email) {
-    console.error('Usage: bun e2e/scripts/verify-email.ts <email>');
+  if (!email || !dbUrl) {
+    console.error('Usage: DATABASE_URL=<url> bun e2e/scripts/verify-email.ts <email>');
     process.exitCode = 1;
     return;
   }
 
-  const updatedRows = await setEmailVerified(email, resolveE2eDatabaseUrl());
+  const updatedRows = await setEmailVerified(email, dbUrl);
   console.log(updatedRows);
 }
 

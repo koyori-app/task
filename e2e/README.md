@@ -2,11 +2,16 @@
 
 Specs run on Chromium, Desktop Safari (`webkit`) and iPhone (`mobile-safari`). To run one target with its authenticated specs: `pnpm test --project=webkit --project=webkit-authenticated`.
 
-E2e PostgreSQL URLs resolve through a single precedence chain shared by TypeScript (`e2e/env.ts`) and shell (`e2e/scripts/resolve-database-url.sh`):
+**Every run wipes the target database**: `e2e/scripts/start-backend.sh` runs `migration fresh`, which drops and recreates all tables.
 
-1. `E2E_DATABASE_URL` or `DATABASE_URL` from the process environment
-2. The same keys from `e2e/.env`, repo `.env`, then `apps/backend/.env`
-3. `database_url` from `apps/backend/.env` (backend convention)
-4. Default `postgresql://test:test@localhost:5432/task_e2e`
+The targets resolve in `e2e/env.ts` (`resolveE2eEndpoints()`), shared by Playwright and `start-backend.sh`:
 
-`scripts/verify-email.sh` and `e2e/scripts/start-backend.sh` source the shell helper; Playwright specs import `resolveE2eDatabaseUrl()` from `e2e/env.ts`.
+1. `E2E_DATABASE_URL` / `E2E_REDIS_URL` from the process environment
+2. The same keys from `e2e/.env`
+3. Defaults `postgresql://test:test@localhost:5432/task_e2e` and `redis://localhost:6379`
+
+`DATABASE_URL` / `database_url` / `REDIS_URL` / `redis_url` and the repo or `apps/backend` `.env` files are never read, so the dev DB is never touched. A non-loopback target is refused before `fresh` unless `E2E_ALLOW_NON_LOOPBACK=1` is set (Forgejo CI sets it for its `postgres` / `redis` service hosts). `pnpm test:env` tests this resolution.
+
+Playwright always starts its own backend, so keep port 3400 free (stop the dev backend first).
+
+`scripts/verify-email.sh` is a dev tool: it marks a user verified in the dev DB (`DATABASE_URL`, else `database_url` from `apps/backend/.env`), not the e2e DB.

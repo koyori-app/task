@@ -1,5 +1,4 @@
 import { defineConfig, devices } from '@playwright/test';
-import { resolveE2eDatabaseUrl } from './env';
 import { STORAGE_STATE } from './global-setup';
 
 const isCI = !!process.env.CI;
@@ -47,11 +46,10 @@ export default defineConfig({
       command: 'bash scripts/start-backend.sh',
       cwd: '.',
       url: 'http://localhost:3400/v1/auth/me',
-      reuseExistingServer: !isCI,
+      // Never reuse: a running backend on 3400 may be connected to the dev DB.
+      reuseExistingServer: false,
       timeout: 120_000,
       env: {
-        DATABASE_URL: resolveE2eDatabaseUrl(),
-        REDIS_URL: process.env.E2E_REDIS_URL ?? 'redis://localhost:6379',
         PERSONAL_TOKEN_SECRET: '00000000000000000000000000000000',
         RECOVERY_CODE_SECRET: '00000000000000000000000000000000',
         TOTP_ENCRYPTION_KEY: '01234567890123456789012345678901',
