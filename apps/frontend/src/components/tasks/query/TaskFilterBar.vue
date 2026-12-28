@@ -58,9 +58,9 @@ const blockChoices = [
   { value: 'blocked', negated: false, label: 'ブロック中' },
   { value: 'blocking', negated: false, label: '他を止めている' },
 ] as const;
-/** 「その他」の作成のしかたの段。`-is:automated` は記録の無い既存のタスクも含めて「画面で作成」と読む */
+/** 「その他」の作成のしかたの段。`-is:automated` は記録の無い既存のタスクも含めて「画面で作成・記録なし」と読む */
 const originChoices = [
-  { value: 'automated', negated: true, label: '画面で作成' },
+  { value: 'automated', negated: true, label: '画面で作成・記録なし' },
   { value: 'automated', negated: false, label: '自動で作成' },
 ] as const;
 const otherChoices = [

@@ -38,7 +38,7 @@ export const HidingBlocked: Story = {
     await expect(canvas.getByRole('button', { name: /その他: ブロック中/ })).toBeInTheDocument();
   },
 };
-/** 「作成のしかた」の段。自動で作成を選ぶと is:automated、画面で作成へ切り替えると -is:automated にする */
+/** 「作成のしかた」の段。自動で作成を選ぶと is:automated、画面で作成・記録なしへ切り替えると -is:automated にする */
 export const FilteringAutomated: Story = {
   args: { modelValue: 'is:automated' },
   play: async ({ canvasElement }) => {
@@ -50,7 +50,9 @@ export const FilteringAutomated: Story = {
       'true',
     );
     await expect(menu.getByText('作成のしかた')).toBeInTheDocument();
-    await userEvent.click(menu.getByRole('menuitemcheckbox', { name: '画面で作成' }));
-    await expect(canvas.getByRole('button', { name: /その他: 画面で作成/ })).toBeInTheDocument();
+    await userEvent.click(menu.getByRole('menuitemcheckbox', { name: '画面で作成・記録なし' }));
+    await expect(
+      canvas.getByRole('button', { name: /その他: 画面で作成・記録なし/ }),
+    ).toBeInTheDocument();
   },
 };
