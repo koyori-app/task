@@ -221,7 +221,7 @@ Koyori は、self-hosted の GitLab でのログインの連携を、instance �
 1. 書き換えると重なる連携が無いことを確かめます。次の問い合わせが 0 行なら進めます。行が出たら、`reason` ごとに片付けてから、もう一度問い合わせます
    - `same_gitlab_user`: 同じ GitLab の利用者が、新しい URL でも既に結ばれています。どちらの連携を残すかを利用者（両側の `user_id` が違えば双方）と決め、残さない方を消します
    - `same_koyori_user`: 同じ Koyori の利用者が、旧い URL と新しい URL で別の GitLab のアカウントを結んでいます。1 人が持てる連携は instance ごとに 1 件なので、どちらを残すかを利用者と決め、残さない方を消します
-   - `same_login_only`: ログイン名だけが一致しています。改名で名前を引き継いだ別の GitLab の利用者のことがあるので、連携は消さずに、旧い側の `provider_login` を空にします（`UPDATE oauth_connections SET provider_login = NULL WHERE id = '<old_id>';`。次のログインで入れ直されます）
+   - `same_login_only`: ログイン名だけが一致しています。改名で名前を引き継いだ別の GitLab の利用者のことがあるので、連携は消さずに、両側の `provider_login` を空にします（`UPDATE oauth_connections SET provider_login = NULL WHERE id IN ('<old_id>', '<new_id>');`。次のログインで入れ直されます）。どちらの名前が今の持ち主のものかは DB からは分からず、片側だけ空にすると、残った古い名前で MR の作者や通知先を別の人に解決することがあるためです
 
 ```sql
 SELECT old.id AS old_id, new.id AS new_id,
