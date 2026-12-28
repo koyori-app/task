@@ -214,7 +214,7 @@ export function blockOf(old: Y.ID[], moved: Map<number, Y.ID>, doc: Y.Doc): Move
 export function pushRecord(doc: Y.Doc, blocks: MoveBlock[]): void {
   if (blocks.length === 0) return;
   const moves = doc.getArray<MoveRecord>(MOVES_FIELD);
-  const now = Date.now();
+  const now = new Date().getTime();
   const values: unknown[] = moves.toArray();
   for (let i = values.length - 1; i >= 0; i -= 1) {
     const at = (values[i] as { at?: unknown } | null)?.at;
@@ -529,7 +529,7 @@ export const CollabMove = Extension.create({
   priority: 1001,
   addProseMirrorPlugins() {
     return [
-      new Plugin({
+      new Plugin<{ captures: Capture[] }>({
         key: captureKey,
         state: {
           init: () => ({ captures: [] }),

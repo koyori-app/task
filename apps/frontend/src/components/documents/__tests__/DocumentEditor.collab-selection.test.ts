@@ -53,8 +53,7 @@ describe('DocumentEditor: 範囲選択の端に他の人が入れた字', () => 
       expect(got).toEqual([want, want]);
     });
 
-    it('端が段落の先頭と末尾にある選択は、相手の字を巻き込んだままになる（葉が無い端）', async () => {
-      // 先頭の端には右隣の葉があるので、先頭へ入った字は残る。末尾も同じ
+    it('端が段落の先頭と末尾にある選択でも、端へ入った相手の字は残る', async () => {
       expect(await replaceAfterRemoteInsert('あいう', [1, 4], 1, 'x', reverse)).toEqual([
         'xz',
         'xz',
@@ -63,6 +62,20 @@ describe('DocumentEditor: 範囲選択の端に他の人が入れた字', () => 
         'zx',
         'zx',
       ]);
+    });
+
+    it.each([
+      ['前の段落の末尾', 3, [3, 6]],
+      ['後ろの段落の先頭', 5, [3, 5]],
+    ] as const)('隣の葉が無い端（%s）は、今までどおりに置き直す', async (_name, at, want) => {
+      // 選択は前の段落の末尾から後ろの段落の先頭まで。左端に右隣の葉が無く、右端に左隣の葉が無い
+      const p = await pair('あい\n\nうえ\n', 'none');
+      select(p.upper(), reverse ? 5 : 3, reverse ? 3 : 5);
+      p.lower().commands.insertContentAt(at, 'x');
+      p.relay();
+      await flushPromises();
+      const { from, to } = p.upper().state.selection;
+      expect([from, to]).toEqual(want);
     });
 
     it('選択している段落を相手が分けても、置き換えは選んでいた字だけを消す', async () => {

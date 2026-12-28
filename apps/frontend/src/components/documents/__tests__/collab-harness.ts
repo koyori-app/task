@@ -6,7 +6,7 @@ import { Awareness, applyAwarenessUpdate, encodeAwarenessUpdate } from 'y-protoc
 import * as Y from 'yjs';
 
 import { markerOf } from '@/lib/comment-mention';
-import { COLLAB_FIELD, toInitialState } from '@/lib/documents/editor/codec';
+import { toInitialState } from '@/lib/documents/editor/codec';
 import DocumentEditor from '../DocumentEditor.vue';
 
 // Awareness は doc の destroy で定期のタイマーを止めるので、エディタを外した後に doc を壊す

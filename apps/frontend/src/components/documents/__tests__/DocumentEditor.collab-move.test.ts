@@ -458,14 +458,21 @@ describe.each([`${ORIGINAL}\n`, `- ${ORIGINAL}\n`])(
         const [a, b] = both(p);
         const text = a!.join('');
         const want = [...alive].filter((char) => !dead.has(char));
-        const kept = [...text].filter((char) => ORIGINAL.includes(char)).join('');
+        const kept = text
+          .split('')
+          .filter((char) => ORIGINAL.includes(char))
+          .join('');
         const ok =
           JSON.stringify(a) === JSON.stringify(b) &&
           text.length === want.length &&
           want.every((char) => text.includes(char)) &&
           // 後半を残す分割と前半を残す分割が隣の段落で同時に起きると、新しい段落どうしの並びが
           // client ID で決まり、順が入れ替わることがある（残る制限）。順はそれ以外の種で確かめる
-          (tails || kept === [...ORIGINAL].filter((char) => !dead.has(char)).join(''));
+          (tails ||
+            kept ===
+              ORIGINAL.split('')
+                .filter((char) => !dead.has(char))
+                .join(''));
         if (!ok) bad.push(`seed ${seed}: ${JSON.stringify([a, b])} ${log.join(' ')}`);
         document.body.innerHTML = '';
       }
