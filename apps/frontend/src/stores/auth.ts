@@ -15,6 +15,8 @@ export const authUserSchema = type({
   'bio?': 'string | null',
   // 古いバックエンドの応答には無い。無くても利用者を消さない
   'developer_mode?': 'boolean',
+  'review_auto_approve?': 'boolean',
+  'review_auto_request_changes?': 'boolean',
 });
 
 export type AuthUser = typeof authUserSchema.infer;
