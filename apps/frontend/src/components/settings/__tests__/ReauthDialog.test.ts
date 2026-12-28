@@ -273,6 +273,31 @@ describe('ReauthDialog の bfcache からの復元', () => {
     expect((testid('reauth-method-password') as HTMLButtonElement).disabled).toBe(false);
   });
 
+  it('遷移の後に開いた問いは、復元されても閉じない', async () => {
+    await leaveByOAuth();
+    let later: boolean | undefined;
+    void requireRecentAuth({ kind: 'set-password' }).then((v) => (later = v));
+    await flushPromises();
+
+    pageshow(true);
+    await flushPromises();
+
+    expect(later).toBeUndefined();
+    expect(dialogOpen()).toBe(true);
+  });
+
+  it('後の試行が置いた印は、復元されても消さない', async () => {
+    await leaveByOAuth();
+    window.sessionStorage.setItem('task:reauth-resume', '{"kind":"set-password","via":"github"}');
+
+    pageshow(true);
+    await flushPromises();
+
+    expect(window.sessionStorage.getItem('task:reauth-resume')).toBe(
+      '{"kind":"set-password","via":"github"}',
+    );
+  });
+
   it('persisted が偽の pageshow では何もしない', async () => {
     const settled = await leaveByOAuth();
 
@@ -310,11 +335,14 @@ describe('ReauthDialog の bfcache からの復元', () => {
     await flushPromises();
     testid('reauth-sign-in-again').click();
     await flushPromises();
+    // サインインし直しは印を置かない。ほかの試行の印に触れない
+    window.sessionStorage.setItem('task:reauth-resume', '{}');
 
     pageshow(true);
     await flushPromises();
 
     expect(settled).toBe(false);
     expect(dialogOpen()).toBe(false);
+    expect(window.sessionStorage.getItem('task:reauth-resume')).toBe('{}');
   });
 });
