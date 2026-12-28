@@ -1,15 +1,15 @@
 import { fileURLToPath } from 'node:url';
-import { Client } from 'pg';
+import { Client, type ClientConfig } from 'pg';
 
-export async function setEmailVerified(email: string, dbUrl: string): Promise<number> {
-  const db = new Client({ connectionString: dbUrl });
-  await db.connect();
+export async function setEmailVerified(email: string, db: string | ClientConfig): Promise<number> {
+  const client = new Client(db);
+  await client.connect();
 
   try {
-    const result = await db.query('UPDATE users SET email_verified = true WHERE email = $1', [email]);
+    const result = await client.query('UPDATE users SET email_verified = true WHERE email = $1', [email]);
     return result.rowCount ?? 0;
   } finally {
-    await db.end();
+    await client.end();
   }
 }
 

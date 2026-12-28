@@ -1,7 +1,8 @@
 import { defineConfig, devices } from '@playwright/test';
+import { E2E_APP_PORT } from './env';
 import { API_URL, STORAGE_STATE } from './global-setup';
 
-const APP_URL = 'http://localhost:3000';
+const APP_URL = `http://localhost:${E2E_APP_PORT}`;
 
 const isCI = !!process.env.CI;
 
@@ -60,7 +61,7 @@ export default defineConfig({
         SMTP_USERNAME: 'test',
         SMTP_PASSWORD: 'test',
         SMTP_FROM: 'test@example.com',
-        EMAIL_VERIFICATION_APP_URL: 'http://localhost:3000',
+        EMAIL_VERIFICATION_APP_URL: APP_URL,
         ARGON2_TEST_MODE: 'true',
       },
     },
@@ -72,6 +73,8 @@ export default defineConfig({
       reuseExistingServer: false,
       env: {
         APP_URL,
+        // An inherited PORT would start the frontend where Playwright is not waiting.
+        PORT: String(E2E_APP_PORT),
         API_BASE: API_URL,
         VITE_API_BASE: '/api',
       },

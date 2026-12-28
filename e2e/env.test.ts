@@ -19,7 +19,10 @@ import { after, describe, test } from 'node:test';
 import {
   DEFAULT_E2E_DATABASE_URL,
   DEFAULT_E2E_REDIS_URL,
-  checkE2eEndpoint,
+  E2E_API_PORT,
+  E2E_LISTEN_ADDR,
+  parsePostgresTarget,
+  parseRedisTarget,
   resolveE2eEndpoints,
 } from './env.ts';
 
@@ -28,7 +31,12 @@ const tmp = mkdtempSync(join(tmpdir(), 'e2e-env-test-'));
 after(() => rmSync(tmp, { recursive: true, force: true }));
 
 const MISSING = join(tmp, 'no-such.env');
-const DEFAULTS = { databaseUrl: DEFAULT_E2E_DATABASE_URL, redisUrl: DEFAULT_E2E_REDIS_URL };
+const DEFAULT_DB = { host: 'localhost', port: 5432, user: 'test', password: 'test', database: 'task_e2e' };
+const DEFAULTS = { database: DEFAULT_DB, databaseUrl: DEFAULT_E2E_DATABASE_URL, redisUrl: DEFAULT_E2E_REDIS_URL };
+const urls = (env: NodeJS.ProcessEnv, file = MISSING) => {
+  const { databaseUrl, redisUrl } = resolveE2eEndpoints(env, file);
+  return { databaseUrl, redisUrl };
+};
 
 function envFile(name: string, body: string): string {
   const path = join(tmp, name);
@@ -59,26 +67,21 @@ describe('resolveE2eEndpoints', () => {
   test('environment E2E_* wins over the env file; empty values are skipped', () => {
     const file = envFile(
       'e2e.env',
-      'E2E_DATABASE_URL=postgresql://x@localhost/from_file\nE2E_REDIS_URL=redis://localhost:6379/3\n',
+      'E2E_DATABASE_URL=postgresql://x@localhost:5432/from_file\nE2E_REDIS_URL=redis://localhost:6379/3\n',
     );
-    assert.deepEqual(resolveE2eEndpoints({ E2E_DATABASE_URL: 'postgresql://x@localhost/from_env' }, file), {
-      databaseUrl: 'postgresql://x@localhost/from_env',
+    assert.deepEqual(urls({ E2E_DATABASE_URL: 'postgresql://x@localhost:5432/from_env' }, file), {
+      databaseUrl: 'postgresql://x@localhost:5432/from_env',
       redisUrl: 'redis://localhost:6379/3',
     });
-    assert.deepEqual(resolveE2eEndpoints({ E2E_DATABASE_URL: '', E2E_REDIS_URL: '' }, file), {
-      databaseUrl: 'postgresql://x@localhost/from_file',
+    assert.deepEqual(urls({ E2E_DATABASE_URL: '', E2E_REDIS_URL: '' }, file), {
+      databaseUrl: 'postgresql://x@localhost:5432/from_file',
       redisUrl: 'redis://localhost:6379/3',
     });
   });
 
   test('reads `export`-prefixed and quoted keys in the env file', () => {
-    const file = envFile('export.env', 'export E2E_DATABASE_URL="postgresql://x@localhost/my_e2e?a=1&b=2"\n');
-    assert.equal(resolveE2eEndpoints({}, file).databaseUrl, 'postgresql://x@localhost/my_e2e?a=1&b=2');
-  });
-
-  test('a missing DB name is refused even with E2E_ALLOW_NON_LOOPBACK=1', () => {
-    const env = { E2E_DATABASE_URL: 'postgresql://test:test@postgres:5432', E2E_ALLOW_NON_LOOPBACK: '1' };
-    assert.throws(() => resolveE2eEndpoints(env, MISSING), /database/);
+    const file = envFile('export.env', 'export E2E_DATABASE_URL="postgresql://x:y@localhost:5432/my_e2e"\n');
+    assert.equal(resolveE2eEndpoints({}, file).databaseUrl, 'postgresql://x:y@localhost:5432/my_e2e');
   });
 
   test('rejects a non-loopback target unless E2E_ALLOW_NON_LOOPBACK=1', () => {
@@ -92,43 +95,100 @@ describe('resolveE2eEndpoints', () => {
     );
     assert.throws(() => resolveE2eEndpoints({ E2E_REDIS_URL: 'redis://redis:6379' }, MISSING), /redis/);
   });
+
+  test('passes the GitHub and Forgejo CI targets', () => {
+    assert.deepEqual(
+      urls({ E2E_DATABASE_URL: 'postgresql://test:test@localhost:5432/task_e2e', E2E_REDIS_URL: 'redis://localhost:6379' }),
+      { databaseUrl: 'postgresql://test:test@localhost:5432/task_e2e', redisUrl: 'redis://localhost:6379/0' },
+    );
+    assert.deepEqual(
+      urls({
+        E2E_DATABASE_URL: 'postgresql://test:test@postgres:5432/task_e2e',
+        E2E_REDIS_URL: 'redis://redis:6379',
+        E2E_ALLOW_NON_LOOPBACK: '1',
+      }),
+      { databaseUrl: 'postgresql://test:test@postgres:5432/task_e2e', redisUrl: 'redis://redis:6379/0' },
+    );
+  });
+
+  test('rebuilds the URLs with the port and DB number always present', () => {
+    const { database, databaseUrl } = resolveE2eEndpoints(
+      { E2E_DATABASE_URL: 'postgresql://test:test@localhost/task_e2e' },
+      MISSING,
+    );
+    assert.equal(databaseUrl, 'postgresql://test:test@localhost:5432/task_e2e');
+    assert.equal(database.port, 5432);
+    assert.equal(
+      resolveE2eEndpoints({ E2E_DATABASE_URL: 'postgres://test:test@localhost:5432/task_e2e' }, MISSING).databaseUrl,
+      'postgresql://test:test@localhost:5432/task_e2e',
+    );
+    assert.equal(parseRedisTarget('E2E_REDIS_URL', 'redis://redis:6379'), 'redis://redis:6379/0');
+  });
+
+  test('the pg parts and the SQLx URL name the same target', () => {
+    for (const raw of [DEFAULT_E2E_DATABASE_URL, 'postgresql://e2e%2Buser:p%40ss@127.0.0.1:5433/task_e2e']) {
+      const { database, databaseUrl } = resolveE2eEndpoints({ E2E_DATABASE_URL: raw }, MISSING);
+      const url = new URL(databaseUrl);
+      assert.deepEqual(
+        {
+          host: url.hostname,
+          port: Number(url.port),
+          user: decodeURIComponent(url.username),
+          password: decodeURIComponent(url.password),
+          database: url.pathname.slice(1),
+        },
+        database,
+      );
+    }
+    assert.equal(parsePostgresTarget('X', 'postgresql://u:p%40ss@localhost/db').password, 'p@ss');
+  });
 });
 
-describe('checkE2eEndpoint', () => {
+describe('accepted forms', () => {
   for (const url of [
-    'postgresql://t:t@localhost:5432/db',
+    'postgresql://test:test@localhost:5432/task_e2e',
     'postgresql://t:t@LOCALHOST:5432/db',
     'postgresql://t:t@127.0.0.1:5432/db',
-    'postgresql://t:t@127.0.0.2:5432/db',
-    'postgresql://t:t@[::1]:5432/db',
-    'postgresql:///db?host=/var/run/postgresql',
-    'redis://localhost:6379',
+    'postgresql://t:t@127.0.0.2/db',
+    'postgresql://t@localhost:5432/db',
   ]) {
-    test(`allows ${url}`, () => checkE2eEndpoint('E2E_DATABASE_URL', url, false));
+    test(`allows ${url}`, () => resolveE2eEndpoints({ E2E_DATABASE_URL: url }, MISSING));
   }
 
   for (const url of [
-    'postgresql://t:t@postgres:5432/db',
-    'postgresql://t:t@10.0.0.5:5432/db',
-    'postgresql://t:t@127.0.0.1,10.0.0.1:5432/db',
-    'postgresql://t:t@localhost:5432/db?host=db.example.com',
-    'postgresql://t:t@localhost:5432/db?hostaddr=10.0.0.1',
-    'postgresql:///db?hostaddr=127.0.0.1',
-    'postgresql://t:t@localhost:5432/db?dbname=task_dev',
     'postgresql://t:t@localhost:5432',
     'postgresql://t:t@localhost:5432/',
-    'postgresql://t:t@localhost:5432/db\nredis://evil.example:6379',
-    'postgresql:///db',
+    'postgresql://t:t@localhost:5432//',
+    'postgresql://t:t@localhost:5432///task_e2e',
+    'postgresql://t:t@localhost:5432/a%2Fb',
+    'postgresql://t:t@localhost:5432/task_e2e?sslmode=disable',
+    'postgresql://t:t@localhost:5432/task_e2e?dbname=task_dev',
+    'postgresql://t:t@localhost:5432/task_e2e?hostaddr=10.0.0.1',
+    'postgresql://t:t@localhost:5432/task_e2e?host=/tmp&host=127.0.0.1',
+    'postgresql://t:t@[::1]:5432/task_e2e',
+    'postgresql:///task_e2e?host=/var/run/postgresql',
+    'postgresql://t:t@localhost,127.0.0.1/task_e2e',
+    'postgresql://t:t@localhost:0/task_e2e',
+    'postgresql://t:t@localhost:65536/task_e2e',
+    'postgresql://t:t@localhost:5432/task_e2e\nredis://evil.example:6379',
+    'postgresql://t:t@localhost:5432/task_e2e ',
+    'postgresql://t:t@localhost:5432/task_e2e#x',
+    'postgresql:///task_e2e',
     'not a url',
-    'redis://redis:6379',
   ]) {
-    test(`rejects ${url}`, () => assert.throws(() => checkE2eEndpoint('E2E_DATABASE_URL', url, false)));
+    test(`rejects ${JSON.stringify(url)} even with E2E_ALLOW_NON_LOOPBACK=1`, () =>
+      assert.throws(() => resolveE2eEndpoints({ E2E_DATABASE_URL: url, E2E_ALLOW_NON_LOOPBACK: '1' }, MISSING), /form|port/));
+  }
+
+  for (const url of ['redis://localhost:6379?db=1', 'redis://[::1]:6379', 'redis://localhost:6379/1/2', 'redis://localhost:0']) {
+    test(`rejects ${url}`, () =>
+      assert.throws(() => resolveE2eEndpoints({ E2E_REDIS_URL: url, E2E_ALLOW_NON_LOOPBACK: '1' }, MISSING)));
   }
 
   test('error message does not leak the password', () => {
-    for (const url of ['postgresql://u:s3cretpw@db.example.com/db', 's3cretpw not a url']) {
+    for (const url of ['postgresql://u:s3cretpw@db.example.com/db', 's3cretpw not a url', 'postgresql://u:s3cretpw@localhost/a?b']) {
       assert.throws(
-        () => checkE2eEndpoint('E2E_DATABASE_URL', url, false),
+        () => resolveE2eEndpoints({ E2E_DATABASE_URL: url }, MISSING),
         (err: Error) => err.message.includes('E2E_DATABASE_URL') && !err.message.includes('s3cretpw'),
       );
     }
@@ -147,10 +207,10 @@ describe('start-backend.sh end to end (stubbed migration/backend)', () => {
     join(repo, 'apps/backend/.env'),
     'database_url=postgresql://x@localhost/task_dev\nredis_url=redis://localhost:6379/9\n',
   );
-  writeFileSync(join(repo, '.env'), 'DATABASE_URL=postgresql://x@localhost/task_root\n');
+  writeFileSync(join(repo, '.env'), 'DATABASE_URL=postgresql://x@localhost/task_root\nlisten_addr=127.0.0.1:3411\n');
   writeFileSync(
     stub,
-    `#!/bin/sh\necho "$(basename "$0") $* pwd=$(pwd) DATABASE_URL=$DATABASE_URL database_url=$database_url REDIS_URL=$REDIS_URL redis_url=$redis_url" >> "${record}"\n`,
+    `#!/bin/sh\necho "$(basename "$0") $* pwd=$(pwd) PG=[$(env | grep '^PG' | cut -d= -f1 | tr '\\n' ,)] LISTEN_ADDR=$LISTEN_ADDR listen_addr=$listen_addr DATABASE_URL=$DATABASE_URL database_url=$database_url REDIS_URL=$REDIS_URL redis_url=$redis_url" >> "${record}"\n`,
   );
   chmodSync(stub, 0o755);
   cpSync(stub, join(tmp, 'bin/cargo'));
@@ -197,6 +257,32 @@ describe('start-backend.sh end to end (stubbed migration/backend)', () => {
     assert.deepEqual(denied.lines, []);
   });
 
+  test('a `//` path stops before fresh', () => {
+    const denied = run({ E2E_DATABASE_URL: 'postgresql://test:test@localhost:5432//' });
+    assert.notEqual(denied.status, 0);
+    assert.deepEqual(denied.lines, []);
+  });
+
+  const PG_ENV = { PGDATABASE: 'task_dev', PGPORT: '5999', PGHOST: 'dev.example', PGSSLMODE: 'disable' };
+  const expectPinned = (line: string) => {
+    assert.ok(line.includes(' PG=[] '), line);
+    assert.ok(line.includes(`LISTEN_ADDR=${E2E_LISTEN_ADDR} listen_addr=${E2E_LISTEN_ADDR} `), line);
+  };
+
+  test('inherited PG* and LISTEN_ADDR do not reach fresh or the backend', () => {
+    const { status, lines, stderr } = run({
+      ...PG_ENV,
+      LISTEN_ADDR: '127.0.0.1:3410',
+      E2E_DATABASE_URL: 'postgresql://test:test@localhost/task_e2e',
+    });
+    assert.equal(status, 0, stderr);
+    assert.equal(lines.length, 2);
+    for (const line of lines) {
+      expectPinned(line);
+      expectAll(line, 'postgresql://test:test@localhost:5432/task_e2e', DEFAULT_E2E_REDIS_URL);
+    }
+  });
+
   test('inherited DATABASE_URL / REDIS_URL are overridden by defaults', () => {
     const { status, lines, stderr } = run({
       DATABASE_URL: 'postgresql://x@localhost/other',
@@ -226,6 +312,13 @@ describe('start-backend.sh end to end (stubbed migration/backend)', () => {
     assert.ok(backend.includes(`pwd=${join(repo, 'apps/backend')} `), backend);
     expectAll(backend, DEFAULT_E2E_DATABASE_URL, DEFAULT_E2E_REDIS_URL);
   });
+
+  test('without BACKEND_BIN, inherited PG* and LISTEN_ADDR are pinned too', () => {
+    const { status, lines, stderr } = run({ ...PG_ENV, LISTEN_ADDR: '127.0.0.1:3410' }, false);
+    assert.equal(status, 0, stderr);
+    assert.equal(lines.length, 2);
+    for (const line of lines) expectPinned(line);
+  });
 });
 
 describe('playwright.config.ts', () => {
@@ -244,5 +337,7 @@ describe('playwright.config.ts', () => {
     assert.ok(backend.url.startsWith(frontend.env.API_BASE), frontend.env.API_BASE);
     assert.equal(frontend.env.VITE_API_BASE, '/api');
     assert.equal(config.use?.baseURL, frontend.url);
+    assert.equal(frontend.env.PORT, new URL(frontend.url).port);
+    assert.equal(new URL(backend.url).port, String(E2E_API_PORT));
   });
 });

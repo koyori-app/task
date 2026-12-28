@@ -5,11 +5,12 @@
 import { expect, type Page } from '@playwright/test';
 import { Client } from 'pg';
 import path from 'node:path';
-import { resolveE2eEndpoints } from './env';
+import { E2E_API_PORT, resolveE2eEndpoints } from './env';
 
 // Fixed: the backend Playwright starts on its e2e DB (playwright.config.ts), never an inherited API_URL.
-export const API_URL = 'http://localhost:3400';
-export const DB_URL = resolveE2eEndpoints().databaseUrl;
+export const API_URL = `http://localhost:${E2E_API_PORT}`;
+// Parts, not a URL string: pg then reads neither its own URL parsing nor PG* for the target.
+export const DB = resolveE2eEndpoints().database;
 const TEST_USER_ID = '00000000-0000-4000-8000-000000000001';
 export const TEST_USER_PASSWORD_HASH =
   '$argon2id$v=19$m=8192,t=1,p=1$aNpLkTJIWZxc4xa7NVwxmw$DELLN8xZHSjOXOavtdqze+x5XD86fGvZJ4XThahxSFI';
@@ -39,8 +40,8 @@ export async function typeIntoFormField(page: Page, selector: string, value: str
 }
 
 /** Ensure signup is allowed. Migration seeds system_settings with defaults; only flip the flag. */
-export async function ensureRegistrationEnabled(dbUrl = DB_URL) {
-  const db = new Client({ connectionString: dbUrl });
+export async function ensureRegistrationEnabled() {
+  const db = new Client(DB);
   await db.connect();
 
   try {
@@ -60,9 +61,9 @@ export async function ensureRegistrationEnabled(dbUrl = DB_URL) {
  * Idempotent: repeat runs update the same test row.
  */
 export async function seedUser() {
-  await ensureRegistrationEnabled(DB_URL);
+  await ensureRegistrationEnabled();
 
-  const db = new Client({ connectionString: DB_URL });
+  const db = new Client(DB);
   await db.connect();
 
   try {
