@@ -273,6 +273,13 @@ function record(sync: Sync, doc: PMNode, captures: Capture[], ytr: Y.Transaction
   const me = sync.doc.clientID;
   const since = ytr.beforeState.get(me) ?? 0;
   const blocks: MoveBlock[] = [];
+  // 写し先の段落の葉は、段落ごとに 1 回だけ取る（葉ごとに取り直すと、長い段落で字数の 2 乗になる）
+  const cache = new Map<number, Y.ID[] | null>();
+  const leavesOf = ($pos: ResolvedPos) => {
+    const start = $pos.start();
+    if (!cache.has(start)) cache.set(start, leavesAt(sync, $pos));
+    return cache.get(start);
+  };
   for (const { old, to } of captures) {
     const moved = new Map<number, Y.ID>();
     let ok = true;
@@ -280,7 +287,7 @@ function record(sync: Sync, doc: PMNode, captures: Capture[], ytr: Y.Transaction
       const at = to[i];
       if (at == null || isLive(sync.doc, id)) return;
       const $pos = at <= doc.content.size ? doc.resolve(at) : null;
-      const target = $pos && leavesAt(sync, $pos)?.[$pos.parentOffset];
+      const target = $pos && leavesOf($pos)?.[$pos.parentOffset];
       // 写した先は、このトランザクションで自分が作った item に限る
       if (target && target.client === me && target.clock >= since) moved.set(i, target);
       else ok = false;
@@ -380,10 +387,15 @@ function planKills(doc: Y.Doc, index: Index, blocks: Block[], ytr: Y.Transaction
     for (const [from] of block.pairs) {
       if (!deadBefore(doc, ytr, from) && !killed.has(key(from))) continue;
       const copies = index.copies.get(key(from)) ?? [];
-      // 同時の分割で 2 重に写された字は、写しを 1 つだけ残す。どれかの写しが前から
-      // 消されていれば（本当の削除）、全部の写しを消す
+      // 同時の分割で 2 重に写された字は、写しを 1 つだけ残す。この更新より前に届いていた
+      // 写しが全部消されていれば（本当の削除）、全部の写しを消す。前に届いた写しが 2 つ以上
+      // あれば、前の整理が 1 つだけ残しているので、生きている写しが 1 つでもあれば削除ではない。
+      // 前に届いた写しが無いのに元の字が消えていたときも、分割ではない本当の削除である
+      const older = copies.filter(
+        ({ block }) => block.source.id.clock < (ytr.beforeState.get(block.source.id.client) ?? 0),
+      );
       let winner: Copy | null = null;
-      if (copies.length > 1 && !copies.some(({ to }) => reallyDead(to))) {
+      if (copies.length > 1 && !older.every(({ to }) => reallyDead(to))) {
         const placed = copies
           .filter(({ to }) => itemOf(doc, to))
           .sort((x, y) => (isBefore(doc, x.to, y.to) ? -1 : 1));
@@ -411,15 +423,32 @@ function sourceBlock(doc: Y.Doc, block: Block): Y.XmlElement | null {
 
 /**
  * 移す当て直しの対象。写された範囲の中に残った、自分の打った字。
- * ytr が無いとき（IME の確定の後のやり直し）は、生きている字だけを対象にする
+ * ytr が無いとき（IME の確定の後のやり直し）は、生きている字だけを対象にする。
+ * taken は、先の記録が移すと決めた字。束ねて届いた 2 つの記録が同じ字を 2 回移さないように、
+ * 記録の順で先のものだけが移す。deadOnly が真なら、この更新で親の要素ごと消えた字だけを対象にする
  */
-function planMoves(doc: Y.Doc, block: Block, yBlock: Y.XmlElement, ytr: Y.Transaction | null) {
+function planMoves(
+  doc: Y.Doc,
+  block: Block,
+  yBlock: Y.XmlElement,
+  ytr: Y.Transaction | null,
+  taken: Set<string>,
+  deadOnly = false,
+) {
   const inserts: Insert[] = [];
   const copyOf = new Map(block.pairs.map(([from, to]) => [key(from), to]));
   const leaves = allLeaves(yBlock);
   const copied = leaves.map((leaf) => copyOf.has(key(leaf.id)));
   const first = copied.indexOf(true);
   const last = copied.lastIndexOf(true);
+  // 消えた字は、この更新で親の要素ごと消えて、どの記録にも写されていないものだけを移す。
+  // 束ねて届いた別の記録が写した字と、相手が 1 字ずつ消した字は、ここに入らない
+  const { copies } = moveIndex(doc);
+  const lost = (leaf: Leaf) =>
+    ytr !== null &&
+    Y.isDeleted(ytr.deleteSet, leaf.id) &&
+    (leaf.item.parent as Y.AbstractType<unknown>)._item?.deleted === true &&
+    !copies.has(key(leaf.id));
   let run: Insert | null = null;
   leaves.forEach((leaf, i) => {
     if (copied[i]) {
@@ -429,7 +458,8 @@ function planMoves(doc: Y.Doc, block: Block, yBlock: Y.XmlElement, ytr: Y.Transa
     const mine =
       leaf.id.client === doc.clientID &&
       leaf.char !== null &&
-      (!leaf.item.deleted || (ytr !== null && Y.isDeleted(ytr.deleteSet, leaf.id)));
+      !taken.has(key(leaf.id)) &&
+      (leaf.item.deleted ? lost(leaf) : !deadOnly);
     if (!mine || !((i > first || block.head) && (i < last || block.tail))) return;
     if (!run) {
       // 行き先は直前の写された葉の写し先の直後。直前が無ければ、直後の写された葉の写し先の手前
@@ -443,6 +473,7 @@ function planMoves(doc: Y.Doc, block: Block, yBlock: Y.XmlElement, ytr: Y.Transa
       };
       inserts.push(run);
     }
+    taken.add(key(leaf.id));
     run.ids.push(leaf.id);
     run.text += leaf.char;
   });
@@ -481,13 +512,16 @@ function applyMoves(doc: Y.Doc, inserts: Insert[]) {
       }
     }
     if (!(target instanceof Y.XmlText)) continue;
+    // 親の要素ごと消えていた字は、記録の対に入れない。入れると、受け取った人（自分も含む）が
+    // 「元の字が前から消えていた」と見て、移した先を消す
+    const alive = ids.map((id) => isLive(doc, id));
     for (const id of ids) remove(doc, id);
     // 属性は渡さず、行き先の左隣の装飾を引き継ぐ
     target.insert(index, text);
     const pairs: [Y.ID, Y.ID][] = [];
     ids.forEach((id, i) => {
       const made = Y.createRelativePositionFromTypeIndex(target, index + i, 0).item;
-      if (made) pairs.push([id, made]);
+      if (made && alive[i]) pairs.push([id, made]);
     });
     if (pairs.length > 0) blocks.push({ head: false, tail: false, runs: toRuns(pairs) });
   }
@@ -510,11 +544,14 @@ function repair(
   const kills = planKills(doc, index, blocks, ytr);
   const inserts: Insert[] = [];
   const held: Block[] = [];
+  const taken = new Set<string>();
   for (const block of blocks) {
     const yBlock = block.by === doc.clientID ? null : sourceBlock(doc, block);
     if (!yBlock) continue;
-    if (hold(yBlock)) held.push(block);
-    else inserts.push(...planMoves(doc, block, yBlock, ytr));
+    // 保留する段落でも、親の要素ごと消えた字は待たずに移す（確定の後には読めなくなる）
+    const holding = hold(yBlock);
+    if (holding) held.push(block);
+    inserts.push(...planMoves(doc, block, yBlock, ytr, taken, holding));
   }
   // 移す方（item を作る）を先に出す。逆にすると、消すだけの更新に移した item が入り、
   // 受け手が「前から消えていた」と誤って判定する
@@ -576,9 +613,10 @@ export const CollabMove = Extension.create({
               const blocks = held;
               held = [];
               if (view.isDestroyed || blocks.length === 0) return;
+              const taken = new Set<string>();
               const inserts = blocks.flatMap((block) => {
                 const yBlock = sourceBlock(doc, block);
-                return yBlock ? planMoves(doc, block, yBlock, null) : [];
+                return yBlock ? planMoves(doc, block, yBlock, null, taken) : [];
               });
               if (inserts.length > 0) doc.transact(() => applyMoves(doc, inserts), ySyncPluginKey);
             }, 0);
