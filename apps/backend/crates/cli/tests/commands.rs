@@ -2425,3 +2425,198 @@ async fn auth_status_prints_the_sources_as_json() {
     assert_eq!(status["token"]["username"], "yupix");
     assert_eq!(status["token"]["scopes"], json!(["read:task"]));
 }
+
+const COMMENT_ID: &str = "c0000000-0000-4000-8000-000000000001";
+
+fn comment_json() -> serde_json::Value {
+    json!({
+        "id": COMMENT_ID,
+        "task_id": "88888888-8888-4888-8888-888888888888",
+        "user_id": ALICE_ID,
+        "body": "x",
+        "parent_comment_id": null,
+        "created_at": "2026-01-02T03:04:05Z",
+        "updated_at": "2026-01-02T03:04:05Z",
+        "deleted_at": null,
+    })
+}
+
+/// `--members-only` は本文の `members_only` を true にし、付けなければ今と同じ本文になる。
+#[tokio::test]
+async fn tasks_create_sends_members_only_only_when_asked() {
+    let harness = harness().await;
+    mount_project_lookup(&harness).await;
+    mount_statuses(&harness).await;
+    Mock::given(method("POST"))
+        .and(path(project_path("tasks")))
+        .respond_with(ResponseTemplate::new(201).set_body_json(task_detail_json()))
+        .expect(2)
+        .mount(&harness.server)
+        .await;
+    let base = ["task", "tasks", "create", "--project", "APP", "--title", "t"];
+    let mut hidden = base.to_vec();
+    hidden.push("--members-only");
+    assert_eq!(harness.run(&hidden).await.unwrap(), 0);
+    assert_eq!(harness.run(&base).await.unwrap(), 0);
+
+    let bodies = written_bodies(&harness).await;
+    assert_eq!(bodies[0]["members_only"], true);
+    assert!(bodies[1].get("members_only").is_none(), "{}", bodies[1]);
+}
+
+#[tokio::test]
+async fn tasks_comment_sends_members_only_only_when_asked() {
+    let harness = harness().await;
+    mount_project_lookup(&harness).await;
+    Mock::given(method("POST"))
+        .and(path(project_path("tasks/APP-7/comments")))
+        .respond_with(ResponseTemplate::new(201).set_body_json(comment_json()))
+        .expect(2)
+        .mount(&harness.server)
+        .await;
+    assert_eq!(
+        harness
+            .run(&["task", "tasks", "comment", "APP-7", "x", "--members-only"])
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        harness
+            .run(&["task", "tasks", "comment", "APP-7", "x"])
+            .await
+            .unwrap(),
+        0
+    );
+
+    let bodies = written_bodies(&harness).await;
+    assert_eq!(
+        bodies[0],
+        json!({ "body": "x", "parent_comment_id": null, "members_only": true })
+    );
+    assert_eq!(bodies[1], json!({ "body": "x", "parent_comment_id": null }));
+}
+
+#[tokio::test]
+async fn tasks_bulk_create_sends_members_only_per_element() {
+    let harness = harness().await;
+    mount_project_lookup(&harness).await;
+    mount_statuses(&harness).await;
+    Mock::given(method("POST"))
+        .and(path(project_path("tasks/bulk-create")))
+        .respond_with(
+            ResponseTemplate::new(201).set_body_json(json!({ "tasks": [task_detail_json()] })),
+        )
+        .expect(1)
+        .mount(&harness.server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("tasks.json");
+    std::fs::write(
+        &file,
+        json!([{ "title": "a", "members_only": true }, { "title": "b" }]).to_string(),
+    )
+    .unwrap();
+
+    let code = harness
+        .run(&[
+            "task",
+            "tasks",
+            "bulk-create",
+            "--project",
+            "APP",
+            file.to_str().unwrap(),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(code, 0);
+
+    let bodies = written_bodies(&harness).await;
+    let tasks = bodies[0]["tasks"].as_array().unwrap();
+    assert_eq!(tasks[0]["members_only"], true);
+    assert!(tasks[1].get("members_only").is_none(), "{}", tasks[1]);
+}
+
+#[tokio::test]
+async fn tasks_visibility_puts_to_the_task_or_the_comment() {
+    let harness = harness().await;
+    mount_project_lookup(&harness).await;
+    Mock::given(method("PUT"))
+        .and(path(project_path("tasks/APP-7/visibility")))
+        .and(body_json(json!({ "members_only": true })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "members_only": true })))
+        .expect(1)
+        .mount(&harness.server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path(project_path(&format!(
+            "tasks/APP-7/comments/{COMMENT_ID}/visibility"
+        ))))
+        .and(body_json(json!({ "members_only": false })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "members_only": false })))
+        .expect(1)
+        .mount(&harness.server)
+        .await;
+
+    for args in [
+        &["task", "tasks", "visibility", "APP-7", "--members-only"][..],
+        &[
+            "task",
+            "tasks",
+            "visibility",
+            "APP-7",
+            "--no-members-only",
+            "--comment",
+            COMMENT_ID,
+        ],
+    ] {
+        assert_eq!(harness.run(args).await.unwrap(), 0, "{args:?}");
+    }
+}
+
+#[test]
+fn tasks_visibility_needs_exactly_one_flag_and_a_uuid_comment() {
+    for args in [
+        &["task", "tasks", "visibility", "APP-7"][..],
+        &[
+            "task",
+            "tasks",
+            "visibility",
+            "APP-7",
+            "--members-only",
+            "--no-members-only",
+        ],
+        &[
+            "task",
+            "tasks",
+            "visibility",
+            "APP-7",
+            "--members-only",
+            "--comment",
+            "not-a-uuid",
+        ],
+    ] {
+        let error = task_cli::cli::Cli::parse_args(args.iter().map(|arg| arg.to_string()))
+            .err()
+            .unwrap_or_else(|| panic!("{args:?} was accepted"));
+        assert_eq!(error.exit_code(), 2, "{args:?}");
+    }
+}
+
+/// 切り替えられる人かどうかは API が決める。403 は権限の失敗（4）として返す。
+#[tokio::test]
+async fn tasks_visibility_reports_a_rejection_by_the_api() {
+    let harness = harness().await;
+    mount_project_lookup(&harness).await;
+    Mock::given(method("PUT"))
+        .and(path(project_path("tasks/APP-7/visibility")))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({ "message": "forbidden" })))
+        .expect(1)
+        .mount(&harness.server)
+        .await;
+    let error = harness
+        .run(&["task", "tasks", "visibility", "APP-7", "--members-only"])
+        .await
+        .unwrap_err();
+    assert_eq!(error.exit_code, 4);
+}
