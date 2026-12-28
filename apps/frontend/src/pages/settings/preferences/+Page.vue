@@ -3,6 +3,7 @@ import { usePageContext } from 'vike-vue/usePageContext';
 import AccountSettingsNav from '@/components/settings/AccountSettingsNav.vue';
 import DeveloperModeSection from '@/components/settings/DeveloperModeSection.vue';
 import PreferencesSection from '@/components/settings/PreferencesSection.vue';
+import ReviewSettingsSection from '@/components/settings/ReviewSettingsSection.vue';
 
 const pageContext = usePageContext();
 </script>
@@ -25,6 +26,7 @@ const pageContext = usePageContext();
         </div>
 
         <PreferencesSection />
+        <ReviewSettingsSection />
         <DeveloperModeSection />
       </section>
     </div>

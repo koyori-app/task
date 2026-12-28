@@ -620,10 +620,10 @@ pub(crate) fn change_request_body(
 ) -> String {
     let mut body = match kind {
         ChangeRequest::Revoke => format!(
-            "{revoke_marker}\ntask に未解決の High / Medium の指摘があるため、先に出した承認を取り下げます。解消してマージ可になれば承認し直します。"
+            "{revoke_marker}\ntask に未解決の High / Medium の指摘があるため、先に出した承認を取り下げます。"
         ),
         ChangeRequest::New => format!(
-            "{revoke_marker}\ntask に未解決の High / Medium の指摘があるため、変更を求めます。解消してマージ可になれば承認します。"
+            "{revoke_marker}\ntask に未解決の High / Medium の指摘があるため、変更を求めます。"
         ),
     };
     if let Some(u) = findings_url {
