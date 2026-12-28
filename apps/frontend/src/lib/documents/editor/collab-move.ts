@@ -61,8 +61,11 @@ type Copy = { to: Y.ID; block: Block };
 type Index = { blocks: Block[]; copies: Map<string, Copy[]>; origin: Map<string, Y.ID> };
 
 type Ranges = ReturnType<typeof Y.createDeleteSet>;
-/** 他の人の更新で親の要素ごと消えた、自分の打った字。prev・next は段落の中での両隣の葉 */
-type Lost = { ids: Y.ID[]; text: string; prev: Y.ID | null; next: Y.ID | null; at: number };
+/**
+ * 他の人の更新で親の要素ごと消えた、自分の打った字。leaves は消えた字のあった段落の葉の並び
+ * （消えたものも含む）で、char はまだ移していない自分の字だけに入る
+ */
+type Lost = { leaves: { id: Y.ID; char: string | null }[]; at: number };
 /**
  * Y.Doc ごとの手元の状態。エディタを作り直しても残り、Y.Doc と一緒に消える。
  * deleted は手元の操作が消した ID、copied は自分の分割が写した「元」の ID
@@ -226,7 +229,7 @@ function noteLocal(doc: Y.Doc, ledger: Ledger, ytr: Y.Transaction) {
 }
 
 /**
- * 他の人の更新で、自分の打った字が親の要素ごと消えたら、中身と両隣を控える。
+ * 他の人の更新で、自分の打った字が親の要素ごと消えたら、中身と段落の葉の並びを控える。
  * このトランザクションの後は gc で読めなくなる。記録が同じ更新で届くことは当てにしない
  */
 function noteLost(doc: Y.Doc, ledger: Ledger, ytr: Y.Transaction) {
@@ -250,20 +253,12 @@ function noteLost(doc: Y.Doc, ledger: Ledger, ytr: Y.Transaction) {
   const now = new Date().getTime();
   ledger.lost = ledger.lost.filter((lost) => lost.at >= now - MOVE_TTL_MS);
   for (const [owner, keys] of gone) {
-    const leaves = allLeaves(owner);
-    let run: Lost | null = null;
-    leaves.forEach((leaf, i) => {
-      if (!keys.has(key(leaf.id)) || leaf.char === null) {
-        if (run) run.next = leaf.id;
-        run = null;
-        return;
-      }
-      if (!run) {
-        run = { ids: [], text: '', prev: leaves[i - 1]?.id ?? null, next: null, at: now };
-        ledger.lost.push(run);
-      }
-      run.ids.push(leaf.id);
-      run.text += leaf.char;
+    ledger.lost.push({
+      at: now,
+      leaves: allLeaves(owner).map(({ id, char }) => ({
+        id,
+        char: keys.has(key(id)) ? char : null,
+      })),
     });
   }
 }
@@ -321,12 +316,15 @@ function outranks(doc: Y.Doc, a: Copy, b: Copy): boolean {
   return isBefore(doc, a.to, b.to) === isFront(a);
 }
 
-/** 葉の写しのうち、残す 1 つ。手元に無い（届いていない・gc 済みの）写しは数えない */
+/**
+ * 葉の写しのうち、残す 1 つ。gc 済みの写し（親の要素ごと消えた）は並びを引けないので、比べる相手が
+ * いるのに引けなければ決めない（null）。引ける写しだけで決めると、前に消した写しを選び直す
+ */
 function best(doc: Y.Doc, index: Index, id: Y.ID): Copy | null {
+  const copies = index.copies.get(key(id)) ?? [];
+  if (copies.length > 1 && copies.some((copy) => !itemOf(doc, copy.to))) return null;
   let top: Copy | null = null;
-  for (const copy of index.copies.get(key(id)) ?? []) {
-    if (itemOf(doc, copy.to) && (!top || outranks(doc, copy, top))) top = copy;
-  }
+  for (const copy of copies) if (!top || outranks(doc, copy, top)) top = copy;
   return top;
 }
 
@@ -535,7 +533,7 @@ function sourceBlock(doc: Y.Doc, block: Block): Y.XmlElement | null {
  * 消す当て直しで消す葉。足された記録の「元」の系譜（根と、そこからたどれる写し）ごとに決める。
  * 系譜のどれかを手元の操作で消していれば、写しを全部消す（kills だけに入る）。
  * そうでなければ、各段で残す 1 つ以外の写しを、その先の写しごと消す（doomed にも入る）。
- * 生死は見ずに挙げる
+ * 残す 1 つを決められない段では何も消さず、どの写しの先も見る。生死は見ずに挙げる
  */
 function planKills(doc: Y.Doc, index: Index, blocks: Block[]) {
   const kills: Y.ID[] = [];
@@ -561,16 +559,21 @@ function planKills(doc: Y.Doc, index: Index, blocks: Block[]) {
         kills.push(...copies);
         continue;
       }
-      let at = root;
-      for (let hops = MAX_HOPS; hops > 0; hops -= 1) {
+      const queue = [root];
+      for (let hops = MAX_HOPS; hops > 0 && queue.length > 0; hops -= 1) {
+        const at = queue.shift()!;
         const top = best(doc, index, at);
-        if (!top) break;
-        for (const copy of index.copies.get(key(at)) ?? []) {
+        const all = index.copies.get(key(at)) ?? [];
+        if (!top) {
+          queue.push(...all.map((copy) => copy.to));
+          continue;
+        }
+        for (const copy of all) {
           // 写し先の重なる壊れた記録で、残す葉を消さない
           if (copy === top || Y.compareIDs(copy.to, top.to)) continue;
           doomed.push(copy.to, ...below(copy.to, new Set([key(copy.to), key(top.to)])));
         }
-        at = top.to;
+        queue.push(top.to);
       }
     }
   }
@@ -665,31 +668,43 @@ function planMoves(doc: Y.Doc, index: Index, { span, yBlock }: Span, taken: Set<
 }
 
 /**
- * 控えた字（親の要素ごと消えた自分の字）のうち、この回に届いた記録が隣の葉を写したものを移す。
- * 行き先は、前の隣の写しの直後。無ければ後ろの隣の写しの手前。どちらも無ければ控えたままにする。
+ * 控えた字（親の要素ごと消えた自分の字）のうち、この回に届いた記録が同じ段落の葉を写したものを移す。
+ * 行き先は planMoves と同じく、並びを前へたどって最初に当たる写された葉の写しの直後。無ければ
+ * 後ろへたどって最初に当たる葉の写しの手前。どちらも無ければ控えたままにする。
  * 字そのものが誰かの記録の「元」に入っていれば（相手が見て写した）、移さずに捨てる
  */
 function planLost(doc: Y.Doc, ledger: Ledger, index: Index, blocks: Block[]): Insert[] {
   if (ledger.lost.length === 0) return [];
   const fresh = new Set(blocks.flatMap((block) => block.pairs.map(([from]) => key(from))));
   const inserts: Insert[] = [];
-  ledger.lost = ledger.lost.filter(({ ids, text, prev, next }) => {
-    const left = ids.map((id) => !index.copies.has(key(id)));
-    if (!left.some(Boolean)) return false;
-    const after = prev && fresh.has(key(prev)) ? follow(doc, prev) : null;
-    const before = !after && next && fresh.has(key(next)) ? follow(doc, next) : null;
-    if (!after && !before) return true;
-    inserts.push({
-      ids: ids.filter((_, i) => left[i]),
+  ledger.lost = ledger.lost.filter(({ leaves }) => {
+    const copied = leaves.map(({ id }) => fresh.has(key(id)));
+    let run: Insert | null = null;
+    leaves.forEach((leaf, i) => {
+      if (copied[i]) {
+        run = null;
+        return;
+      }
+      if (leaf.char === null) return;
+      if (index.copies.has(key(leaf.id))) {
+        leaf.char = null;
+        return;
+      }
+      if (!run) {
+        const prev = copied.lastIndexOf(true, i);
+        const next = copied.indexOf(true, i);
+        const after = prev >= 0 ? follow(doc, leaves[prev]!.id) : null;
+        const before = !after && next >= 0 ? follow(doc, leaves[next]!.id) : null;
+        if (!after && !before) return;
+        run = { ids: [], text: '', after, before };
+        inserts.push(run);
+      }
+      run.ids.push(leaf.id);
       // ID は UTF-16 の 1 単位ごとに振られる
-      text: text
-        .split('')
-        .filter((_, i) => left[i])
-        .join(''),
-      after,
-      before,
+      run.text += leaf.char;
+      leaf.char = null;
     });
-    return false;
+    return leaves.some(({ char }) => char !== null);
   });
   return inserts;
 }
@@ -816,6 +831,13 @@ function repair(
   }
   // 親の要素ごと消えた字は、変換中でも待たずに移す（画面からは消えている）
   inserts.push(...planLost(doc, ledgerOf(doc), index, theirs));
+  // 束ねて届いた 2 重の写しで、行き先がこの回に消す写しなら、残す側の対応する葉へ向ける
+  const dead = new Set(doomed.map(key));
+  const kept = (id: Y.ID | null) => (id && dead.has(key(id)) ? heir(doc, id) : id);
+  for (const insert of inserts) {
+    insert.after = kept(insert.after);
+    insert.before = kept(insert.before);
+  }
   write(doc, inserts, kills, undoManager);
   return held;
 }

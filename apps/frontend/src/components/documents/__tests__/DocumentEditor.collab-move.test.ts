@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 import * as Y from 'yjs';
 
 import { COLLAB_FIELD } from '@/lib/documents/editor/codec';
-import { MOVES_FIELD } from '@/lib/documents/editor/collab-move';
+import { MOVES_FIELD, liveLeaves, pushRecord } from '@/lib/documents/editor/collab-move';
 import {
   IMAGE,
   addRemoteCursor,
@@ -274,6 +274,46 @@ describe.each([false, true])(
       ]);
     });
 
+    it('要素ごと写された字の隣が、打った本人の字や消えた字でも、同時に打った字は元の位置に残る', async () => {
+      // 画像の後ろの字を打った本人が、続けて末尾へ打つ
+      const p = await pair(`あい${IMAGE}\n`, 'none');
+      p.lower().commands.insertContentAt(4, 'うえ');
+      await settle(p);
+      p.lower().commands.insertContentAt(6, 'x');
+      enterAt(p.upper(), 2);
+      await settle(p);
+      expect([inlines(p.upper()), inlines(p.lower())]).toEqual([
+        ['あ', 'い画うえx'],
+        ['あ', 'い画うえx'],
+      ]);
+
+      // 末尾に消えた字が残っている
+      const t = await pair(`あい${IMAGE}うえ\n`, 'none');
+      t.upper().commands.insertContentAt(6, 'q');
+      t.upper().commands.deleteRange({ from: 6, to: 7 });
+      await settle(t);
+      t.lower().commands.insertContentAt(6, 'x');
+      enterAt(t.upper(), 2);
+      await settle(t);
+      expect([inlines(t.upper()), inlines(t.lower())]).toEqual([
+        ['あ', 'い画うえx'],
+        ['あ', 'い画うえx'],
+      ]);
+
+      // 後半を残す分割で、両隣が打った本人の字
+      const q = await pair(`${IMAGE}うえ\n`, 'none');
+      q.lower().commands.insertContentAt(1, 'あい');
+      await settle(q);
+      keepLastText(q, 0);
+      q.lower().commands.insertContentAt(2, 'x');
+      enterAt(q.upper(), positionOf(q.upper(), 'う'));
+      await settle(q);
+      expect([inlines(q.upper()), inlines(q.lower())]).toEqual([
+        ['あxい画', 'うえ'],
+        ['あxい画', 'うえ'],
+      ]);
+    });
+
     it('後半へカーソルを置いただけの人が、分割を受けた後に打つ字は後半に入る', async () => {
       // awareness は結ばない。本文の更新がカーソルの位置より先に届く場合に当たる
       const p = await pair('あいうえお\n', 'none');
@@ -386,6 +426,56 @@ describe('DocumentEditor: 分割の記録', () => {
     // 3 人目が初めから持っていた段落「か」は除いて比べる
     const got = editors.map((editor) => texts(editor).join('').replace('か', ''));
     expect(got).toEqual(['あいうえお', 'あいうえお', 'あいうえお']);
+  });
+
+  it('残した写しが要素ごと消えて gc された後に次の分割が届いても、前に消した写しを選び直して字を消さない', async () => {
+    const p = await pair('あ\n', 'none', [1, 2]);
+    const leaf = liveLeaves(p.docs[0].getXmlFragment(COLLAB_FIELD).get(0) as Y.XmlElement)[0]!;
+    /** 字を、文書の先頭の新しい段落へ写す（後半を残す分割の形）。whole は元のテキストごと消す */
+    const copyToFront = (doc: Y.Doc, from: Y.ID, whole: boolean) => {
+      let to = from;
+      doc.transact(() => {
+        const item = Y.getItem(doc.store, from) as Y.Item;
+        const source = item.parent as Y.XmlText;
+        const block = new Y.XmlElement('paragraph');
+        const text = new Y.XmlText();
+        doc.getXmlFragment(COLLAB_FIELD).insert(0, [block]);
+        block.insert(0, [text]);
+        text.insert(0, 'あ');
+        to = liveLeaves(block)[0]!;
+        if (whole) (source.parent as Y.XmlElement).delete(0, 1);
+        else source.delete(0, 1);
+        pushRecord(doc, [
+          { head: true, tail: false, runs: [[from.client, from.clock, to.clock, 1]] },
+        ]);
+      });
+      return to;
+    };
+    const writers = [10, 11].map((id) => {
+      const doc = new Y.Doc();
+      doc.clientID = id;
+      createdDocs.push(doc);
+      Y.applyUpdate(doc, Y.encodeStateAsUpdate(p.docs[0]));
+      return doc;
+    });
+    const send = async (from: Y.Doc) => {
+      Y.applyUpdate(p.docs[0], Y.encodeStateAsUpdate(from), 'relay');
+      await flushPromises();
+    };
+    // 2 人が同時に写し、受け手が片方を消す
+    const copies = writers.map((doc) => copyToFront(doc, leaf, false));
+    for (const doc of writers) await send(doc);
+    expect(texts(p.upper()).join('')).toBe('あ');
+    const kept = copies.findIndex((id) => Y.getItem(p.docs[0].store, id).deleted === false);
+    const writer = writers[kept]!;
+    Y.applyUpdate(writer, Y.encodeStateAsUpdate(p.docs[0]));
+    // 残った写しを、テキストごと消す分割でもう一度写す。受け手では、残した写しが gc される
+    const second = copyToFront(writer, copies[kept]!, true);
+    await send(writer);
+    expect(Y.getItem(p.docs[0].store, copies[kept]!)).toBeInstanceOf(Y.GC);
+    copyToFront(writer, second, false);
+    await send(writer);
+    expect(texts(p.upper()).join('')).toBe('あ');
   });
 
   it('段落が分かれない変更では記録を書かない', async () => {
@@ -761,6 +851,23 @@ describe.each([
     const p = await split(tail);
     p.upper().commands.insertContentAt(at, 'x');
     expect(await settled(p)).toEqual(want);
+  });
+
+  it('3 人目が元の段落へ打った字は、2 件の分割を束ねて受けても、残す側の同じ位置へ移る', async () => {
+    const p = await pair('abcde\n', 'none', [...ids]);
+    const c = await third(p);
+    const docs = [p.docs[0], p.docs[1], c.doc];
+    const before = docs.map((doc) => Y.encodeStateVector(doc));
+    enterAt(p.upper(), 3);
+    enterAt(p.lower(), 3);
+    c.editor().commands.insertContentAt(positionOf(c.editor(), 'de'), 'x');
+    const splits = [0, 1].map((i) => Y.encodeStateAsUpdate(docs[i]!, before[i]));
+    Y.applyUpdate(c.doc, Y.mergeUpdates(splits), 'relay');
+    await flushPromises();
+    await syncAll(docs);
+    for (const editor of [p.upper(), p.lower(), c.editor()]) {
+      expect(withoutKa(editor).filter(Boolean)).toEqual(['ab', 'cxde']);
+    }
   });
 
   it('自分の写しの 2 字を選んだまま相手の分割を受けて打つと、選んだ字だけが置き換わる', async () => {
