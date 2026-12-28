@@ -446,9 +446,12 @@ async fn worker_stops_while_rows_wait_behind_full_slots() {
     for _ in 0..3 {
         ids.push(push(db, &mut storage, &queue, 1).await);
     }
-    // 2 件を終わらせると、空いた枠に 2 件が入り、13 件目だけが待つ
-    gate.add_permits(2);
-    wait_for_runs(&runs, CONCURRENCY + 2).await;
+    // 1 件ずつ終わらせて、空いた枠に 2 件を入れる。13 件目だけが待つ。まとめて終わらせると、
+    // 2 件の完了が次の取得より先に片付き、取得が 3 行でもチャネルに入り切ってしまう
+    for started in [CONCURRENCY + 1, CONCURRENCY + 2] {
+        gate.add_permits(1);
+        wait_for_runs(&runs, started).await;
+    }
 
     stop_then_release(tx, handle, &gate).await;
     assert_eq!(count_rows(db, &ids, "Done", 1).await, CONCURRENCY + 2);
