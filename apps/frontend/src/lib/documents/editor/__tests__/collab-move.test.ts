@@ -217,6 +217,71 @@ describe('heir', () => {
     expect(heir(doc, copies[0]!.to)).toEqual(last);
   });
 
+  it('決められない段では、相手の端が進んだ記録の枝を先に見るので、範囲の両端が別々の写しへ分かれない', () => {
+    // 段落「いう」を 2 人が同時に後半の写しにする。字ごとに別のテキストへ写す
+    const base = paragraph('いう');
+    const [left, right] = liveLeaves(base.block) as [Y.ID, Y.ID];
+    const state = Y.encodeStateAsUpdate(base.doc);
+    const doc = new Y.Doc();
+    docs.push(doc);
+    Y.applyUpdate(doc, state);
+    const copies = [1, 2].map((client) => {
+      const writer = new Y.Doc();
+      docs.push(writer);
+      writer.clientID = client;
+      Y.applyUpdate(writer, state);
+      const fragment = writer.getXmlFragment('default');
+      let to: Y.ID[] = [];
+      writer.transact(() => {
+        const block = new Y.XmlElement('paragraph');
+        const texts = [new Y.XmlText(), new Y.XmlText()];
+        fragment.insert(1, [block]);
+        block.insert(0, texts);
+        texts[0]!.insert(0, 'い');
+        texts[1]!.insert(0, 'う');
+        to = liveLeaves(block);
+        ((fragment.get(0) as Y.XmlElement).get(0) as Y.XmlText).delete(0, 2);
+        pushRecord(writer, [
+          {
+            head: true,
+            tail: true,
+            runs: [
+              [left.client, left.clock, to[0]!.clock, 1],
+              [right.client, right.clock, to[1]!.clock, 1],
+            ],
+          },
+        ]);
+      });
+      Y.applyUpdate(doc, Y.encodeStateAsUpdate(writer, Y.encodeStateVector(base.doc)));
+      return to as [Y.ID, Y.ID];
+    });
+    // 右端は並びで決まる。その写しの「い」を、テキストごと消す分割でもう一度写す
+    const kept = copies.findIndex(([, to]) => Y.compareIDs(to, heir(doc, right)));
+    const other = copies[1 - kept]!;
+    const [gone] = copies[kept]!;
+    const fragment = doc.getXmlFragment('default');
+    const block = new Y.XmlElement('paragraph');
+    const text = new Y.XmlText();
+    fragment.insert(0, [block]);
+    block.insert(0, [text]);
+    text.insert(0, 'い');
+    const again = liveLeaves(block)[0]!;
+    pushRecord(doc, [
+      { head: true, tail: false, runs: [[gone.client, gone.clock, again.clock, 1]] },
+    ]);
+    const source = (Y.getItem(doc.store, gone) as Y.Item).parent as Y.XmlText;
+    (source.parent as Y.XmlElement).delete(0, 1);
+    expect(Y.getItem(doc.store, gone)).toBeInstanceOf(Y.GC);
+    // 相手の端を渡さなければ記録の順で枝を選ぶので、渡したときだけ結果が変わる向きを確かめる
+    const alone = heir(doc, left);
+    const paired = heir(doc, left, heir(doc, right));
+    expect(paired).toEqual(again);
+    expect([again, other[0]]).toContainEqual(alone);
+    // 相手の端の枝が生きていなければ、ほかの生きている枝へ進む
+    text.delete(0, 1);
+    expect(heir(doc, left, heir(doc, right))).toEqual(other[0]);
+  });
+
   it('前半の写しが gc 済みでも、それ以外の写しがあれば、記録だけでそれを残す', () => {
     const { doc, leaf, copies } = tripled([true, false], [0, 1]);
     gcCopy(doc, copies[0]!.to);

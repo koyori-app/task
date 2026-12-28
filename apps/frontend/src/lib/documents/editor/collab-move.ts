@@ -335,10 +335,20 @@ function best(doc: Y.Doc, index: Index, id: Y.ID): Copy | null {
  * 葉の系譜（根と、そこからたどれる写し）のうち、残す葉。残す 1 つが決まる段では生死を見ない。
  * 決められない段では、id の属する枝、ほかの枝の順に先を見て、生きている葉に着く枝を進む
  * （行き先を引くだけで、消す写しは planKills が決める）。どの枝も生きていなければ、id の枝の先か、
- * id がその先に無ければその段で止まる
+ * id がその先に無ければその段で止まる。near（範囲選択の相手の端の葉）を渡すと、ほかの枝のうち、
+ * near の系譜が通った記録の枝を先に見る。両端が 2 重の写しの別々の枝へ分かれない
  */
-export function heir(doc: Y.Doc, id: Y.ID): Y.ID {
+export function heir(doc: Y.Doc, id: Y.ID, near?: Y.ID | null): Y.ID {
   const index = moveIndex(doc);
+  const along = new Set<Block>();
+  for (let at = near, hops = MAX_HOPS; at && hops > 0; hops -= 1) {
+    const to = at;
+    const from = index.origin.get(key(to));
+    const copy = from && index.copies.get(key(from))?.find((c) => Y.compareIDs(c.to, to));
+    if (!copy) break;
+    along.add(copy.block);
+    at = from;
+  }
   // 根から id までの道
   const way = [id];
   for (let hops = MAX_HOPS; hops > 0; hops -= 1) {
@@ -358,7 +368,9 @@ export function heir(doc: Y.Doc, id: Y.ID): Y.ID {
         continue;
       }
       const own = path[0];
-      const others = (index.copies.get(key(at)) ?? []).map((copy) => copy.to);
+      const others = [...(index.copies.get(key(at)) ?? [])]
+        .sort((a, b) => Number(along.has(b.block)) - Number(along.has(a.block)))
+        .map((copy) => copy.to);
       let stop = at;
       for (const to of own
         ? [own, ...others.filter((other) => !Y.compareIDs(other, own))]
@@ -376,10 +388,10 @@ export function heir(doc: Y.Doc, id: Y.ID): Y.ID {
   return walk(way[0]!, way.slice(1));
 }
 
-/** 葉が生きていればそれを、消えていれば系譜の残す葉を返す。それも消えていれば null */
-export function follow(doc: Y.Doc, id: Y.ID): Y.ID | null {
+/** 葉が生きていればそれを、消えていれば系譜の残す葉を返す。それも消えていれば null。near は heir と同じ */
+export function follow(doc: Y.Doc, id: Y.ID, near?: Y.ID | null): Y.ID | null {
   if (isLive(doc, id)) return id;
-  const kept = heir(doc, id);
+  const kept = heir(doc, id, near);
   return isLive(doc, kept) ? kept : null;
 }
 

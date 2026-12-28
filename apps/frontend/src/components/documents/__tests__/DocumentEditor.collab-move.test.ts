@@ -547,6 +547,67 @@ describe('DocumentEditor: 分割の記録', () => {
     expect(blocks(p.upper()).filter(Boolean)).toEqual(['あx']);
   });
 
+  it('2 重の写しの片方の先が gc で決められなくても、範囲選択の両端は同じ写しの枝へ移る', async () => {
+    const p = await pair('あいう\n', 'none', [1, 2]);
+    const base = p.docs[0].getXmlFragment(COLLAB_FIELD).get(0) as Y.XmlElement;
+    const [, left, right] = liveLeaves(base) as [Y.ID, Y.ID, Y.ID];
+    const at = positionOf(p.upper(), 'あいう');
+    p.upper().commands.setTextSelection({ from: at + 1, to: at + 3 });
+    const { writers, send } = gcWriters(p);
+    // 2 人が同時に「いう」を後半の写しにする。字ごとに別のテキストへ写す
+    const copies = writers.map((doc) => {
+      let to: Y.ID[] = [];
+      doc.transact(() => {
+        const fragment = doc.getXmlFragment(COLLAB_FIELD);
+        const block = new Y.XmlElement('paragraph');
+        const parts = [new Y.XmlText(), new Y.XmlText()];
+        fragment.insert(1, [block]);
+        block.insert(0, parts);
+        parts[0]!.insert(0, 'い');
+        parts[1]!.insert(0, 'う');
+        to = liveLeaves(block);
+        ((Y.getItem(doc.store, left) as Y.Item).parent as Y.XmlText).delete(1, 2);
+        pushRecord(doc, [
+          {
+            head: false,
+            tail: true,
+            runs: [
+              [left.client, left.clock, to[0]!.clock, 1],
+              [right.client, right.clock, to[1]!.clock, 1],
+            ],
+          },
+        ]);
+      });
+      return to as [Y.ID, Y.ID];
+    });
+    const [first, last] = writers as [Y.Doc, Y.Doc];
+    Y.applyUpdate(last, Y.encodeStateAsUpdate(first));
+    // 文書の後ろにある写し（右端が並びで選ぶ方）の「い」を、テキストごと消す分割でもう一度写す
+    const fragment = last.getXmlFragment(COLLAB_FIELD);
+    const blocks = fragment.toArray() as Y.XmlElement[];
+    const kept = copies.findLast(([, to]) =>
+      liveLeaves(blocks.at(-1)!).some((id) => Y.compareIDs(id, to)),
+    )!;
+    let again = kept[0];
+    last.transact(() => {
+      const block = new Y.XmlElement('paragraph');
+      const text = new Y.XmlText();
+      fragment.insert(fragment.length - 1, [block]);
+      block.insert(0, [text]);
+      text.insert(0, 'い');
+      again = liveLeaves(block)[0]!;
+      blocks.at(-1)!.delete(0, 1);
+      pushRecord(last, [
+        { head: true, tail: false, runs: [[kept[0].client, kept[0].clock, again.clock, 1]] },
+      ]);
+    });
+    await send(last);
+    expect(Y.getItem(p.docs[0].store, kept[0])).toBeInstanceOf(Y.GC);
+    const { state } = p.upper();
+    expect(state.doc.textBetween(state.selection.from, state.selection.to)).toBe('いう');
+    expect(follow(p.docs[0], left, follow(p.docs[0], right))).toEqual(again);
+  });
+
   it('段落が分かれない変更では記録を書かない', async () => {
     const p = await pair('あいうえお\n', 'none');
     p.upper().commands.insertContentAt(3, 'x');

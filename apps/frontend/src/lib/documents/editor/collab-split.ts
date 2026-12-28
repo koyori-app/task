@@ -276,13 +276,17 @@ export const CollabSplit = Extension.create<{ awareness: Awareness | null }>({
           let head = kept(before.head, left.head, state.selection.$head);
           if (range) {
             // 端の葉が消えていれば写した先。葉が無い・写しも無い・解けない端は、上の結果のまま
-            const edge = (id: Y.ID | null, assoc: number, fallback: number) => {
-              const live = id && follow(sync.doc, id);
+            const edge = (live: Y.ID | null, assoc: number, fallback: number) => {
               const at = live && absolute(sync, new Y.RelativePosition(null, null, live, assoc));
               return at ?? fallback;
             };
-            const from = edge(range.from, 0, Math.min(anchor, head));
-            const to = Math.max(from, edge(range.to, -1, Math.max(anchor, head)));
+            // 2 重の写しの残す 1 つが決まらない端は、相手の端が進んだ枝へ寄せる。別々の枝へ
+            // 分かれると、間に挟まった写しの段落が選択に入る
+            const pair = (id: Y.ID | null, near: Y.ID | null) => id && follow(sync.doc, id, near);
+            const start = pair(range.from, pair(range.to, null));
+            const end = pair(range.to, start);
+            const from = edge(start, 0, Math.min(anchor, head));
+            const to = Math.max(from, edge(end, -1, Math.max(anchor, head)));
             anchor = range.forward ? from : to;
             head = range.forward ? to : from;
           }
