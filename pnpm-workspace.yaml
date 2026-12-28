@@ -37,7 +37,7 @@ catalog:
   '@tiptap/y-tiptap': 3.3.1
   lowlight: 3.3.0
   pdfjs-dist: 6.5.438
-  prosemirror-changeset: 2.4.6
+  prosemirror-changeset: 2.5.1
   remark-breaks: 4.0.0
   remark-stringify: 11.0.0
   vite: npm:@voidzero-dev/vite-plus-core@8.3.8000
