@@ -173,7 +173,9 @@ struct ListReviewFindingsArgs {
     tenant: Option<String>,
 }
 
+/// 知らない引数は断る。`findings` は省けるので、綴りを誤ったキーを捨てると指摘 0 件のラウンドになる
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct FindingArg {
     /// high and medium must be resolved before the merge; low and nit can be deferred
     severity: SeverityArg,
@@ -188,7 +190,9 @@ struct FindingArg {
     line: Option<i32>,
 }
 
+/// 知らない引数は断る。`findings` は省けるので、綴りを誤ったキーを捨てると指摘 0 件のラウンドになる
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct SubmitReviewArgs {
     /// Project key or UUID
     project: String,

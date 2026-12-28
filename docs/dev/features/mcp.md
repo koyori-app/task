@@ -402,7 +402,7 @@ MCP のツールが呼ぶコメント一覧とレビューラウンド一覧は�
 個別の PR を扱うツールは番号の `pr` で指す。規則は[レビュー指摘](/dev/features/review-findings)にある。
 `list_reviewed_pull_requests` は `tenant` と `project` を省略すると束縛された全テナントを横断する。`state` は配列で渡す。テナントとプロジェクトの指定には UUID を使え、名前やキーの解決にはそれぞれ `read:tenant`、`read:project` が要る。
 `list_review_findings` の `state` と `severity` は配列で渡す。
-`submit_review` の `findings` の各要素は `severity`、`title`、`body`、`file`、`line` を持つ。
+`submit_review` の `findings` の各要素は `severity`、`title`、`body`、`file`、`line` を持つ。`submit_review` は知らない引数（最上位と `findings` の要素）を断る。
 `submit_review` は API を呼ぶ前に、`head_sha` が 40 桁か 64 桁の小文字 16 進であること、`title` と `body` が空白だけでないこと、起票の上限と範囲を確かめる。`head_sha` の前後の空白は落として読む。
 `update_review_finding` は API を呼ぶ前に、`note` の上限を確かめる。
 `get_review_summary` は API の集計をそのまま返す。PR の HEAD との照合は、呼び出し側が `latest_head_sha` で行う。
@@ -621,3 +621,4 @@ OAuth で渡せる scope は、ツールが使う `read:tenant`、`read:project`
 | 2026-12-21 | Hermes Agent の新しい URL（`hermesagent.com`）も既定に足し、旧い URL も残す | Hermes Agent は新しい版で `client_id` の URL を移した。旧い URL は、旧い版で済ませたログインを使い続ける時に使われるので、外すとその接続が止まる。新しい文書も、戻り先と認証方式は旧い文書と同じで、今の検証をそのまま通る |
 | 2026-12-22 | `client_name` の見えない字と向きを変える字は、落とさず文書を断る。同意の画面の loopback の注意書きには名前を入れない | 名前はクライアントの自称で、bidi の制御やゼロ幅の字で別の名に見せられる。正直な文書はこれらの字を使わないので、断っても困らない。落とすと、`Hermes` と `Agent` の間のゼロ幅の字が消えて別の名になるように、名乗りを書き換える。注意書きは利用者が読む指示なので、自称の名を混ぜない |
 | 2026-12-22 | `update_task` で親タスクを付け替え・解除できるようにする（TASK-851） | REST API は既に `parent_task_id` と `clear_parent_task_id` に対応している。`KEY-N` の引き方は関係の追加と同じく、`task` のプロジェクトの中で引く |
+| 2026-12-28 | `submit_review` は知らない引数を断る（TASK-942） | `findings` は省けるので、綴りを誤った引数を捨てると指摘 0 件のラウンドが作られ、ゲートを通りうる |
