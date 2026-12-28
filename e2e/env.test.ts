@@ -366,4 +366,24 @@ describe('playwright.config.ts', () => {
     assert.equal(frontend.env.PORT, new URL(frontend.url).port);
     assert.equal(new URL(backend.url).port, String(E2E_API_PORT));
   });
+
+  test('the pg client of the seeds reads no inherited PGSSLMODE / PGOPTIONS', async () => {
+    // Imported after the hooks of the test above, which resolve `./env` for global-setup too.
+    const { DB, e2eClient } = await import('./global-setup.ts');
+    const inherited = { PGSSLMODE: 'require', PGOPTIONS: '-c search_path=elsewhere', PGAPPNAME: 'dev' };
+    const saved = { ...process.env };
+    Object.assign(process.env, inherited);
+    try {
+      const client = e2eClient() as unknown as { connectionParameters: Record<string, unknown> };
+      const params = client.connectionParameters;
+      assert.equal(params.ssl, false);
+      assert.equal(params.options, undefined);
+      assert.equal(params.application_name, undefined);
+      assert.equal(params.host, DB.host);
+      assert.equal(params.database, DB.database);
+      for (const [key, value] of Object.entries(inherited)) assert.equal(process.env[key], value);
+    } finally {
+      process.env = saved;
+    }
+  });
 });

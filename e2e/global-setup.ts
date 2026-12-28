@@ -11,6 +11,21 @@ import { E2E_API_PORT, resolveE2eEndpoints } from './env';
 export const API_URL = `http://localhost:${E2E_API_PORT}`;
 // Parts, not a URL string: pg then reads neither its own URL parsing nor PG* for the target.
 export const DB = resolveE2eEndpoints().database;
+
+/**
+ * A pg client on the e2e DB. pg fills what the config leaves out from PG* (PGSSLMODE, PGOPTIONS,
+ * PGAPPNAME, ...), so hide them while it reads them, as start-backend.sh drops them for fresh and
+ * the backend. Not deleted for good: the runner's webServer still needs PGPASSWORD for env.ts.
+ */
+export function e2eClient(): Client {
+  const inherited = Object.entries(process.env).filter(([key]) => key.startsWith('PG'));
+  for (const [key] of inherited) delete process.env[key];
+  try {
+    return new Client({ ...DB, ssl: false });
+  } finally {
+    for (const [key, value] of inherited) process.env[key] = value;
+  }
+}
 const TEST_USER_ID = '00000000-0000-4000-8000-000000000001';
 export const TEST_USER_PASSWORD_HASH =
   '$argon2id$v=19$m=8192,t=1,p=1$aNpLkTJIWZxc4xa7NVwxmw$DELLN8xZHSjOXOavtdqze+x5XD86fGvZJ4XThahxSFI';
@@ -41,7 +56,7 @@ export async function typeIntoFormField(page: Page, selector: string, value: str
 
 /** Ensure signup is allowed. Migration seeds system_settings with defaults; only flip the flag. */
 export async function ensureRegistrationEnabled() {
-  const db = new Client(DB);
+  const db = e2eClient();
   await db.connect();
 
   try {
@@ -63,7 +78,7 @@ export async function ensureRegistrationEnabled() {
 export async function seedUser() {
   await ensureRegistrationEnabled();
 
-  const db = new Client(DB);
+  const db = e2eClient();
   await db.connect();
 
   try {

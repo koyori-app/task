@@ -1,8 +1,8 @@
 import { fileURLToPath } from 'node:url';
 import { Client, type ClientConfig } from 'pg';
 
-export async function setEmailVerified(email: string, db: string | ClientConfig): Promise<number> {
-  const client = new Client(db);
+export async function setEmailVerified(email: string, db: string | ClientConfig | Client): Promise<number> {
+  const client = db instanceof Client ? db : new Client(db);
   await client.connect();
 
   try {

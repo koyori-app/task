@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test';
 import {
-  DB,
+  e2eClient,
   ensureRegistrationEnabled,
   signInViaUi,
   typeIntoFormField,
@@ -48,7 +48,7 @@ test('user can sign up, verify email, and sign in', async ({ page }, testInfo) =
   await expect(page.getByRole('heading', { name: 'メールアドレスを確認してください' })).toBeVisible();
   await expect(page.getByText(email)).toBeVisible();
 
-  const updatedRows = await setEmailVerified(email, DB);
+  const updatedRows = await setEmailVerified(email, e2eClient());
   expect(updatedRows).toBe(1);
 
   await signInViaUi(page, email, password);
