@@ -215,3 +215,106 @@ describe('ReauthDialog の通信の切れ', () => {
     expect((testid('reauth-method-passkey') as HTMLButtonElement).disabled).toBe(false);
   });
 });
+
+describe('ReauthDialog の bfcache からの復元', () => {
+  function stubOAuth(methods: typeof STALE.methods) {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (req: Request) => {
+        const { pathname } = new URL(req.url, 'http://localhost');
+        if (pathname.endsWith('/v1/auth/reauth')) return jsonResponse({ ...STALE, methods });
+        return new Response(null, { status: 204 });
+      }),
+    );
+  }
+  const WITH_OAUTH = {
+    password: true,
+    passkey: false,
+    oauth: [{ provider: 'github', connection_provider: 'github', instance_url: null }],
+  } as unknown as typeof STALE.methods;
+  const pageshow = (persisted: boolean) =>
+    window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted }));
+  const dialogOpen = () => testid('reauth-dialog').closest('dialog')?.hasAttribute('open');
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    window.sessionStorage.clear();
+  });
+
+  async function leaveByOAuth() {
+    stubOAuth(WITH_OAUTH);
+    const assign = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
+    mount(ReauthDialog, { props: { returnPath: '/settings/security' }, attachTo: document.body });
+    let settled: boolean | undefined;
+    void requireRecentAuth({ kind: 'link', provider: 'google' }).then((v) => (settled = v));
+    await flushPromises();
+    testid('reauth-method-oauth').click();
+    await flushPromises();
+    testid('reauth-oauth-submit').click();
+    await flushPromises();
+    expect(assign).toHaveBeenCalled();
+    expect(window.sessionStorage.getItem('task:reauth-resume')).not.toBeNull();
+    return () => settled;
+  }
+
+  it('連携で移った後に復元されると、取り消して閉じ、印を消す。次の問いではボタンが押せる', async () => {
+    const settled = await leaveByOAuth();
+
+    pageshow(true);
+    await flushPromises();
+
+    expect(settled()).toBe(false);
+    expect(window.sessionStorage.getItem('task:reauth-resume')).toBeNull();
+    expect(dialogOpen()).toBe(false);
+
+    void requireRecentAuth({ kind: 'link', provider: 'google' });
+    await flushPromises();
+    expect((testid('reauth-method-oauth') as HTMLButtonElement).disabled).toBe(false);
+    expect((testid('reauth-method-password') as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('persisted が偽の pageshow では何もしない', async () => {
+    const settled = await leaveByOAuth();
+
+    pageshow(false);
+    await flushPromises();
+
+    expect(settled()).toBeUndefined();
+    expect(window.sessionStorage.getItem('task:reauth-resume')).not.toBeNull();
+  });
+
+  it('遷移を始めていない dialog は、復元されても閉じない', async () => {
+    stubOAuth(WITH_OAUTH);
+    mount(ReauthDialog, { props: { returnPath: '/settings/security' }, attachTo: document.body });
+    let settled: boolean | undefined;
+    void requireRecentAuth({ kind: 'link', provider: 'google' }).then((v) => (settled = v));
+    await flushPromises();
+    testid('reauth-method-password').click();
+    await flushPromises();
+    window.sessionStorage.setItem('task:reauth-resume', '{}');
+
+    pageshow(true);
+    await flushPromises();
+
+    expect(settled).toBeUndefined();
+    expect(window.sessionStorage.getItem('task:reauth-resume')).toBe('{}');
+    expect(dialogOpen()).toBe(true);
+  });
+
+  it('サインインし直しへ移った後に復元されると、取り消して閉じる', async () => {
+    stubOAuth({ password: false, passkey: false, oauth: [] });
+    vi.spyOn(window.location, 'assign').mockImplementation(() => {});
+    mount(ReauthDialog, { props: { returnPath: '/settings/security' }, attachTo: document.body });
+    let settled: boolean | undefined;
+    void requireRecentAuth({ kind: 'set-password' }).then((v) => (settled = v));
+    await flushPromises();
+    testid('reauth-sign-in-again').click();
+    await flushPromises();
+
+    pageshow(true);
+    await flushPromises();
+
+    expect(settled).toBe(false);
+    expect(dialogOpen()).toBe(false);
+  });
+});
