@@ -1,5 +1,7 @@
 import { defineConfig, devices } from '@playwright/test';
-import { STORAGE_STATE } from './global-setup';
+import { API_URL, STORAGE_STATE } from './global-setup';
+
+const APP_URL = 'http://localhost:3000';
 
 const isCI = !!process.env.CI;
 
@@ -14,7 +16,7 @@ const targets = [
 export default defineConfig({
   testDir: './tests',
   use: {
-    baseURL: process.env.BASE_URL ?? 'http://localhost:3000',
+    baseURL: APP_URL,
     trace: isCI ? 'retain-on-failure' : 'on-first-retry',
   },
   reporter: isCI ? [['github'], ['html', { open: 'never' }]] : 'list',
@@ -45,7 +47,7 @@ export default defineConfig({
       // CI: BACKEND_BIN + MIGRATION_BIN skip rebuild; migration runs in start-backend.sh
       command: 'bash scripts/start-backend.sh',
       cwd: '.',
-      url: 'http://localhost:3400/v1/auth/me',
+      url: `${API_URL}/v1/auth/me`,
       // Never reuse: a running backend on 3400 may be connected to the dev DB.
       reuseExistingServer: false,
       timeout: 120_000,
@@ -65,10 +67,13 @@ export default defineConfig({
     {
       command: 'pnpm exec vike build && bun ./dist/server/index.mjs',
       cwd: '../apps/frontend',
-      url: 'http://localhost:3000',
-      reuseExistingServer: !isCI,
+      url: APP_URL,
+      // Never reuse, and pin the API targets over apps/frontend/.env: a dev frontend may proxy to a dev backend.
+      reuseExistingServer: false,
       env: {
-        APP_URL: 'http://localhost:3000',
+        APP_URL,
+        API_BASE: API_URL,
+        VITE_API_BASE: '/api',
       },
     },
   ],

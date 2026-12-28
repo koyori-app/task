@@ -9,6 +9,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 endpoints="$(node "$SCRIPT_DIR/../env.ts")"
 E2E_DATABASE_URL="$(printf '%s\n' "$endpoints" | sed -n 1p)"
 E2E_REDIS_URL="$(printf '%s\n' "$endpoints" | sed -n 2p)"
+: "${E2E_DATABASE_URL:?e2e/env.ts printed no database URL}" "${E2E_REDIS_URL:?e2e/env.ts printed no Redis URL}"
 # Both cases: backend's dotenvy would otherwise add apps/backend/.env's lowercase names, which win.
 export E2E_DATABASE_URL DATABASE_URL="$E2E_DATABASE_URL" database_url="$E2E_DATABASE_URL"
 export E2E_REDIS_URL REDIS_URL="$E2E_REDIS_URL" redis_url="$E2E_REDIS_URL"

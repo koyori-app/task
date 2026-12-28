@@ -7,7 +7,8 @@ import { Client } from 'pg';
 import path from 'node:path';
 import { resolveE2eEndpoints } from './env';
 
-const API_URL = process.env.API_URL ?? 'http://localhost:3400';
+// Fixed: the backend Playwright starts on its e2e DB (playwright.config.ts), never an inherited API_URL.
+export const API_URL = 'http://localhost:3400';
 export const DB_URL = resolveE2eEndpoints().databaseUrl;
 const TEST_USER_ID = '00000000-0000-4000-8000-000000000001';
 export const TEST_USER_PASSWORD_HASH =
