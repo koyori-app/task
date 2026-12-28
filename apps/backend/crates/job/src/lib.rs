@@ -182,8 +182,13 @@ pub fn retry_policy_within(max_retries: usize) -> AttemptLimit<RetryPolicy> {
 ///
 /// 取得は 1 行にする。apalis は実行の枠が 1 つ空くたびに `batch_size` 行を掴み、すぐに
 /// 走らせない行も `Queued` で持つ。孤児回収と世代の後片付けは、その行の回数も増やして戻すので、
-/// まとめて取ると、1 度も走っていない行が上限で打ち切られる。1 行なら、取った行は必ず実行に入る
+/// まとめて取ると、1 度も走っていない行が上限で打ち切られる。1 行なら、取った行はすぐ実行に入る
 /// （試験 `worker_claims_only_rows_it_runs`・`waiting_row_keeps_last_attempt_across_stop`）。
+///
+/// 例外は、取得の確定（行が `Queued` になる COMMIT）からハンドラーの開始までに世代が終わる場合で、
+/// 走っていない 1 行の回数が孤児回収で 1 増える。正常停止の合図がこの間に重なったとき、
+/// プロセスが強制終了されたとき、COMMIT の応答を接続断で受け取れずに世代が終わったときである。
+/// apalis を変えないと塞げないので残す（仕様書 `docs/dev/design/email-verification-flow.md`）。
 ///
 /// apalis は取得のたびにこの `batch_size` を読む。同じ値の 4 倍を、ロックと完了を運ぶ
 /// チャネルの大きさにも使うが、そちらは [`WideEvents`] が切り離す
