@@ -15,7 +15,7 @@ use apalis::prelude::{BoxDynError, Data, TaskSink, WorkerBuilder};
 use apalis_postgres::PostgresStorage;
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
 use sentry::protocol::Event;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -40,6 +40,19 @@ const PANIC_ARG: u32 = 0;
 struct Runs {
     panicking: AtomicUsize,
     normal: AtomicUsize,
+    /// あれば、正常なジョブは許可を 1 つ受け取るまで終わらない（無ければ 2 秒で終わる）
+    gate: Option<Arc<Semaphore>>,
+}
+
+impl Runs {
+    fn gated() -> (Arc<Self>, Arc<Semaphore>) {
+        let gate = Arc::new(Semaphore::new(0));
+        let runs = Self {
+            gate: Some(gate.clone()),
+            ..Self::default()
+        };
+        (Arc::new(runs), gate)
+    }
 }
 
 async fn probe(n: u32, runs: Data<Arc<Runs>>) -> Result<(), BoxDynError> {
@@ -48,17 +61,16 @@ async fn probe(n: u32, runs: Data<Arc<Runs>>) -> Result<(), BoxDynError> {
         panic!("{SECRET} exploded");
     }
     runs.normal.fetch_add(1, Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    match &runs.gate {
+        Some(gate) => gate.acquire().await.expect("gate").forget(),
+        None => tokio::time::sleep(Duration::from_secs(2)).await,
+    }
     Ok(())
 }
 
+/// 本番と同じ設定（`job::storage_config`）で組む
 fn probe_storage(app: &TestApp, queue: &str) -> ProbeStorage {
-    probe_storage_for(app, queue, 4)
-}
-
-/// 本番と同じく、ワーカーの同時実行数から取得の件数を決める
-fn probe_storage_for(app: &TestApp, queue: &str, concurrency: usize) -> ProbeStorage {
-    PostgresStorage::new(&app.pg_pool).with_config(job::storage_config(queue, Some(concurrency)))
+    PostgresStorage::new(&app.pg_pool).with_config(job::storage_config(queue))
 }
 
 /// 本番と同じ層と監督の下でワーカーを起こす
@@ -68,7 +80,7 @@ fn spawn_worker(
     storage: ProbeStorage,
     runs: Arc<Runs>,
 ) -> (watch::Sender<bool>, JoinHandle<()>) {
-    spawn_worker_with(app, queue, storage, runs, 4)
+    spawn_worker_with(app, queue, storage, runs, Some(4))
 }
 
 fn spawn_worker_with(
@@ -76,24 +88,36 @@ fn spawn_worker_with(
     queue: &str,
     storage: ProbeStorage,
     runs: Arc<Runs>,
-    concurrency: usize,
+    concurrency: Option<usize>,
 ) -> (watch::Sender<bool>, JoinHandle<()>) {
     let (tx, rx) = watch::channel(false);
     let state = job_state(app);
     let handle = tokio::spawn(supervise(
         format!("{queue}-worker"),
         move |ctx| {
-            let worker = job::worker::with_job_layers(
-                WorkerBuilder::new(ctx)
-                    .backend(job::worker_backend(&storage, Duration::from_millis(100)))
-                    .concurrency(concurrency)
-                    .data(runs.clone()),
-                QUEUE_LABEL,
-                job::retry_policy(),
-                state.clone(),
-            )
-            .build(probe);
-            Box::pin(async move { worker.run().await })
+            let builder = WorkerBuilder::new(ctx)
+                .backend(job::worker_backend(&storage, Duration::from_millis(100)))
+                .data(runs.clone());
+            let (policy, state) = (job::retry_policy(), state.clone());
+            // `.concurrency` は builder の型を変えるので、枝ごとに組む。
+            // `None` は招待メールのワーカーと同じ、同時実行数に上限の無い形
+            match concurrency {
+                Some(concurrency) => {
+                    let worker = job::worker::with_job_layers(
+                        builder.concurrency(concurrency),
+                        QUEUE_LABEL,
+                        policy,
+                        state,
+                    )
+                    .build(probe);
+                    Box::pin(async move { worker.run().await })
+                }
+                None => {
+                    let worker = job::worker::with_job_layers(builder, QUEUE_LABEL, policy, state)
+                        .build(probe);
+                    Box::pin(async move { worker.run().await })
+                }
+            }
         },
         rx,
     ));
@@ -172,6 +196,38 @@ async fn wait_for_row(db: &DatabaseConnection, id: &str, status: &str, attempts:
             job_row(db, id).await
         );
     }
+}
+
+/// 正常なジョブが `count` 件、実行に入るまで待つ
+async fn wait_for_runs(runs: &Runs, count: usize) {
+    tokio::time::timeout(DEADLINE, async {
+        while runs.normal.load(Ordering::SeqCst) < count {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{count} jobs did not start"));
+}
+
+/// キューの行の (status, attempts) を数える
+async fn count_rows(db: &DatabaseConnection, ids: &[String], status: &str, attempts: i32) -> usize {
+    let mut count = 0;
+    for id in ids {
+        let row = job_row(db, id).await;
+        if row.0 == status && row.1 == attempts {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// 門で止まったジョブが実行中のまま停止の合図を送り、合図が届いてから全部を解放して、終わるのを待つ
+async fn stop_then_release(tx: watch::Sender<bool>, handle: JoinHandle<()>, gate: &Semaphore) {
+    let _ = tx.send(true);
+    // 合図がワーカーに届く前に解放すると、空いた枠で待っていた行を取ってしまう
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    gate.add_permits(1000);
+    stop_worker(tx, handle).await;
 }
 
 async fn stop_worker(tx: watch::Sender<bool>, handle: JoinHandle<()>) {
@@ -307,7 +363,8 @@ fn final_panic_is_reported_once() {
 
 /// ワーカーは、すぐに走らせる行だけを掴む。掴まれたまま待つ行は、プロセスが落ちるたびに
 /// 孤児回収で回数が増え、1 度も走らないまま上限で打ち切られる。
-/// 同時実行数（4）を越える 6 件を積み、4 件が走っている間、残りが Pending のままであることを見る
+/// 同時実行数（5）を越える 7 件を積み、5 件が走っている間、残り 2 件が Pending で回数 0 のままで
+/// あることを見る（取得が 2 行なら、6 件目が掴まれて Pending は 1 件になる）
 #[tokio::test]
 async fn worker_claims_only_rows_it_runs() {
     let _watchdog = crate::common::watchdog("走らせる行だけを掴むこと", WATCHDOG);
@@ -316,26 +373,18 @@ async fn worker_claims_only_rows_it_runs() {
     let queue = format!("job_claim_{}", Uuid::new_v4().simple());
     let mut storage = probe_storage(&app, &queue);
     let mut ids = Vec::new();
-    for _ in 0..6 {
+    for _ in 0..7 {
         ids.push(push(db, &mut storage, &queue, 1).await);
     }
     let runs = Arc::new(Runs::default());
-    let (tx, handle) = spawn_worker(&app, &queue, storage, runs.clone());
+    let (tx, handle) = spawn_worker_with(&app, &queue, storage, runs.clone(), Some(5));
 
-    tokio::time::timeout(DEADLINE, async {
-        while runs.normal.load(Ordering::SeqCst) < 4 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("4 jobs did not start");
-    let mut pending = 0;
-    for id in &ids {
-        if job_row(db, id).await.0 == "Pending" {
-            pending += 1;
-        }
-    }
-    assert_eq!(pending, 2, "枠の外の行は掴まれない");
+    wait_for_runs(&runs, 5).await;
+    assert_eq!(
+        count_rows(db, &ids, "Pending", 0).await,
+        2,
+        "枠の外の行は掴まれない"
+    );
 
     // 対照: 掴まなかった行も、枠が空けば走る
     for id in &ids {
@@ -345,8 +394,8 @@ async fn worker_claims_only_rows_it_runs() {
 }
 
 /// 実行中のジョブが 5 件以上あるときに停止しても、ワーカーは完了を書き込んで終わる。
-/// apalis は `batch_size * 4` 件のチャネルで完了を運び、停止中は実行中のジョブが終わるまで
-/// チャネルを空にしないので、同時実行数がチャネルより大きいと完了の送信で止まったままになる
+/// apalis は既定で `batch_size * 4` 件のチャネルで完了を運び、停止中は実行中のジョブが終わるまで
+/// チャネルを空にしないので、実行中の件数がチャネルより大きいと完了の送信で止まったままになる
 #[tokio::test]
 async fn worker_stops_with_more_running_jobs_than_claim_size() {
     const CONCURRENCY: usize = 8;
@@ -354,26 +403,133 @@ async fn worker_stops_with_more_running_jobs_than_claim_size() {
     let app = TestApp::new().await;
     let db = &app.state.db;
     let queue = format!("job_stop_{}", Uuid::new_v4().simple());
-    let mut storage = probe_storage_for(&app, &queue, CONCURRENCY);
+    let mut storage = probe_storage(&app, &queue);
     let mut ids = Vec::new();
     for _ in 0..CONCURRENCY {
         ids.push(push(db, &mut storage, &queue, 1).await);
     }
     let runs = Arc::new(Runs::default());
-    let (tx, handle) = spawn_worker_with(&app, &queue, storage, runs.clone(), CONCURRENCY);
+    let (tx, handle) = spawn_worker_with(&app, &queue, storage, runs.clone(), Some(CONCURRENCY));
 
-    tokio::time::timeout(DEADLINE, async {
-        while runs.normal.load(Ordering::SeqCst) < CONCURRENCY {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("jobs did not start");
+    wait_for_runs(&runs, CONCURRENCY).await;
     // 全件が実行中（2 秒の待ち）の間に止める
     stop_worker(tx, handle).await;
     for id in &ids {
         assert_eq!(job_row(db, id).await.0, "Done");
     }
+}
+
+/// 枠が埋まっていて待っている行があっても、停止したワーカーは終わり、待っていた行には触らない。
+/// 同時実行数 10 で 12 件が実行に入り、13 件目が待っている間に止める。取得が 3 行（チャネル 12 件）
+/// だと、13 件目が掴まれ、12 件の完了とロックがチャネルに入り切らずにワーカーが終わらない
+#[tokio::test]
+async fn worker_stops_while_rows_wait_behind_full_slots() {
+    const CONCURRENCY: usize = 10;
+    let _watchdog = crate::common::watchdog("待っている行があるときの停止", WATCHDOG);
+    let app = TestApp::new().await;
+    let db = &app.state.db;
+    let queue = format!("job_stop_waiting_{}", Uuid::new_v4().simple());
+    let mut storage = probe_storage(&app, &queue);
+    let mut ids = Vec::new();
+    for _ in 0..CONCURRENCY {
+        ids.push(push(db, &mut storage, &queue, 1).await);
+    }
+    let (runs, gate) = Runs::gated();
+    let (tx, handle) = spawn_worker_with(
+        &app,
+        &queue,
+        storage.clone(),
+        runs.clone(),
+        Some(CONCURRENCY),
+    );
+    wait_for_runs(&runs, CONCURRENCY).await;
+    for _ in 0..3 {
+        ids.push(push(db, &mut storage, &queue, 1).await);
+    }
+    // 2 件を終わらせると、空いた枠に 2 件が入り、13 件目だけが待つ
+    gate.add_permits(2);
+    wait_for_runs(&runs, CONCURRENCY + 2).await;
+
+    stop_then_release(tx, handle, &gate).await;
+    assert_eq!(count_rows(db, &ids, "Done", 1).await, CONCURRENCY + 2);
+    assert_eq!(
+        count_rows(db, &ids, "Pending", 0).await,
+        1,
+        "待っていた行は掴まれず、回数も増えない"
+    );
+}
+
+/// 実行に入っていない行の回数は、停止をまたいでも増えない。残りの試行が 1 回の行が 6 件あり、
+/// 同時実行数 5 のワーカーが 5 件を走らせている間に止める。待っていた 1 件は、作り直した
+/// ワーカーで最後の試行として走る。取得が 2 行だと、掴まれて待っていた行が停止で回数を使い切り、
+/// 1 度も走らないまま `job attempts exhausted` で Failed になる
+#[tokio::test]
+async fn waiting_row_keeps_last_attempt_across_stop() {
+    const CONCURRENCY: usize = 5;
+    let _watchdog = crate::common::watchdog("待っていた行の回数が停止で増えないこと", WATCHDOG);
+    let app = TestApp::new().await;
+    let db = &app.state.db;
+    let queue = format!("job_last_attempt_{}", Uuid::new_v4().simple());
+    let mut storage = probe_storage(&app, &queue);
+    let mut ids = Vec::new();
+    for _ in 0..CONCURRENCY + 1 {
+        ids.push(push(db, &mut storage, &queue, 1).await);
+    }
+    let max = i32::try_from(job::DEFAULT_MAX_ATTEMPTS).expect("max attempts");
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "UPDATE apalis.jobs SET attempts = $2 WHERE job_type = $1",
+        [queue.clone().into(), (max - 1).into()],
+    ))
+    .await
+    .expect("leave one attempt");
+    let (runs, gate) = Runs::gated();
+    let (tx, handle) = spawn_worker_with(
+        &app,
+        &queue,
+        storage.clone(),
+        runs.clone(),
+        Some(CONCURRENCY),
+    );
+    wait_for_runs(&runs, CONCURRENCY).await;
+
+    stop_then_release(tx, handle, &gate).await;
+    assert_eq!(count_rows(db, &ids, "Done", max).await, CONCURRENCY);
+    assert_eq!(
+        count_rows(db, &ids, "Pending", max - 1).await,
+        1,
+        "待っていた行の回数は増えない"
+    );
+
+    // 作り直したワーカーが、待っていた行を最後の試行として走らせる
+    let (tx, handle) = spawn_worker_with(&app, &queue, storage, runs.clone(), Some(CONCURRENCY));
+    for id in &ids {
+        wait_for_row(db, id, "Done", max).await;
+    }
+    assert_eq!(runs.normal.load(Ordering::SeqCst), CONCURRENCY + 1);
+    stop_worker(tx, handle).await;
+}
+
+/// 同時実行数に上限の無いワーカー（招待メールと同じ形）は、実行中のジョブが apalis の既定の
+/// チャネル（40 件）を越えていても、停止で終わる
+#[tokio::test]
+async fn unbounded_worker_stops_with_many_running_jobs() {
+    const JOBS: usize = 45;
+    let _watchdog = crate::common::watchdog("上限の無いワーカーの停止", WATCHDOG);
+    let app = TestApp::new().await;
+    let db = &app.state.db;
+    let queue = format!("job_unbounded_{}", Uuid::new_v4().simple());
+    let mut storage = probe_storage(&app, &queue);
+    let mut ids = Vec::new();
+    for _ in 0..JOBS {
+        ids.push(push(db, &mut storage, &queue, 1).await);
+    }
+    let (runs, gate) = Runs::gated();
+    let (tx, handle) = spawn_worker_with(&app, &queue, storage, runs.clone(), None);
+    wait_for_runs(&runs, JOBS).await;
+
+    stop_then_release(tx, handle, &gate).await;
+    assert_eq!(count_rows(db, &ids, "Done", 1).await, JOBS);
 }
 
 /// プロセスの強制終了などで回数を使い切った Pending の行は、ハンドラーを呼ばずに Failed で終える。

@@ -48,7 +48,7 @@ pub fn build_storage(
     pool: &PgPool,
     _settings: &Settings,
 ) -> PostgresStorage<TenantInvitationEmailJob> {
-    PostgresStorage::new(pool).with_config(crate::storage_config(QUEUE_NAME, None))
+    PostgresStorage::new(pool).with_config(crate::storage_config(QUEUE_NAME))
 }
 
 /// ワーカーが使う backend。INSERT の通知（LISTEN）と、取りこぼしを拾う定期の poll を併用する。

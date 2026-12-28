@@ -18,10 +18,14 @@ pub mod webhook_delivery;
 pub mod worker;
 
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use apalis::layers::retry::{Policy, RetryPolicy};
-use apalis::prelude::{BackendExt, BackoffConfig, PollWith, Strategy, Task, TaskBuilder};
+use apalis::prelude::{
+    Backend, BackendExt, BackoffConfig, PollWith, Strategy, Task, TaskBuilder, WorkerContext,
+};
+use apalis_core::backend::{BackendConfig, WireFormatBackend};
 use apalis_postgres::{Config, PgPool, PostgresStorage, Pubsub};
 
 use common::settings::Settings;
@@ -176,32 +180,99 @@ pub fn retry_policy_within(max_retries: usize) -> AttemptLimit<RetryPolicy> {
 
 /// 7 本のキューに共通の storage の設定。
 ///
-/// 取得は小さくする。apalis は実行の枠が 1 つ空くたびに `batch_size` 行を掴み、すぐに
+/// 取得は 1 行にする。apalis は実行の枠が 1 つ空くたびに `batch_size` 行を掴み、すぐに
 /// 走らせない行も `Queued` で持つ。孤児回収と世代の後片付けは、その行の回数も増やして戻すので、
-/// 落ち続けるジョブと同じ取得に入った行が、1 度も走らないまま上限で打ち切られる。
+/// まとめて取ると、1 度も走っていない行が上限で打ち切られる。1 行なら、取った行は必ず実行に入る
+/// （試験 `worker_claims_only_rows_it_runs`・`waiting_row_keeps_last_attempt_across_stop`）。
 ///
-/// 1 行に固定はしない。apalis は同じ `batch_size` の 4 倍を、ロックと完了を運ぶチャネルの
-/// 大きさにも使い、停止中は実行中のジョブが終わるまでチャネルを空にしない。チャネルが
-/// 実行中の件数より小さいと、完了の送信が待ったままになり、ワーカーが終わらない。
-/// そこで [`claim_size`] で `concurrency`（ワーカーの同時実行数）から決める。
+/// apalis は取得のたびにこの `batch_size` を読む。同じ値の 4 倍を、ロックと完了を運ぶ
+/// チャネルの大きさにも使うが、そちらは [`WideEvents`] が切り離す
+pub fn storage_config(queue: &str) -> Config {
+    Config::default().queue(queue).batch_size(CLAIM_SIZE)
+}
+
+/// 1 回の取得で掴む行の数
+const CLAIM_SIZE: usize = 1;
+
+/// チャネルのバッファを決めるために、`middleware` の間だけ設定に入れる値。
+/// apalis はこの 4 倍をバッファにする。futures-channel の上限（`usize::MAX >> 2`）より小さい。
+/// 同時実行数に上限の無いワーカーがあるので、実行中の件数が届かない大きさにする
+/// （バッファの分のメモリーは先に取られない）
+const EVENT_CHANNEL_BATCH: usize = usize::MAX >> 5;
+
+/// 取得の件数（設定の `batch_size`）と、ロックと完了を運ぶチャネルの大きさを分ける包み。
 ///
-/// `None` は同時実行数に上限の無いワーカーで、取った行をすぐ全部走らせるので、既定のままにする
-pub fn storage_config(queue: &str, concurrency: Option<usize>) -> Config {
-    let config = Config::default().queue(queue);
-    match concurrency {
-        Some(concurrency) => config.batch_size(claim_size(concurrency)),
-        None => config,
+/// apalis はチャネルを `batch_size * 4` 件で作り、停止中は実行中のジョブが終わるまで
+/// チャネルを空にしない。チャネルが実行中の件数より小さいと、完了の送信が待ったままになり、
+/// ワーカーが終わらない。頼っている apalis の性質は 2 つで、版を上げて変われば次の試験が落ちる。
+/// - チャネルの大きさは `middleware` を呼んだ時点の設定で決まる
+///   （`worker_stops_while_rows_wait_behind_full_slots`・`unbounded_worker_stops_with_many_running_jobs`）
+/// - 取得の件数は取得のたびに設定から読む（`worker_claims_only_rows_it_runs`）
+pub struct WideEvents<Args>(PostgresStorage<Args>);
+
+impl<Args> Backend for WideEvents<Args> {
+    type Task = <PostgresStorage<Args> as Backend>::Task;
+    type Error = <PostgresStorage<Args> as Backend>::Error;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut Context<'_>,
+        worker: &WorkerContext,
+    ) -> Poll<Result<(), Self::Error>> {
+        self.0.poll_ready(cx, worker)
+    }
+
+    fn poll_next(
+        &mut self,
+        cx: &mut Context<'_>,
+        worker: &WorkerContext,
+    ) -> Poll<Option<Result<Self::Task, Self::Error>>> {
+        self.0.poll_next(cx, worker)
+    }
+
+    fn poll_close(
+        &mut self,
+        cx: &mut Context<'_>,
+        worker: &WorkerContext,
+    ) -> Poll<Result<(), Self::Error>> {
+        self.0.poll_close(cx, worker)
     }
 }
 
-/// チャネル（4 倍）に、実行中の全件の完了と、積んだ直後のロック 1 件が入る最小の取得の件数。
-/// 同時実行数が 3 以下なら 1 行で、4 以上では `concurrency / 4` 行までが掴まれたまま待つ
-fn claim_size(concurrency: usize) -> usize {
-    concurrency / 4 + 1
+impl<Args> WireFormatBackend for WideEvents<Args> {
+    type Codec = <PostgresStorage<Args> as WireFormatBackend>::Codec;
+    type Compact = <PostgresStorage<Args> as WireFormatBackend>::Compact;
+
+    fn codec(&self) -> &Self::Codec {
+        self.0.codec()
+    }
+}
+
+impl<Args> BackendConfig for WideEvents<Args> {
+    type Args = Args;
+    type Id = <PostgresStorage<Args> as BackendConfig>::Id;
+    type Kind = <PostgresStorage<Args> as BackendConfig>::Kind;
+    type Config = Config;
+    type Layer = <PostgresStorage<Args> as BackendConfig>::Layer;
+
+    fn config(&self) -> &Self::Config {
+        self.0.config()
+    }
+
+    fn middleware(&mut self, worker: &mut WorkerContext) -> Self::Layer {
+        let claim = self.0.config().clone();
+        let wide = claim.clone().batch_size(EVENT_CHANNEL_BATCH);
+        // with_config は値を取る。clone は受信側を持たないので、置き場としてだけ使う
+        let placeholder = self.0.clone();
+        let mut storage = std::mem::replace(&mut self.0, placeholder).with_config(wide);
+        let layer = storage.middleware(worker);
+        self.0 = storage.with_config(claim);
+        layer
+    }
 }
 
 /// ワーカーの backend の型。storage に、INSERT の通知と定期の poll を束ねた戦略を足したもの。
-pub type WorkerBackend<Args> = PollWith<PostgresStorage<Args>, Strategy>;
+pub type WorkerBackend<Args> = PollWith<WideEvents<Args>, Strategy>;
 
 /// ワーカーが使う backend を組む。INSERT の通知（LISTEN）で即座に起き、通知を取りこぼしても
 /// `poll_interval` を基準に（空振りが続けば伸ばしながら）poll で拾う。
@@ -216,7 +287,7 @@ pub fn worker_backend<Args>(
             storage.config().queue.to_string(),
         ))
         .interval_with_backoff(poll_interval, BackoffConfig::default());
-    storage.clone().poll_with_strategy(strategy)
+    WideEvents(storage.clone()).poll_with_strategy(strategy)
 }
 
 pub async fn setup_verification_email_storage(
@@ -272,18 +343,9 @@ pub async fn setup_tenant_invitation_email_storage(
 mod tests {
     use super::*;
 
-    /// チャネル（取得の件数の 4 倍）は、実行中の全件の完了とロック 1 件より小さくならない
     #[test]
-    fn claim_size_keeps_channel_above_running_jobs() {
-        assert_eq!([1, 3, 4, 8].map(claim_size), [1, 1, 2, 3]);
-        for concurrency in 1..=64 {
-            assert!(claim_size(concurrency) * 4 > concurrency);
-        }
-        assert_eq!(storage_config("q", Some(1)).batch_size, 1);
-        assert_eq!(
-            storage_config("q", None).batch_size,
-            Config::default().batch_size
-        );
+    fn storage_config_claims_one_row() {
+        assert_eq!(storage_config("q").batch_size, 1);
     }
 
     #[test]
