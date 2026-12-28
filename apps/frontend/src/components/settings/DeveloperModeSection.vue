@@ -3,13 +3,11 @@
  * 開発者モードの切り替え。環境設定（localStorage）と違い、アカウントに保存して端末をまたいで引き継ぐ。
  * 表示はサーバーの値に従い、保存の応答で me のクエリと authStore を更新してから変わる（楽観更新しない）
  */
-import { useQueryClient } from '@tanstack/vue-query';
-import { computed, ref } from 'vue';
+import { computed } from 'vue';
 
 import SettingToggleList from '@/components/settings/SettingToggleList.vue';
-import { meQueryOptions, useMeQuery, useUpdateProfileMutation } from '@/lib/api-vue-query';
+import { useProfileToggle } from '@/composables/useProfileToggle';
 import type { SettingTable } from '@/lib/local-settings';
-import { useAuthStore } from '@/stores/auth';
 
 const TABLE = {
   developerMode: {
@@ -20,29 +18,12 @@ const TABLE = {
   },
 } satisfies SettingTable;
 
-const queryClient = useQueryClient();
-const authStore = useAuthStore();
-const me = useMeQuery();
-const updateProfile = useUpdateProfileMutation();
-const saving = ref(false);
-const error = ref(false);
+const { me, ready, error, save } = useProfileToggle();
 
 const values = computed(() => ({ developerMode: me.data.value?.developer_mode ?? false }));
-const ready = computed(() => me.data.value !== undefined && !saving.value);
 
-async function change(_key: string, value: boolean | string) {
-  if (saving.value) return;
-  saving.value = true;
-  error.value = false;
-  try {
-    const updated = await updateProfile.mutateAsync({ body: { developer_mode: value === true } });
-    queryClient.setQueryData(meQueryOptions().queryKey, updated);
-    authStore.setUser(updated);
-  } catch {
-    error.value = true;
-  } finally {
-    saving.value = false;
-  }
+function change(_key: string, value: boolean | string) {
+  void save('developer_mode', value === true);
 }
 </script>
 
