@@ -218,7 +218,8 @@ struct TaskArgs {
     tenant: Option<String>,
 }
 
-#[derive(Deserialize, JsonSchema)]
+// Deserialize は下で手書きする。flatten した側は知らないキーを黙って読み飛ばすため
+#[derive(JsonSchema)]
 struct CreateTaskArgs {
     /// Project key or UUID
     project: String,
@@ -230,8 +231,36 @@ struct CreateTaskArgs {
     tenant: Option<String>,
 }
 
+impl<'de> Deserialize<'de> for CreateTaskArgs {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Head {
+            project: String,
+            #[serde(default, deserialize_with = "blank_as_none")]
+            tenant: Option<String>,
+        }
+        use serde::de::Error as _;
+        let mut map = serde_json::Map::<String, Value>::deserialize(deserializer)?;
+        let head = Head::deserialize(Value::Object(map.clone())).map_err(D::Error::custom)?;
+        map.remove("project");
+        map.remove("tenant");
+        // 残りは NewTaskArgs の deny_unknown_fields で検める
+        let task = NewTaskArgs::deserialize(Value::Object(map)).map_err(D::Error::custom)?;
+        Ok(Self {
+            project: head.project,
+            task,
+            tenant: head.tenant,
+        })
+    }
+}
+
 // 作るタスク 1 件の項目（`create_task` と `bulk_create_tasks` の要素）。
+// members_only の綴り違いを捨てると公開で作られるので、知らないキーは断る
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct NewTaskArgs {
     /// Task title
     title: String,
@@ -563,6 +592,8 @@ async fn assignee_to_remove(
 }
 
 #[derive(Deserialize, JsonSchema)]
+// members_only の綴り違いを捨てると公開のコメントになるので、知らないキーは断る
+#[serde(deny_unknown_fields)]
 struct AddTaskCommentArgs {
     /// Task ref (KEY-N or UUID)
     task: String,
@@ -1345,6 +1376,31 @@ mod tests {
         }
         assert!(!properties.contains_key("task"), "{schema}");
         assert_eq!(schema["required"], json!(["project", "title"]));
+    }
+
+    /// members_only の綴り違いを捨てて公開で作らないよう、作成系は知らないキーを断る
+    #[test]
+    fn create_arguments_reject_unknown_keys() {
+        let err = serde_json::from_value::<CreateTaskArgs>(
+            json!({ "project": "K", "title": "x", "membersOnly": true }),
+        )
+        .err()
+        .expect("create_task");
+        assert!(err.to_string().contains("membersOnly"), "{err}");
+
+        let err = serde_json::from_value::<Vec<NewTaskArgs>>(
+            json!([{ "title": "a" }, { "title": "b", "member_only": true }]),
+        )
+        .err()
+        .expect("bulk_create_tasks");
+        assert!(err.to_string().contains("member_only"), "{err}");
+
+        let err = serde_json::from_value::<AddTaskCommentArgs>(
+            json!({ "task": "KEY-1", "body": "x", "membersOnly": true }),
+        )
+        .err()
+        .expect("add_task_comment");
+        assert!(err.to_string().contains("membersOnly"), "{err}");
     }
 
     /// `_id` の付いた旧名も受け続ける
