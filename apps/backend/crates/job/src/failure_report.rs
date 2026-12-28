@@ -3,6 +3,7 @@
 //! `.enable_tracing()` の `task.failed` は試行のたびに ERROR で出るうえ、エラー文に SMTP の
 //! 応答などジョブの宛先が混ざるので Sentry へ送らない（`backend::observability`）。
 //! 代わりにこのレイヤーが、ジョブが Killed になる試行の失敗を 1 件だけ送る。
+//! ジョブの panic も、`worker::CatchJobPanicLayer` が `Err` に変えるのでここへ届く。
 //!
 //! `.retry()` の外側には置けない。リトライを内側で回すので、外側には最後の結果しか戻らず、
 //! 途中の試行を見分けられない。リトライの方針は `job::retry_policy`（`max_attempts` で打ち切る）で、

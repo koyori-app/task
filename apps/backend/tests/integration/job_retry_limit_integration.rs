@@ -172,15 +172,27 @@ fn retries_follow_the_task_max_attempts() {
     assert_stopped_at(&outcome, 3);
 }
 
-/// 本番のワーカーの組み立て（`server.rs`）が、再試行を `max_attempts` で打ち切る方針で組まれていること。
-/// 生の `RetryPolicy::retries(n)` に戻すと、n + 1 回まで上限を越えて走る。ワーカーは起動時に
-/// 組むのでこの試験からは動かせず、組み立ての文面で縛る。
+/// 本番のワーカーの組み立て（`server.rs`）が、7 本とも共通の層（`job::worker::with_job_layers`）と、
+/// 再試行を `max_attempts` で打ち切る方針で組まれていること。層を手で組むと、panic を受け止める層や
+/// 失敗の報告を付け忘れる。生の `RetryPolicy::retries(n)` に戻すと、n + 1 回まで上限を越えて走る。
+/// ワーカーは起動時に組むのでこの試験からは動かせず、組み立ての文面で縛る。
 #[test]
 fn production_workers_use_the_attempt_limit() {
     let server = include_str!("../../src/server.rs");
-    let retries = server.matches(".retry(").count();
-    let limited = server.matches(".retry(job::retry_policy").count();
-    assert_eq!(retries, 7, "ワーカーの数");
-    assert_eq!(limited, retries, "上限で打ち切らない再試行が在る");
-    assert!(!server.contains("RetryPolicy::retries"));
+    let count = |needle: &str| server.matches(needle).count();
+    assert_eq!(count("job::worker::with_job_layers("), 7, "ワーカーの数");
+    assert_eq!(
+        count("WorkerBuilder::new("),
+        7,
+        "共通の層を通らないワーカー"
+    );
+    assert_eq!(count("job::retry_policy"), 7, "上限で打ち切る方針");
+    for by_hand in [
+        ".retry(",
+        "JobFailureReportLayer",
+        ".enable_tracing()",
+        "RetryPolicy::retries",
+    ] {
+        assert_eq!(count(by_hand), 0, "層を手で組んでいる: {by_hand}");
+    }
 }

@@ -15,6 +15,7 @@ pub mod supervise;
 pub mod tenant_invitation_email;
 pub mod verification_email;
 pub mod webhook_delivery;
+pub mod worker;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -167,7 +168,8 @@ pub fn retry_policy() -> AttemptLimit<RetryPolicy> {
 }
 
 /// [`retry_policy`] のうち、1 回の取得で再試行する回数を `max_retries` 以下に絞ったもの。
-/// 使い切っていなければ、行は取り直されて続きが走る（それでも `max_attempts` は越えない）。
+/// 使い切っていなければ、行は取り直されて続きが走る（それでも `max_attempts` は越えない。
+/// プロセスの強制終了で取り直された行は、[`worker::CatchJobPanic`] が実行の前に打ち切る）。
 pub fn retry_policy_within(max_retries: usize) -> AttemptLimit<RetryPolicy> {
     AttemptLimit(RetryPolicy::retries(max_retries))
 }

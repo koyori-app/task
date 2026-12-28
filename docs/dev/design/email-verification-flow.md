@@ -148,6 +148,18 @@ shutdown の前に世代が終わったら、Ok・Err・panic を問わず待っ
 
 世代は `run_until` ではなく ctx の `stop()` で止める。`run_until` は起動前に signal が来ると停止が捨てられ、ワーカーが止まらなくなる。
 
+### ジョブの panic
+
+ジョブの panic は世代を落とさない。7 本のワーカーは `job::worker::with_job_layers` で同じ層を組み、いちばん内側の層（`CatchJobPanicLayer`）が panic をその試行の失敗に変える。失敗は通常の `Err` と同じ道を通るので、再試行は `max_attempts`（5 回）で止まり、行は Failed で残る。最終的な失敗は Sentry へ 1 件だけ届く。同じワーカーで動いていたほかのジョブは最後まで走る。
+
+`last_result` と Sentry の報告には、panic の文言ではなく固定の文（`job panicked`）を残す。panic の文言には宛先などが混ざりうる。
+
+apalis の状態を書く層はこの層より内側にあり、panic では通らない。そのため、この層が状態を Failed に書く。書かなければ行は Running のまま残り、掃除の対象にならず、再起動のたびに走り直す。
+
+プロセスの強制終了で世代が落ちた場合は、孤児回収が `attempts` を 1 増やして Pending に戻す。`apalis.get_jobs` は Pending の行の回数を見ないので、取り出した時点で `attempts` が `max_attempts` に達している行は、同じ層がハンドラーを呼ばずに Failed で終える（`last_result` は `job attempts exhausted`）。
+
+定期の掃き出し（通知メール・Webhook の配信・期限の通知・書き戻しの拾い直し・各種の掃除）は監督ループの外で動く。1 周の処理が panic したら `job::supervise::catch_tick` が受け止めて ERROR を出し、次の周へ進む。
+
 ### 保証
 
 再試行はされるが exactly-once ではない。ACK の前に世代が終わったジョブは孤児回収の後に再実行されるので、メールが重複して届くことがある。メール以外のジョブ（GitHub 連携・レビュー要約など）も同じである。
@@ -170,3 +182,4 @@ shutdown の前に世代が終わったら、Ok・Err・panic を問わず待っ
 |---|---|---|
 | 2026-05-24 | 自前の Outbox をやめて Apalis のキューに移す | 記録なし |
 | 2026-10-24 | 全キューのワーカーを `job::supervise` の監督ループの下で動かし、世代別 ID で作り直す | DB の IO 停滞で 7 本すべてが終了し、ジョブが 19 時間滞留した |
+| 2026-12-28 | ジョブの panic を層で受け止めて試行の失敗にし、取り出した時点で `max_attempts` に達している行は実行せずに Failed で終える。定期の掃き出しも 1 周ごとに panic を受け止める（TASK-945） | panic がワーカーの世代ごと落とし、行は孤児回収のたびに回数を見ずに走り直した。同じワーカーのほかのジョブも毎回途中で切れた |
