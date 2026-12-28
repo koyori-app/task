@@ -582,17 +582,31 @@ struct AddTaskCommentArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
-struct SetVisibilityArgs {
+// comment_id を付けた呼び出しを捨てて読むと、コメントのつもりの切り替えがタスク本体に当たる
+#[serde(deny_unknown_fields)]
+struct SetTaskVisibilityArgs {
     /// Task ref (KEY-N or UUID)
     task: String,
     /// Project key or UUID. Required when `task` is a UUID; ignored when `task` is KEY-N
     #[serde(default, deserialize_with = "blank_as_none")]
     project: Option<String>,
-    /// Comment UUID. Changes that comment instead of the task. An empty string is refused
-    // 空文字を省略と読むと、コメントのつもりの切り替えがタスク本体に当たる
-    #[serde(default)]
-    comment_id: Option<String>,
-    /// true shows it to members only; false lifts that
+    /// true shows the task to members only; false lifts that
+    members_only: bool,
+    /// Tenant name or UUID. Only needed when the token is bound to more than one tenant
+    #[serde(default, deserialize_with = "blank_as_none")]
+    tenant: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SetCommentVisibilityArgs {
+    /// Task ref (KEY-N or UUID) of the task the comment belongs to
+    task: String,
+    /// Project key or UUID. Required when `task` is a UUID; ignored when `task` is KEY-N
+    #[serde(default, deserialize_with = "blank_as_none")]
+    project: Option<String>,
+    /// Comment UUID
+    comment_id: String,
+    /// true shows the comment to members only; false lifts that
     members_only: bool,
     /// Tenant name or UUID. Only needed when the token is bound to more than one tenant
     #[serde(default, deserialize_with = "blank_as_none")]
@@ -690,6 +704,19 @@ async fn resolve_status(
     }
     let statuses = resolve::list_statuses(api, tenant_id, project_id).await?;
     parse_uuid("status", &resolve::pick_status(&statuses, name)?).map(Some)
+}
+
+async fn put_visibility(
+    api: &InnerApi,
+    target: &[&str],
+    members_only: bool,
+) -> Result<Value, ToolFailure> {
+    let body = to_body(&Visibility { members_only })?;
+    api.put(target, &body).await.map_err(|failure| {
+        failure.explain_forbidden(|| {
+            "only the creator of the task (the author of the comment) or a project admin can change it, and the token needs write:task".into()
+        })
+    })
 }
 
 impl TaskMcp {
@@ -968,12 +995,11 @@ impl TaskMcp {
         api.post(&path.segments(&["comments"]), &body).await
     }
 
-    async fn run_set_visibility(
+    async fn run_set_task_visibility(
         &self,
         parts: &Parts,
-        args: SetVisibilityArgs,
+        args: SetTaskVisibilityArgs,
     ) -> Result<Value, ToolFailure> {
-        let comment_id = parse_optional_uuid("comment_id", args.comment_id.as_deref())?;
         let api = self.inner(parts)?;
         let path = TaskPath::resolve(
             &api,
@@ -982,19 +1008,29 @@ impl TaskMcp {
             args.project.as_deref(),
         )
         .await?;
-        let comment_id = comment_id.map(|id| id.to_string());
-        let target = match comment_id.as_deref() {
-            Some(id) => path.segments(&["comments", id, "visibility"]),
-            None => path.segments(&["visibility"]),
-        };
-        let body = to_body(&Visibility {
-            members_only: args.members_only,
-        })?;
-        api.put(&target, &body).await.map_err(|failure| {
-            failure.explain_forbidden(|| {
-                "only the creator of the task (the author of the comment) or a project admin can change it, and the token needs write:task".into()
-            })
-        })
+        put_visibility(&api, &path.segments(&["visibility"]), args.members_only).await
+    }
+
+    async fn run_set_comment_visibility(
+        &self,
+        parts: &Parts,
+        args: SetCommentVisibilityArgs,
+    ) -> Result<Value, ToolFailure> {
+        let comment_id = parse_uuid("comment_id", &args.comment_id)?.to_string();
+        let api = self.inner(parts)?;
+        let path = TaskPath::resolve(
+            &api,
+            args.tenant.as_deref(),
+            &args.task,
+            args.project.as_deref(),
+        )
+        .await?;
+        put_visibility(
+            &api,
+            &path.segments(&["comments", &comment_id, "visibility"]),
+            args.members_only,
+        )
+        .await
     }
 
     async fn run_link_pull_request(
@@ -1164,14 +1200,25 @@ impl TaskMcp {
     }
 
     #[tool(
-        description = "Show a task or one of its comments to members only, or lift that. Pass comment_id to change a comment. In a public project a task or comment that is not members-only can be read without signing in, but a comment stays hidden while its task or, for a reply, its parent comment is members-only.Only the creator of the task (the author of the comment) or a project admin can change it. Needs the write:task scope."
+        description = "Show a task to members only, or lift that. To change a comment, use set_comment_visibility. In a public project a task that is not members-only can be read without signing in. Only the creator of the task or a project admin can change it. Needs the write:task scope."
     )]
-    async fn set_visibility(
+    async fn set_task_visibility(
         &self,
-        Parameters(args): Parameters<SetVisibilityArgs>,
+        Parameters(args): Parameters<SetTaskVisibilityArgs>,
         Extension(parts): Extension<Parts>,
     ) -> Result<CallToolResult, ErrorData> {
-        finish(self.run_set_visibility(&parts, args).await)
+        finish(self.run_set_task_visibility(&parts, args).await)
+    }
+
+    #[tool(
+        description = "Show a comment on a task to members only, or lift that. To change the task itself, use set_task_visibility. In a public project a comment that is not members-only can be read without signing in, but it stays hidden while its task or, for a reply, its parent comment is members-only. Only the author of the comment or a project admin can change it. Needs the write:task scope."
+    )]
+    async fn set_comment_visibility(
+        &self,
+        Parameters(args): Parameters<SetCommentVisibilityArgs>,
+        Extension(parts): Extension<Parts>,
+    ) -> Result<CallToolResult, ErrorData> {
+        finish(self.run_set_comment_visibility(&parts, args).await)
     }
 
     #[tool(

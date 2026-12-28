@@ -22,7 +22,7 @@ use uuid::Uuid;
 const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 
 /// docs/dev/features/mcp.md の API の表にあるツール。増減したら `tools_list_returns_every_tool` が落ちる
-const TOOL_NAMES: [&str; 38] = [
+const TOOL_NAMES: [&str; 39] = [
     "add_task_comment",
     "add_task_relation",
     "bulk_create_tasks",
@@ -53,7 +53,8 @@ const TOOL_NAMES: [&str; 38] = [
     "remove_task_relation",
     "search_documents",
     "search_tasks",
-    "set_visibility",
+    "set_comment_visibility",
+    "set_task_visibility",
     "start_sprint",
     "submit_review",
     "unlink_pull_request",
@@ -2128,7 +2129,7 @@ async fn milestone_and_sprint_names_need_their_read_scopes_and_uuids_do_not() {
     );
 }
 
-// ---- members_only と set_visibility ----
+// ---- members_only と set_task_visibility・set_comment_visibility ----
 
 /// プロジェクトを公開にする（public_visibility_integration.rs の `enable_public` と同じ 2 つの PUT）。
 /// `fixture` の持ち主のセッションで行う
@@ -2262,7 +2263,7 @@ async fn members_only_task_and_comment_from_mcp_are_hidden_from_anonymous_reads(
 }
 
 #[tokio::test]
-async fn set_visibility_switches_a_task_and_a_comment() {
+async fn set_task_and_comment_visibility_switch() {
     let mut app = TestApp::new().await;
     let fx = fixture(&mut app).await;
     make_public(&app, &fx).await;
@@ -2273,7 +2274,7 @@ async fn set_visibility_switches_a_task_and_a_comment() {
     let changed = call(
         &app,
         &token,
-        "set_visibility",
+        "set_task_visibility",
         json!({ "task": reference, "members_only": true }),
     )
     .await
@@ -2286,14 +2287,14 @@ async fn set_visibility_switches_a_task_and_a_comment() {
     call(
         &app,
         &token,
-        "set_visibility",
+        "set_task_visibility",
         json!({ "task": reference, "members_only": false }),
     )
     .await
     .json();
     assert_eq!(anon_get(&app, &detail).await.status(), StatusCode::OK);
 
-    // comment_id を渡すとコメントだけが切り替わり、タスクは公開のまま
+    // set_comment_visibility はコメントだけが切り替わり、タスクは公開のまま
     let comment = call(
         &app,
         &token,
@@ -2306,7 +2307,7 @@ async fn set_visibility_switches_a_task_and_a_comment() {
     let changed = call(
         &app,
         &token,
-        "set_visibility",
+        "set_comment_visibility",
         json!({ "task": reference, "comment_id": comment_id, "members_only": true }),
     )
     .await
@@ -2321,7 +2322,7 @@ async fn set_visibility_switches_a_task_and_a_comment() {
 }
 
 #[tokio::test]
-async fn set_visibility_is_refused_to_others_without_write_task_and_for_a_bad_comment_id() {
+async fn set_visibility_tools_refuse_others_and_misdirected_comment_ids() {
     let mut app = TestApp::new().await;
     let fx = fixture(&mut app).await;
     let token = api_pat(&app, &fx).await;
@@ -2335,7 +2336,7 @@ async fn set_visibility_is_refused_to_others_without_write_task_and_for_a_bad_co
     let outcome = call(
         &app,
         &member_token,
-        "set_visibility",
+        "set_task_visibility",
         json!({ "task": reference, "members_only": true }),
     )
     .await;
@@ -2354,22 +2355,68 @@ async fn set_visibility_is_refused_to_others_without_write_task_and_for_a_bad_co
     let outcome = call(
         &app,
         &read_only,
-        "set_visibility",
+        "set_task_visibility",
         json!({ "task": reference, "members_only": true }),
     )
     .await;
     assert_eq!(outcome.error(), forbidden);
 
-    // UUID でない comment_id は API を呼ぶ前に断る。空文字と空白も省略と読まず、タスク本体は変えない
+    // 作成者でないメンバーはコメントの切り替えも 403
+    let comment = call(
+        &app,
+        &token,
+        "add_task_comment",
+        json!({ "task": reference, "body": "持ち主のコメント" }),
+    )
+    .await
+    .json();
+    let comment_id = comment["id"].as_str().unwrap().to_string();
+    let outcome = call(
+        &app,
+        &member_token,
+        "set_comment_visibility",
+        json!({ "task": reference, "comment_id": comment_id, "members_only": true }),
+    )
+    .await;
+    assert_eq!(outcome.error(), forbidden);
+
+    // comment_id が壊れていても、コメントのつもりの呼び出しはタスク本体に届かない
+    let deserialize_failed = "failed to deserialize parameters";
+    for args in [
+        json!({ "task": reference, "comment_id": null, "members_only": true }),
+        json!({ "task": reference, "members_only": true }),
+    ] {
+        let outcome = call(&app, &token, "set_comment_visibility", args.clone()).await;
+        assert!(
+            outcome.error().starts_with(deserialize_failed),
+            "{args}: {}",
+            outcome.error()
+        );
+    }
     for bad in ["bad", "", "  "] {
         let outcome = call(
             &app,
             &token,
-            "set_visibility",
+            "set_comment_visibility",
             json!({ "task": reference, "comment_id": bad, "members_only": true }),
         )
         .await;
         assert_eq!(outcome.error(), "comment_id must be a UUID", "{bad:?}");
+    }
+    // タスク用の入口に comment_id が付いていたら、どちらのつもりか分からないので断る
+    for value in [json!(comment_id), json!(""), Value::Null] {
+        let outcome = call(
+            &app,
+            &token,
+            "set_task_visibility",
+            json!({ "task": reference, "comment_id": value, "members_only": true }),
+        )
+        .await;
+        assert!(
+            outcome.error().starts_with(deserialize_failed),
+            "{value}: {}",
+            outcome.error()
+        );
     }
     let task = call(&app, &token, "get_task", json!({ "task": reference }))
         .await
@@ -2380,7 +2427,7 @@ async fn set_visibility_is_refused_to_others_without_write_task_and_for_a_bad_co
     let changed = call(
         &app,
         &token,
-        "set_visibility",
+        "set_task_visibility",
         json!({ "task": reference, "members_only": true }),
     )
     .await
