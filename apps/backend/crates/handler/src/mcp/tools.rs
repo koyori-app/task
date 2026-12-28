@@ -6,7 +6,8 @@
 use axum::{Router, http::request::Parts};
 use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use payload::forge::LinkTaskPullRequestRequest;
-use payload::tasks::{AssigneeInput, CreateTaskRequest, UpdateTaskRequest};
+use payload::task_comments::CreateCommentRequest;
+use payload::tasks::{AssigneeInput, CreateTaskRequest, UpdateTaskRequest, Visibility};
 use rmcp::{
     ErrorData, ServerHandler,
     handler::server::{common::Extension, router::tool::ToolRouter, wrapper::Parameters},
@@ -15,7 +16,7 @@ use rmcp::{
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use uuid::Uuid;
 
 use super::inner::{InnerApi, ToolFailure, ok};
@@ -271,6 +272,8 @@ struct NewTaskArgs {
     planned_start_on: Option<String>,
     /// Estimate in minutes (1 or more)
     estimated_minutes: Option<i32>,
+    /// In a public project, true hides the task from people who are not signed in (default: false)
+    members_only: Option<bool>,
 }
 
 /// 形を確かめた `NewTaskArgs`。状態と名前は文字列のまま持ち、API を呼ぶときに引く
@@ -289,6 +292,7 @@ struct ParsedNewTask {
     hard_deadline: Option<DateTime<Utc>>,
     planned_start_on: Option<NaiveDate>,
     estimated_minutes: Option<i32>,
+    members_only: bool,
 }
 
 /// 引数の形の誤りを、API を呼ぶ前に返す
@@ -324,6 +328,7 @@ fn parse_new_task(args: NewTaskArgs) -> Result<ParsedNewTask, ToolFailure> {
         hard_deadline,
         planned_start_on,
         estimated_minutes: args.estimated_minutes,
+        members_only: args.members_only.unwrap_or(false),
     })
 }
 
@@ -403,7 +408,7 @@ async fn new_task_body(
         planned_start_on: task.planned_start_on,
         estimated_minutes: task.estimated_minutes,
         require_all_assignees_done: false,
-        members_only: false,
+        members_only: task.members_only,
         assignees,
         label_ids,
         custom_field_values: Vec::new(),
@@ -569,6 +574,25 @@ struct AddTaskCommentArgs {
     /// Comment UUID to reply to
     #[serde(default, deserialize_with = "blank_as_none")]
     parent_comment_id: Option<String>,
+    /// In a public project, true hides the comment from people who are not signed in (default: false)
+    members_only: Option<bool>,
+    /// Tenant name or UUID. Only needed when the token is bound to more than one tenant
+    #[serde(default, deserialize_with = "blank_as_none")]
+    tenant: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SetVisibilityArgs {
+    /// Task ref (KEY-N or UUID)
+    task: String,
+    /// Project key or UUID. Required when `task` is a UUID; ignored when `task` is KEY-N
+    #[serde(default, deserialize_with = "blank_as_none")]
+    project: Option<String>,
+    /// Comment UUID. Changes that comment instead of the task
+    #[serde(default, deserialize_with = "blank_as_none")]
+    comment_id: Option<String>,
+    /// true shows it to members only; false lifts that
+    members_only: bool,
     /// Tenant name or UUID. Only needed when the token is bound to more than one tenant
     #[serde(default, deserialize_with = "blank_as_none")]
     tenant: Option<String>,
@@ -935,9 +959,37 @@ impl TaskMcp {
             args.project.as_deref(),
         )
         .await?;
-        // `CreateCommentRequest` は `Serialize` を持たない（CLI も同じ形を手で組む）
-        let body = json!({ "body": args.body, "parent_comment_id": parent_comment_id });
+        let body = to_body(&CreateCommentRequest {
+            body: args.body,
+            parent_comment_id,
+            members_only: args.members_only.unwrap_or(false),
+        })?;
         api.post(&path.segments(&["comments"]), &body).await
+    }
+
+    async fn run_set_visibility(
+        &self,
+        parts: &Parts,
+        args: SetVisibilityArgs,
+    ) -> Result<Value, ToolFailure> {
+        let comment_id = parse_optional_uuid("comment_id", args.comment_id.as_deref())?;
+        let api = self.inner(parts)?;
+        let path = TaskPath::resolve(
+            &api,
+            args.tenant.as_deref(),
+            &args.task,
+            args.project.as_deref(),
+        )
+        .await?;
+        let comment_id = comment_id.map(|id| id.to_string());
+        let target = match comment_id.as_deref() {
+            Some(id) => path.segments(&["comments", id, "visibility"]),
+            None => path.segments(&["visibility"]),
+        };
+        let body = to_body(&Visibility {
+            members_only: args.members_only,
+        })?;
+        api.put(&target, &body).await
     }
 
     async fn run_link_pull_request(
@@ -1061,7 +1113,9 @@ impl TaskMcp {
         finish(self.run_task_get(&parts, args, &[]).await)
     }
 
-    #[tool(description = "Create a task. Needs the write:task scope.")]
+    #[tool(
+        description = "Create a task. Needs the write:task scope. In a public project it can be read without signing in unless members_only is true."
+    )]
     async fn create_task(
         &self,
         Parameters(args): Parameters<CreateTaskArgs>,
@@ -1093,13 +1147,26 @@ impl TaskMcp {
         finish(self.run_task_get_paged(&parts, args, &["comments"]).await)
     }
 
-    #[tool(description = "Add a comment to a task. Needs the write:task scope.")]
+    #[tool(
+        description = "Add a comment to a task. Needs the write:task scope. In a public project it can be read without signing in unless members_only is true."
+    )]
     async fn add_task_comment(
         &self,
         Parameters(args): Parameters<AddTaskCommentArgs>,
         Extension(parts): Extension<Parts>,
     ) -> Result<CallToolResult, ErrorData> {
         finish(self.run_add_task_comment(&parts, args).await)
+    }
+
+    #[tool(
+        description = "Show a task or one of its comments to members only, or lift that. Pass comment_id to change a comment. In a public project a task or comment that is not members-only can be read without signing in. Only the creator of the task (the author of the comment) or a project admin can change it. Needs the write:task scope."
+    )]
+    async fn set_visibility(
+        &self,
+        Parameters(args): Parameters<SetVisibilityArgs>,
+        Extension(parts): Extension<Parts>,
+    ) -> Result<CallToolResult, ErrorData> {
+        finish(self.run_set_visibility(&parts, args).await)
     }
 
     #[tool(
@@ -1129,6 +1196,7 @@ impl TaskMcp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn deadline_takes_rfc3339_or_a_date() {
@@ -1213,7 +1281,14 @@ mod tests {
 
         let schema = serde_json::to_value(schemars::schema_for!(CreateTaskArgs)).unwrap();
         let properties = schema["properties"].as_object().expect("properties");
-        for name in ["project", "title", "labels", "estimated_minutes", "tenant"] {
+        for name in [
+            "project",
+            "title",
+            "labels",
+            "estimated_minutes",
+            "members_only",
+            "tenant",
+        ] {
             assert!(properties.contains_key(name), "{name}: {schema}");
         }
         assert!(!properties.contains_key("task"), "{schema}");

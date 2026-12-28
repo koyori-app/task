@@ -10,7 +10,7 @@ use payload::task_extensions::SearchTasksResponse;
 use payload::tasks::{
     AddRelationRequest, AssigneeInput, BulkCreateTasksRequest, BulkCreateTasksResponse,
     CreateTaskRequest, RelationEntry, TaskDetailResponse, TaskListResponse, TaskRelationResponse,
-    TaskRelationsResponse, TaskResponse, UpdateTaskRequest,
+    TaskRelationsResponse, TaskResponse, UpdateTaskRequest, Visibility,
 };
 use sea_orm::ActiveEnum;
 use serde::Serialize;
@@ -248,6 +248,7 @@ pub async fn run(
             priority,
             status,
             fields,
+            members_only,
         } => {
             let priority = priority.as_deref().map(parse_priority).transpose()?;
             // 本文の読み取りは API を叩く前に済ませる（ファイルが無いときに
@@ -284,7 +285,7 @@ pub async fn run(
                 sprint_id: resolved.sprint_id,
                 soft_deadline: resolved.soft_deadline,
                 hard_deadline: resolved.hard_deadline,
-                members_only: false,
+                members_only,
                 planned_start_on: resolved.planned_start_on,
                 estimated_minutes: resolved.estimated_minutes,
                 require_all_assignees_done: false,
@@ -430,6 +431,7 @@ pub async fn run(
             body,
             body_file,
             project,
+            members_only,
         } => {
             // 位置引数・ファイル・標準入力のいずれか。どれも無ければ空のまま送らない
             let body = match resolve_body(body, body_file, "comment body")? {
@@ -454,7 +456,7 @@ pub async fn run(
                     &CreateCommentRequest {
                         body,
                         parent_comment_id: None,
-                        members_only: false,
+                        members_only,
                     },
                 )
                 .await?;
@@ -484,6 +486,27 @@ pub async fn run(
             } else {
                 println!("Deleted {task_id}");
             }
+        }
+        TasksCommand::Visibility {
+            task_ref,
+            project,
+            comment,
+            members_only,
+            no_members_only: _,
+        } => {
+            let target = check_task_target(context, &task_ref, project)?;
+            let api = &context.connect().await?;
+            let (project, task_id) = resolve_task_target(api, target).await?;
+            let mut segments = task_path(api, project.id, &task_id);
+            if let Some(comment) = comment {
+                segments.extend(["comments".into(), comment.to_string()]);
+            }
+            segments.push("visibility".into());
+            // 権限（作成者・投稿者か Admin 以上）の判定は API に任せる
+            let visibility: Visibility = api
+                .put(&borrow(&segments), &Visibility { members_only })
+                .await?;
+            print(&visibility, output);
         }
         TasksCommand::Pr { command } => run_pull_requests(context, command, output).await?,
         TasksCommand::Relations { command } => run_relations(context, command, output).await?,
@@ -878,6 +901,8 @@ struct BulkItem {
     sprint: Option<String>,
     #[serde(rename = "type")]
     task_type: Option<String>,
+    #[serde(default)]
+    members_only: bool,
 }
 
 /// 名前の解決より前にできる検査を終えた要素。
@@ -889,6 +914,7 @@ struct PreparedItem {
     /// 要素の `status`、無ければ `--status`。どちらも無ければ None（プロジェクト既定）
     status: Option<String>,
     fields: TaskFieldArgs,
+    members_only: bool,
 }
 
 /// 失敗を `tasks[i]: …` の位置つきにする。名前が見つからない（5）は投入 JSON の誤りなので 2 に
@@ -963,6 +989,7 @@ fn prepare_bulk_item(
             remove_labels: vec![],
             assignees: item.assignees,
         },
+        members_only: item.members_only,
     })
 }
 
@@ -1023,7 +1050,7 @@ async fn resolve_bulk_item(
         planned_start_on: resolved.planned_start_on,
         estimated_minutes: resolved.estimated_minutes,
         require_all_assignees_done: false,
-        members_only: false,
+        members_only: item.members_only,
         assignees: resolved.assignees.take().unwrap_or_default(),
         label_ids: resolved.set_label_ids.take().unwrap_or_default(),
         custom_field_values: vec![],

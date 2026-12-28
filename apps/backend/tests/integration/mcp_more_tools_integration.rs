@@ -88,6 +88,31 @@ async fn list_tenants_returns_the_bound_tenant_and_needs_read_tenant() {
 // ---- bulk_create_tasks ----
 
 #[tokio::test]
+async fn bulk_create_tasks_takes_members_only_per_element() {
+    let mut app = TestApp::new().await;
+    let fx = fixture(&mut app).await;
+    let token = api_pat(&app, &fx).await;
+
+    let created = call(
+        &app,
+        &token,
+        "bulk_create_tasks",
+        json!({
+            "project": fx.project_key,
+            "tasks": [
+                { "title": "隠す", "members_only": true },
+                { "title": "公開" },
+            ],
+        }),
+    )
+    .await
+    .json();
+    let tasks = created["tasks"].as_array().expect("tasks");
+    assert_eq!(tasks[0]["members_only"], true);
+    assert_eq!(tasks[1]["members_only"], false);
+}
+
+#[tokio::test]
 async fn bulk_create_tasks_uses_the_default_and_named_statuses_in_input_order() {
     let mut app = TestApp::new().await;
     let fx = fixture(&mut app).await;

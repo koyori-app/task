@@ -260,7 +260,7 @@ impl TaskMcp {
 #[tool_router(router = task_ops_router, vis = "pub(super)")]
 impl TaskMcp {
     #[tool(
-        description = "Create up to 100 tasks at once in one project (all or none). Each element takes the same fields as create_task. A failure names the element as tasks[i] (0-based). Needs the write:task scope."
+        description = "Create up to 100 tasks at once in one project (all or none). Each element takes the same fields as create_task. A failure names the element as tasks[i] (0-based). Needs the write:task scope. In a public project each task can be read without signing in unless members_only is true."
     )]
     async fn bulk_create_tasks(
         &self,
