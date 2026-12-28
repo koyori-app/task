@@ -17,6 +17,7 @@ mod m20261222000000_totp_last_used_step;
 mod m20261224000000_webhook_sending_until;
 mod m20261225000000_legacy_enum_value_checks;
 mod m20261225040000_public_project_access;
+mod m20261225045000_user_review_automation;
 mod m20261225120000_issue_link_push_state;
 pub mod squash;
 
@@ -45,6 +46,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261224000000_webhook_sending_until::Migration),
             Box::new(m20261225000000_legacy_enum_value_checks::Migration),
             Box::new(m20261225040000_public_project_access::Migration),
+            Box::new(m20261225045000_user_review_automation::Migration),
             Box::new(m20261225120000_issue_link_push_state::Migration),
         ]
     }
