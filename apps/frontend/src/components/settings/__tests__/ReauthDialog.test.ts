@@ -286,16 +286,33 @@ describe('ReauthDialog の bfcache からの復元', () => {
     expect(dialogOpen()).toBe(true);
   });
 
-  it('後の試行が置いた印は、復元されても消さない', async () => {
+  it('同じ操作を同じ連携先でやり直した印は、前のページが復元されても消さない', async () => {
     await leaveByOAuth();
-    window.sessionStorage.setItem('task:reauth-resume', '{"kind":"set-password","via":"github"}');
+    const first = window.sessionStorage.getItem('task:reauth-resume')!;
 
+    // 連携先から戻った別のページが、同じ操作を同じ連携先でもう一度始めて離れた
+    const later = mount(ReauthDialog, {
+      props: { returnPath: '/settings/security' },
+      attachTo: document.body,
+    });
+    await flushPromises();
+    later.get('[data-testid="reauth-method-oauth"]').trigger('click');
+    await flushPromises();
+    later.get('[data-testid="reauth-oauth-submit"]').trigger('click');
+    await flushPromises();
+    const second = window.sessionStorage.getItem('task:reauth-resume')!;
+    later.unmount();
+
+    const { attempt: firstAttempt, ...firstRest } = JSON.parse(first);
+    const { attempt: secondAttempt, ...secondRest } = JSON.parse(second);
+    expect(secondRest).toEqual(firstRest);
+    expect(secondAttempt).not.toBe(firstAttempt);
+
+    // 「戻る」で最初のページが復元されても、後の試行の印は残す
     pageshow(true);
     await flushPromises();
 
-    expect(window.sessionStorage.getItem('task:reauth-resume')).toBe(
-      '{"kind":"set-password","via":"github"}',
-    );
+    expect(window.sessionStorage.getItem('task:reauth-resume')).toBe(second);
   });
 
   it('persisted が偽の pageshow では何もしない', async () => {
