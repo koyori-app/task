@@ -54,7 +54,8 @@ export function parsePostgresTarget(name: string, raw: string): PostgresTarget {
       host,
       port: parsePort(name, port, 5432),
       user: decodeURIComponent(user),
-      ...(password === undefined ? {} : { password: decodeURIComponent(password) }),
+      // An empty `user:@` counts as omitted, as SQLx reads it, so PGPASSWORD fills it for both clients.
+      ...(password ? { password: decodeURIComponent(password) } : {}),
       database,
     };
   } catch (err) {

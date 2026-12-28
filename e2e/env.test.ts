@@ -150,6 +150,16 @@ describe('resolveE2eEndpoints', () => {
     );
     assert.equal(noPass.database.password, 'p@ss');
     assert.equal(noPass.databaseUrl, 'postgresql://test:p%40ss@127.0.0.1:5432/task_e2e');
+    const emptyPass = resolveE2eEndpoints(
+      { E2E_DATABASE_URL: 'postgresql://test:@127.0.0.1:5432/task_e2e', PGPASSWORD: 'secret' },
+      MISSING,
+    );
+    assert.equal(emptyPass.database.password, 'secret');
+    assert.equal(emptyPass.databaseUrl, 'postgresql://test:secret@127.0.0.1:5432/task_e2e');
+    assert.equal(
+      resolveE2eEndpoints({ E2E_DATABASE_URL: 'postgresql://test:@127.0.0.1:5432/task_e2e' }, MISSING).databaseUrl,
+      'postgresql://test@127.0.0.1:5432/task_e2e',
+    );
     assert.equal(
       resolveE2eEndpoints({ E2E_DATABASE_URL: DEFAULT_E2E_DATABASE_URL, PGPASSWORD: 'other' }, MISSING).databaseUrl,
       DEFAULT_E2E_DATABASE_URL,
