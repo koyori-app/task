@@ -63,6 +63,8 @@ impl ApiClient {
             .timeout(timeout)
             // 辿ると POST が本文なしの GET に変わり、別のオリジンでは Authorization も落ちる
             .redirect(reqwest::redirect::Policy::none())
+            // HTTP/2 の REFUSED_STREAM などでも同じ要求を出し直さない（1 回の呼び出しで要求は 1 つ）
+            .retry(reqwest::retry::never())
             .build()
             .map_err(CliError::from)?;
         let (tenant_id, tenant_source) = config.tenant.unzip();
