@@ -379,6 +379,7 @@ task config unset default_tenant
 
 - `--api-url` と `--tenant` はどのコマンドにも付けられる
 - 空文字の環境変数（`TASK_TOKEN=` や `TASK_TENANT=`）は未設定として扱う
+- API への 1 回の要求は、接続から本文を読み切るまで 120 秒で打ち切る。遅い回線で大きな一覧を引くときは `TASK_TIMEOUT=<秒>`（1 以上の整数）で延ばせる
 - `TASK_API_URL` だけを渡しても、ホームにその `api_url` の登録があればそのトークンを使う。無ければ未ログインで止まる
 - `.koyori-task.yaml` と、リポジトリの中で `default_host` を使ったときは、`api_url: ... (from ...)` のように由来を標準エラーに 1 行出す（`tenant`・`project` も同じ）。`--json` の標準出力は変えない
 - `api_url` の無い旧い `.koyori-task.yaml` の中では、ホームの登録が 1 件ならその `default_host` を使い、2 件以上なら `api_url` の明示を求めて終了コード 2 で止まる

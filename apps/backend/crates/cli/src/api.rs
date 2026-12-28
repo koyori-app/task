@@ -17,7 +17,21 @@ use crate::error::{CliError, Result};
 /// 接続の上限（`probe.rs` と同じ）。
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// 1 回の要求の全体の上限。いちばん重い一括作成（100 件）も DB への書き込みだけで済む。
+/// 本文を読み切るまでを含むので、遅い回線で大きな一覧を引くときは `TASK_TIMEOUT` で延ばす。
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// `TASK_TIMEOUT`（秒、1 以上の整数）で全体の上限だけを上書きする。空は未設定として扱う
+fn request_timeout(raw: Option<&str>) -> Result<Duration> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(REQUEST_TIMEOUT),
+        Some(value) => match value.parse::<u64>() {
+            Ok(secs) if secs > 0 => Ok(Duration::from_secs(secs)),
+            _ => Err(CliError::validation(
+                "TASK_TIMEOUT must be a whole number of seconds, 1 or more",
+            )),
+        },
+    }
+}
 
 pub struct ApiClient {
     http: reqwest::Client,
@@ -39,7 +53,8 @@ pub struct ApiClient {
 
 impl ApiClient {
     pub fn new(config: RuntimeConfig) -> Result<Self> {
-        Self::with_timeout(config, REQUEST_TIMEOUT)
+        let timeout = request_timeout(std::env::var("TASK_TIMEOUT").ok().as_deref())?;
+        Self::with_timeout(config, timeout)
     }
 
     fn with_timeout(config: RuntimeConfig, timeout: Duration) -> Result<Self> {
@@ -508,10 +523,15 @@ fn redirect_error(response: &reqwest::Response) -> CliError {
         .headers()
         .get(reqwest::header::LOCATION)
         .and_then(|value| value.to_str().ok())
-        // 相対・スキームなしの参照は要求の URL で解決してから userinfo を落として出す
+        // 相対・スキームなしの参照は要求の URL で解決してから userinfo を落として出す。
+        // query と fragment は署名や一時トークンを含みうるので出さない
         .map(|location| match response.url().join(location) {
-            Ok(url) => crate::probe::display_url(url.as_str()),
-            Err(_) => crate::probe::display_url(location),
+            Ok(mut url) => {
+                url.set_query(None);
+                url.set_fragment(None);
+                crate::probe::display_url(url.as_str())
+            }
+            Err(_) => crate::probe::display_url(location.split(['?', '#']).next().unwrap_or("")),
         })
         .unwrap_or_else(|| "(no Location)".to_string());
     CliError::validation(format!(
@@ -812,6 +832,54 @@ mod tests {
         let err = api.get::<Value>(&["v1", "y"], &[]).await.unwrap_err();
         assert!(err.message.contains("(no Location)"), "{}", err.message);
         assert_eq!(err.exit_code, 2);
+    }
+
+    #[tokio::test]
+    async fn drops_the_query_and_fragment_of_the_location() {
+        let server = MockServer::start().await;
+        Mock::given(path("/v1/x"))
+            .respond_with(ResponseTemplate::new(301).insert_header(
+                "Location",
+                "https://h/login?sig=secret-sig#token=secret-tok",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(path("/v1/y"))
+            .respond_with(
+                ResponseTemplate::new(301).insert_header("Location", "/next?sig=secret-sig"),
+            )
+            .mount(&server)
+            .await;
+        let api = client(&server.uri());
+        let err = get_x(&api).await.unwrap_err();
+        assert!(
+            err.message.contains("to https://h/login;"),
+            "{}",
+            err.message
+        );
+        assert!(!err.message.contains("secret"), "{}", err.message);
+        let err = api.get::<Value>(&["v1", "y"], &[]).await.unwrap_err();
+        assert!(
+            err.message.contains(&format!("to {}/next;", server.uri())),
+            "{}",
+            err.message
+        );
+        assert!(!err.message.contains("secret"), "{}", err.message);
+    }
+
+    #[test]
+    fn task_timeout_overrides_only_the_whole_request_limit() {
+        assert_eq!(request_timeout(None).unwrap(), REQUEST_TIMEOUT);
+        assert_eq!(request_timeout(Some("")).unwrap(), REQUEST_TIMEOUT);
+        assert_eq!(
+            request_timeout(Some(" 600 ")).unwrap(),
+            Duration::from_secs(600)
+        );
+        for bad in ["0", "-1", "1.5", "10s", "abc"] {
+            let err = request_timeout(Some(bad)).unwrap_err();
+            assert_eq!(err.exit_code, 2, "{bad}: {}", err.message);
+            assert!(err.message.contains("TASK_TIMEOUT"), "{}", err.message);
+        }
     }
 
     #[tokio::test]
