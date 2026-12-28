@@ -53,7 +53,12 @@ async fn probe(n: u32, runs: Data<Arc<Runs>>) -> Result<(), BoxDynError> {
 }
 
 fn probe_storage(app: &TestApp, queue: &str) -> ProbeStorage {
-    PostgresStorage::new(&app.pg_pool).with_config(job::storage_config(queue))
+    probe_storage_for(app, queue, 4)
+}
+
+/// 本番と同じく、ワーカーの同時実行数から取得の件数を決める
+fn probe_storage_for(app: &TestApp, queue: &str, concurrency: usize) -> ProbeStorage {
+    PostgresStorage::new(&app.pg_pool).with_config(job::storage_config(queue, Some(concurrency)))
 }
 
 /// 本番と同じ層と監督の下でワーカーを起こす
@@ -63,6 +68,16 @@ fn spawn_worker(
     storage: ProbeStorage,
     runs: Arc<Runs>,
 ) -> (watch::Sender<bool>, JoinHandle<()>) {
+    spawn_worker_with(app, queue, storage, runs, 4)
+}
+
+fn spawn_worker_with(
+    app: &TestApp,
+    queue: &str,
+    storage: ProbeStorage,
+    runs: Arc<Runs>,
+    concurrency: usize,
+) -> (watch::Sender<bool>, JoinHandle<()>) {
     let (tx, rx) = watch::channel(false);
     let state = job_state(app);
     let handle = tokio::spawn(supervise(
@@ -71,7 +86,7 @@ fn spawn_worker(
             let worker = job::worker::with_job_layers(
                 WorkerBuilder::new(ctx)
                     .backend(job::worker_backend(&storage, Duration::from_millis(100)))
-                    .concurrency(4)
+                    .concurrency(concurrency)
                     .data(runs.clone()),
                 QUEUE_LABEL,
                 job::retry_policy(),
@@ -313,6 +328,38 @@ async fn worker_claims_only_rows_it_runs() {
         wait_for_row(db, id, "Done", 1).await;
     }
     stop_worker(tx, handle).await;
+}
+
+/// 実行中のジョブが 5 件以上あるときに停止しても、ワーカーは完了を書き込んで終わる。
+/// apalis は `batch_size * 4` 件のチャネルで完了を運び、停止中は実行中のジョブが終わるまで
+/// チャネルを空にしないので、同時実行数がチャネルより大きいと完了の送信で止まったままになる
+#[tokio::test]
+async fn worker_stops_with_more_running_jobs_than_claim_size() {
+    const CONCURRENCY: usize = 8;
+    let _watchdog = crate::common::watchdog("実行中のジョブが多いときの停止", WATCHDOG);
+    let app = TestApp::new().await;
+    let db = &app.state.db;
+    let queue = format!("job_stop_{}", Uuid::new_v4().simple());
+    let mut storage = probe_storage_for(&app, &queue, CONCURRENCY);
+    let mut ids = Vec::new();
+    for _ in 0..CONCURRENCY {
+        ids.push(push(db, &mut storage, &queue, 1).await);
+    }
+    let runs = Arc::new(Runs::default());
+    let (tx, handle) = spawn_worker_with(&app, &queue, storage, runs.clone(), CONCURRENCY);
+
+    tokio::time::timeout(DEADLINE, async {
+        while runs.normal.load(Ordering::SeqCst) < CONCURRENCY {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("jobs did not start");
+    // 全件が実行中（2 秒の待ち）の間に止める
+    stop_worker(tx, handle).await;
+    for id in &ids {
+        assert_eq!(job_row(db, id).await.0, "Done");
+    }
 }
 
 /// プロセスの強制終了などで回数を使い切った Pending の行は、ハンドラーを呼ばずに Failed で終える。

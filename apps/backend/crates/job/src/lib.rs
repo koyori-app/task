@@ -176,11 +176,28 @@ pub fn retry_policy_within(max_retries: usize) -> AttemptLimit<RetryPolicy> {
 
 /// 7 本のキューに共通の storage の設定。
 ///
-/// 取得は 1 行ずつにする。apalis は実行の枠が 1 つ空くたびに `batch_size` 行を掴み、すぐに
+/// 取得は小さくする。apalis は実行の枠が 1 つ空くたびに `batch_size` 行を掴み、すぐに
 /// 走らせない行も `Queued` で持つ。孤児回収と世代の後片付けは、その行の回数も増やして戻すので、
-/// 落ち続けるジョブと同じ取得に入った行が、1 度も走らないまま上限で打ち切られる
-pub fn storage_config(queue: &str) -> Config {
-    Config::default().queue(queue).batch_size(1)
+/// 落ち続けるジョブと同じ取得に入った行が、1 度も走らないまま上限で打ち切られる。
+///
+/// 1 行に固定はしない。apalis は同じ `batch_size` の 4 倍を、ロックと完了を運ぶチャネルの
+/// 大きさにも使い、停止中は実行中のジョブが終わるまでチャネルを空にしない。チャネルが
+/// 実行中の件数より小さいと、完了の送信が待ったままになり、ワーカーが終わらない。
+/// そこで [`claim_size`] で `concurrency`（ワーカーの同時実行数）から決める。
+///
+/// `None` は同時実行数に上限の無いワーカーで、取った行をすぐ全部走らせるので、既定のままにする
+pub fn storage_config(queue: &str, concurrency: Option<usize>) -> Config {
+    let config = Config::default().queue(queue);
+    match concurrency {
+        Some(concurrency) => config.batch_size(claim_size(concurrency)),
+        None => config,
+    }
+}
+
+/// チャネル（4 倍）に、実行中の全件の完了と、積んだ直後のロック 1 件が入る最小の取得の件数。
+/// 同時実行数が 3 以下なら 1 行で、4 以上では `concurrency / 4` 行までが掴まれたまま待つ
+fn claim_size(concurrency: usize) -> usize {
+    concurrency / 4 + 1
 }
 
 /// ワーカーの backend の型。storage に、INSERT の通知と定期の poll を束ねた戦略を足したもの。
@@ -254,6 +271,20 @@ pub async fn setup_tenant_invitation_email_storage(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// チャネル（取得の件数の 4 倍）は、実行中の全件の完了とロック 1 件より小さくならない
+    #[test]
+    fn claim_size_keeps_channel_above_running_jobs() {
+        assert_eq!([1, 3, 4, 8].map(claim_size), [1, 1, 2, 3]);
+        for concurrency in 1..=64 {
+            assert!(claim_size(concurrency) * 4 > concurrency);
+        }
+        assert_eq!(storage_config("q", Some(1)).batch_size, 1);
+        assert_eq!(
+            storage_config("q", None).batch_size,
+            Config::default().batch_size
+        );
+    }
 
     #[test]
     fn new_task_caps_attempts() {
