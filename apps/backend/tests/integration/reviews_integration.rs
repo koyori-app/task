@@ -643,6 +643,11 @@ async fn deferring_creates_a_task_and_reverting_closes_it() {
         .expect("query task")
         .expect("task row");
     assert_eq!(task.project_id, fx.project_id, "同じプロジェクトに起票する");
+    assert_eq!(
+        task.created_via,
+        Some(tasks::TaskCreatedVia::Review),
+        "繰り延べ先は review として記録する"
+    );
     assert!(
         task.title.contains("コメントの表記ゆれ"),
         "指摘のタイトルを引き継ぐ: {}",
