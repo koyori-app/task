@@ -54,6 +54,7 @@ import {
 } from '@/lib/task-display';
 import { DEADLINE_ORDER_MESSAGE, softNotBeforeHard } from '@/lib/task-date';
 import { formatDetailDate, remainingLabel } from '@/lib/task-date-display';
+import { taskCreatedViaLabel } from '@/lib/task-created-via';
 // KFM サイドカー CSS の消費契約 (@/lib/markup-renderer/index.ts): v-html する消費側が
 // 明示 import する。GFM は器の kfm-content (KFM_CONTENT_CLASS) が無いと一行も当たらない。
 // content-class.ts は leaf module なので、この import で KFM コアが client へ載ることはない。
@@ -1430,7 +1431,11 @@ function clearDeadline(field: 'planned_start_on' | 'soft_deadline' | 'hard_deadl
             </ul>
 
             <p class="text-xs text-muted-foreground">
-              作成 {{ formatTaskDate(task.created_at) }} / 更新
+              作成 {{ formatTaskDate(task.created_at) }}
+              <template v-if="taskCreatedViaLabel(task.created_via)"
+                >（{{ taskCreatedViaLabel(task.created_via) }}）</template
+              >
+              / 更新
               {{ formatTaskDate(task.updated_at) }}
             </p>
           </main>

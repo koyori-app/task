@@ -58,13 +58,18 @@ const blockChoices = [
   { value: 'blocked', negated: false, label: 'ブロック中' },
   { value: 'blocking', negated: false, label: '他を止めている' },
 ] as const;
+/** 「その他」の作成のしかたの段。`-is:automated` は記録の無い既存のタスクも含めて「画面で作成」と読む */
+const originChoices = [
+  { value: 'automated', negated: true, label: '画面で作成' },
+  { value: 'automated', negated: false, label: '自動で作成' },
+] as const;
 const otherChoices = [
   ['archived', 'アーカイブ済み'],
   ['subtask', 'サブタスクだけ'],
 ] as const;
 function otherCaption() {
   const chosen = [
-    ...blockChoices
+    ...[...blockChoices, ...originChoices]
       .filter((c) => hasQualifierValue(props.modelValue, 'is', c.value, c.negated))
       .map((c) => c.label),
     ...otherChoices.filter(([value]) => selected('is', value)).map(([, label]) => label),
@@ -72,7 +77,7 @@ function otherCaption() {
     // 既定の `-is:blocked` の後ろに足した項も数えるよう、除外の `is` 項をすべて見る
     ...tokenizeTaskQuery(props.modelValue)
       .flatMap((t) => (t.kind === 'qualifier' && t.key === 'is' && t.negated ? t.values : []))
-      .filter((v) => normalize('is', v) !== 'blocked')
+      .filter((v) => !['blocked', 'automated'].includes(normalize('is', v)))
       .map(
         (v) =>
           `${[...otherChoices, ['blocking', '他を止めている'] as const].find(([value]) => value === normalize('is', v))?.[1] ?? v}以外`,
@@ -154,6 +159,15 @@ function options(key: (typeof keys)[number]): DropdownItem[] | DropdownSection[]
       {
         heading: 'ブロック関係',
         items: blockChoices.map((c) => ({
+          value: JSON.stringify(['is', c.value, c.negated]),
+          label: c.label,
+          kind: 'checkbox',
+          checked: hasQualifierValue(props.modelValue, 'is', c.value, c.negated),
+        })),
+      },
+      {
+        heading: '作成のしかた',
+        items: originChoices.map((c) => ({
           value: JSON.stringify(['is', c.value, c.negated]),
           label: c.label,
           kind: 'checkbox',

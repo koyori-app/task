@@ -46719,6 +46719,11 @@
           }
         }
       },
+      "TaskCreatedVia": {
+        "type": "string",
+        "description": "タスクを作った経路。サーバーが作成の要求から決め、作成後は変えない",
+        "enum": ["user", "api", "mcp", "review", "issue_sync"]
+      },
       "TaskCustomFieldValueResponse": {
         "type": "object",
         "required": ["field"],
@@ -47468,6 +47473,22 @@
                 "type": "null"
               }
             ]
+          },
+          "created_via": {
+            "oneOf": [
+              {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskCreatedVia"
+                  }
+                ],
+                "x-or-unknown": true
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "作成の経路。この項目を足す前に作られたタスクは null。古いサーバーの応答には無いので、無ければ null"
           },
           "deleted_at": {
             "type": ["string", "null"],
