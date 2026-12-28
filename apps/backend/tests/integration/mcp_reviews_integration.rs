@@ -333,6 +333,37 @@ async fn unknown_severity_is_rejected_by_the_schema() {
     assert_eq!(created["findings"][0]["severity"], "nit", "{created}");
 }
 
+/// `findings` は省けるので、綴りを誤ったキーを捨てると指摘 0 件のラウンドが作られる
+#[tokio::test]
+async fn unknown_arguments_are_rejected_without_creating() {
+    let mut app = TestApp::new().await;
+    let fx = fixture(&mut app).await;
+    let token = api_pat(&app, &fx).await;
+
+    let mut with_path = finding("high", "題");
+    with_path["path"] = json!("src/a.rs");
+    for args in [
+        json!({ "project": fx.project_key, "pr": 5, "head_sha": HEAD, "finding": [finding("high", "題")] }),
+        json!({ "project": fx.project_key, "pr": 5, "head_sha": HEAD, "findings": [with_path] }),
+    ] {
+        let outcome = call(&app, &token, "submit_review", args).await;
+        assert!(
+            outcome
+                .error()
+                .starts_with("failed to deserialize parameters"),
+            "{}",
+            outcome.text
+        );
+    }
+    assert!(rounds(&app, &token, &fx, 5).await.is_empty());
+
+    // 対照: 正しい綴りなら通る
+    let created = submit(&app, &token, &fx, 5, json!([finding("high", "題")]))
+        .await
+        .json();
+    assert_eq!(created["findings"][0]["severity"], "high", "{created}");
+}
+
 #[tokio::test]
 async fn update_review_finding_moves_the_state() {
     let mut app = TestApp::new().await;

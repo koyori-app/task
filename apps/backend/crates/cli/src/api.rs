@@ -9,8 +9,15 @@ use reqwest::{Method, StatusCode, Url};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use std::time::Duration;
+
 use crate::config::{RuntimeConfig, Source};
 use crate::error::{CliError, Result};
+
+/// 接続の上限（`probe.rs` と同じ）。
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// 1 回の要求の全体の上限。いちばん重い一括作成（100 件）も DB への書き込みだけで済む。
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub struct ApiClient {
     http: reqwest::Client,
@@ -32,6 +39,10 @@ pub struct ApiClient {
 
 impl ApiClient {
     pub fn new(config: RuntimeConfig) -> Result<Self> {
+        Self::with_timeout(config, REQUEST_TIMEOUT)
+    }
+
+    fn with_timeout(config: RuntimeConfig, timeout: Duration) -> Result<Self> {
         let base = Url::parse(&config.api_url).map_err(|err| {
             CliError::validation(format!("Invalid api_url {}: {err}", config.api_url))
         })?;
@@ -48,6 +59,10 @@ impl ApiClient {
         headers.insert(reqwest::header::ACCEPT, "application/json".parse().unwrap());
         let http = reqwest::Client::builder()
             .default_headers(headers)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(timeout)
+            // 辿ると POST が本文なしの GET に変わり、別のオリジンでは Authorization も落ちる
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(CliError::from)?;
         let (tenant_id, tenant_source) = config.tenant.unzip();
@@ -269,14 +284,33 @@ impl ApiClient {
     async fn send_no_content(&self, method: Method, segments: &[&str]) -> Result<()> {
         self.reject_anonymous_write(&method)?;
         let url = self.url(segments, &[])?;
-        let response = self.http.request(method, url).send().await?;
+        let response = self
+            .dispatch(&method, self.http.request(method.clone(), url))
+            .await?;
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
         if status.is_success() {
-            Ok(())
-        } else {
-            Err(self.http_error(status, &body))
+            // 本文は使わない。成功はステータスで分かっている
+            return Ok(());
         }
+        // ステータスで分類するので、本文の読み取りの失敗は空として扱う
+        let body = response.text().await.unwrap_or_default();
+        Err(self.http_error(status, &body))
+    }
+
+    /// 送信し、3xx は辿らずに止める。
+    async fn dispatch(
+        &self,
+        method: &Method,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response> {
+        let response = request
+            .send()
+            .await
+            .map_err(|err| transport_error(method, err))?;
+        if response.status().is_redirection() {
+            return Err(redirect_error(&response));
+        }
+        Ok(response)
     }
 
     fn reject_anonymous_write(&self, method: &Method) -> Result<()> {
@@ -297,17 +331,22 @@ impl ApiClient {
     ) -> Result<(String, reqwest::header::HeaderMap)> {
         self.reject_anonymous_write(&method)?;
         let url = self.url(segments, query)?;
-        let mut request = self.http.request(method, url);
+        let mut request = self.http.request(method.clone(), url);
         if let Some(body) = body {
             request = request.json(body);
         }
-        let response = request.send().await?;
+        let response = self.dispatch(&method, request).await?;
         let status = response.status();
         let headers = response.headers().clone();
-        let text = response.text().await.unwrap_or_default();
         if !status.is_success() {
+            // ステータスで分類するので、本文の読み取りの失敗は空として扱う
+            let text = response.text().await.unwrap_or_default();
             return Err(self.http_error(status, &text));
         }
+        let text = response
+            .text()
+            .await
+            .map_err(|err| body_error(&method, status, err))?;
         Ok((text, headers))
     }
 
@@ -448,6 +487,47 @@ fn pick_tenant<'a>(tenants: &'a [TenantRef], name: &str) -> Result<&'a TenantRef
             describe(folded)
         ))),
     }
+}
+
+/// 送信の失敗。届いた可能性がある GET 以外には、やり直す前に確かめる案内を添える。
+fn transport_error(method: &Method, err: reqwest::Error) -> CliError {
+    let reached = !err.is_connect() && !err.is_builder();
+    let mut error = CliError::from(err);
+    if *method != Method::GET && reached {
+        error.message.push_str(
+            "\nThe server may have already processed this request; check the result before retrying.",
+        );
+    }
+    error
+}
+
+fn redirect_error(response: &reqwest::Response) -> CliError {
+    let location = response
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .map(crate::probe::display_url)
+        .unwrap_or_else(|| "(no Location)".to_string());
+    CliError::validation(format!(
+        "The API answered {} and redirected to {location}; the request was not followed. \
+         Fix api_url (`task config set api_url <url>`, TASK_API_URL or --api-url).",
+        response.status().as_u16()
+    ))
+}
+
+/// 2xx の本文を読めなかった。GET 以外ではサーバー側の処理は済んでいる。
+fn body_error(method: &Method, status: StatusCode, err: reqwest::Error) -> CliError {
+    let mut message = format!(
+        "reading the response body failed: {}",
+        crate::error::describe(&err)
+    );
+    if *method != Method::GET {
+        message.push_str(&format!(
+            "\nThe server answered {} and has processed this request; check the result before retrying.",
+            status.as_u16()
+        ));
+    }
+    CliError::new(message)
 }
 
 #[cfg(test)]
@@ -603,5 +683,247 @@ mod tests {
             };
             assert_eq!(location.task_url("APP", 7), expected);
         }
+    }
+
+    // ---- 通信の失敗の扱い（TASK-941） ----
+
+    use serde_json::{Value, json};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn post_x(api: &ApiClient) -> Result<Value> {
+        api.post(&["v1", "x"], &json!({"a": 1})).await
+    }
+
+    async fn get_x(api: &ApiClient) -> Result<Value> {
+        api.get(&["v1", "x"], &[]).await
+    }
+
+    #[tokio::test]
+    async fn gives_up_on_a_slow_response() {
+        let server = MockServer::start().await;
+        Mock::given(path("/v1/x"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({}))
+                    .set_delay(std::time::Duration::from_secs(5)),
+            )
+            .mount(&server)
+            .await;
+        let api = ApiClient::with_timeout(
+            RuntimeConfig {
+                api_url: server.uri(),
+                token: Some("token-1".into()),
+                tenant: None,
+            },
+            Duration::from_millis(200),
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        let get = get_x(&api).await.unwrap_err();
+        let post = post_x(&api).await.unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!((get.exit_code, post.exit_code), (1, 1));
+        assert!(get.message.contains("timed out"), "{}", get.message);
+        assert!(
+            !get.message.contains("may have already processed"),
+            "{}",
+            get.message
+        );
+        assert!(post.message.contains("timed out"), "{}", post.message);
+        assert!(
+            post.message.contains("may have already processed"),
+            "{}",
+            post.message
+        );
+    }
+
+    #[tokio::test]
+    async fn does_not_follow_a_redirect_and_sends_a_single_request() {
+        let server = MockServer::start().await;
+        let location = format!("{}/elsewhere", server.uri());
+        Mock::given(method("POST"))
+            .and(path("/v1/x"))
+            .respond_with(ResponseTemplate::new(301).insert_header("Location", location.as_str()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let err = post_x(&client(&server.uri())).await.unwrap_err();
+        assert_eq!(err.exit_code, 2, "{}", err.message);
+        assert!(err.message.contains(&location), "{}", err.message);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_created_response_is_still_parsed() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/x"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": 1})))
+            .mount(&server)
+            .await;
+        let value = post_x(&client(&server.uri())).await.unwrap();
+        assert_eq!(value, json!({"id": 1}));
+    }
+
+    #[tokio::test]
+    async fn does_not_send_the_token_to_another_port_named_by_a_redirect() {
+        let server = MockServer::start().await;
+        let other = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(301)
+                    .insert_header("Location", format!("{}/v1/x", other.uri())),
+            )
+            .mount(&server)
+            .await;
+        let err = post_x(&client(&server.uri())).await.unwrap_err();
+        assert_eq!(err.exit_code, 2, "{}", err.message);
+        assert!(other.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn hides_userinfo_in_the_location_and_names_a_missing_one() {
+        let server = MockServer::start().await;
+        Mock::given(path("/v1/x"))
+            .respond_with(
+                ResponseTemplate::new(301).insert_header("Location", "https://alice:secret@h/x"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(path("/v1/y"))
+            .respond_with(ResponseTemplate::new(302))
+            .mount(&server)
+            .await;
+        let api = client(&server.uri());
+        let err = get_x(&api).await.unwrap_err();
+        assert!(err.message.contains("https://h/x"), "{}", err.message);
+        assert!(
+            !err.message.contains("secret") && !err.message.contains("alice"),
+            "{}",
+            err.message
+        );
+        let err = api.get::<Value>(&["v1", "y"], &[]).await.unwrap_err();
+        assert!(err.message.contains("(no Location)"), "{}", err.message);
+        assert_eq!(err.exit_code, 2);
+    }
+
+    /// 1 接続だけ受け、要求を読み切ってから `response` を書いて閉じる。
+    fn truncating_server(response: &'static str) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut chunk).unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&buf);
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let length = text[..end]
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+                if n == 0 {
+                    break;
+                }
+            }
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    const TRUNCATED_CREATED: &str = "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"id\":";
+
+    #[tokio::test]
+    async fn reports_a_truncated_body_after_a_create_as_possibly_processed() {
+        let err = post_x(&client(&truncating_server(TRUNCATED_CREATED)))
+            .await
+            .unwrap_err();
+        assert_eq!(err.exit_code, 1);
+        assert!(
+            err.message.contains("reading the response body failed"),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.contains("has processed this request"),
+            "{}",
+            err.message
+        );
+
+        let err = get_x(&client(&truncating_server(TRUNCATED_CREATED)))
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("reading the response body failed"),
+            "{}",
+            err.message
+        );
+        assert!(!err.message.contains("has processed"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn classifies_an_error_status_even_when_its_body_is_cut() {
+        let server =
+            truncating_server("HTTP/1.1 401 Unauthorized\r\nContent-Length: 100\r\n\r\n{\"mess");
+        let err = post_x(&client(&server)).await.unwrap_err();
+        assert_eq!(err.exit_code, 3, "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn names_the_cause_of_a_refused_connection_without_the_retry_warning() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let err = post_x(&client(&format!("http://127.0.0.1:{port}")))
+            .await
+            .unwrap_err();
+        assert_eq!(err.exit_code, 1);
+        assert!(
+            err.message.to_lowercase().contains("refused"),
+            "{}",
+            err.message
+        );
+        assert!(
+            !err.message.contains("may have already processed"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_succeeds_on_no_content_and_stops_at_a_redirect() {
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path("/v1/gone"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/v1/moved"))
+            .respond_with(
+                ResponseTemplate::new(301)
+                    .insert_header("Location", format!("{}/v1/gone", server.uri())),
+            )
+            .mount(&server)
+            .await;
+        let api = client(&server.uri());
+        api.delete(&["v1", "gone"]).await.unwrap();
+        let err = api.delete(&["v1", "moved"]).await.unwrap_err();
+        assert_eq!(err.exit_code, 2, "{}", err.message);
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
     }
 }
