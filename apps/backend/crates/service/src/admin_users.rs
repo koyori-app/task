@@ -5,8 +5,8 @@ use chrono::Utc;
 use sea_orm::prelude::Uuid;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, TransactionTrait,
+    ActiveModelTrait, ActiveValue::NotSet, ActiveValue::Set, ColumnTrait, ConnectionTrait,
+    DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, TransactionTrait,
 };
 
 use crate::auth::{AuthError, create_password_hash_async};
@@ -215,6 +215,8 @@ pub async fn create_user<C: DbConn>(
         sessions_revoked_at: Set(None),
         totp_enabled: Set(false),
         developer_mode: Set(false),
+        review_auto_approve: NotSet,
+        review_auto_request_changes: NotSet,
     };
 
     user.insert(db).await.map_err(|e| {
