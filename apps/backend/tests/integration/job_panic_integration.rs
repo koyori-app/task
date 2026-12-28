@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use apalis::layers::WorkerBuilderExt;
 use apalis::prelude::{BoxDynError, Data, TaskSink, WorkerBuilder};
-use apalis_postgres::{Config, PostgresStorage};
+use apalis_postgres::PostgresStorage;
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
 use sentry::protocol::Event;
 use tokio::sync::watch;
@@ -52,7 +52,7 @@ async fn probe(n: u32, runs: Data<Arc<Runs>>) -> Result<(), BoxDynError> {
 }
 
 fn probe_storage(app: &TestApp, queue: &str) -> ProbeStorage {
-    PostgresStorage::new(&app.pg_pool).with_config(Config::default().queue(queue))
+    PostgresStorage::new(&app.pg_pool).with_config(job::storage_config(queue))
 }
 
 /// 本番と同じ層と監督の下でワーカーを起こす
@@ -230,6 +230,45 @@ fn final_panic_is_reported_once() {
         .count();
     assert_eq!(reports, 1, "{events:?}");
     assert!(!format!("{events:?}").contains(SECRET), "{events:?}");
+}
+
+/// ワーカーは、すぐに走らせる行だけを掴む。掴まれたまま待つ行は、プロセスが落ちるたびに
+/// 孤児回収で回数が増え、1 度も走らないまま上限で打ち切られる。
+/// 同時実行数（4）を越える 6 件を積み、4 件が走っている間、残りが Pending のままであることを見る
+#[tokio::test]
+async fn worker_claims_only_rows_it_runs() {
+    let _watchdog = crate::common::watchdog("走らせる行だけを掴むこと", WATCHDOG);
+    let app = TestApp::new().await;
+    let db = &app.state.db;
+    let queue = format!("job_claim_{}", Uuid::new_v4().simple());
+    let mut storage = probe_storage(&app, &queue);
+    let mut ids = Vec::new();
+    for _ in 0..6 {
+        ids.push(push(db, &mut storage, &queue, 1).await);
+    }
+    let runs = Arc::new(Runs::default());
+    let (tx, handle) = spawn_worker(&app, &queue, storage, runs.clone());
+
+    tokio::time::timeout(DEADLINE, async {
+        while runs.normal.load(Ordering::SeqCst) < 4 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("4 jobs did not start");
+    let mut pending = 0;
+    for id in &ids {
+        if job_row(db, id).await.0 == "Pending" {
+            pending += 1;
+        }
+    }
+    assert_eq!(pending, 2, "枠の外の行は掴まれない");
+
+    // 対照: 掴まなかった行も、枠が空けば走る
+    for id in &ids {
+        wait_for_row(db, id, "Done", 1).await;
+    }
+    stop_worker(tx, handle).await;
 }
 
 /// プロセスの強制終了などで回数を使い切った Pending の行は、ハンドラーを呼ばずに Failed で終える。

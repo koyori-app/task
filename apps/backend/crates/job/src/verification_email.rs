@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use apalis::prelude::{BoxDynError, Data, TaskSink};
-use apalis_postgres::{Config, PgPool, PostgresStorage};
+use apalis_postgres::{PgPool, PostgresStorage};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -34,7 +34,7 @@ impl VerificationEmailJob {
 pub type VerificationEmailStorage = crate::JobStorage<VerificationEmailJob>;
 
 pub fn build_storage(pool: &PgPool, _settings: &Settings) -> PostgresStorage<VerificationEmailJob> {
-    PostgresStorage::new(pool).with_config(Config::default().queue(QUEUE_NAME))
+    PostgresStorage::new(pool).with_config(crate::storage_config(QUEUE_NAME))
 }
 
 /// ワーカーが使う backend。INSERT の通知（LISTEN）と、取りこぼしを拾う定期の poll を併用する。

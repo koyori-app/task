@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use apalis::layers::retry::{Policy, RetryPolicy};
 use apalis::prelude::{BackendExt, BackoffConfig, PollWith, Strategy, Task, TaskBuilder};
-use apalis_postgres::{PgPool, PostgresStorage, Pubsub};
+use apalis_postgres::{Config, PgPool, PostgresStorage, Pubsub};
 
 use common::settings::Settings;
 
@@ -172,6 +172,15 @@ pub fn retry_policy() -> AttemptLimit<RetryPolicy> {
 /// プロセスの強制終了で取り直された行は、[`worker::CatchJobPanic`] が実行の前に打ち切る）。
 pub fn retry_policy_within(max_retries: usize) -> AttemptLimit<RetryPolicy> {
     AttemptLimit(RetryPolicy::retries(max_retries))
+}
+
+/// 7 本のキューに共通の storage の設定。
+///
+/// 取得は 1 行ずつにする。apalis は実行の枠が 1 つ空くたびに `batch_size` 行を掴み、すぐに
+/// 走らせない行も `Queued` で持つ。孤児回収と世代の後片付けは、その行の回数も増やして戻すので、
+/// 落ち続けるジョブと同じ取得に入った行が、1 度も走らないまま上限で打ち切られる
+pub fn storage_config(queue: &str) -> Config {
+    Config::default().queue(queue).batch_size(1)
 }
 
 /// ワーカーの backend の型。storage に、INSERT の通知と定期の poll を束ねた戦略を足したもの。
