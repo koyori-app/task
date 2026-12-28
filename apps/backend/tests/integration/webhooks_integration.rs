@@ -2328,6 +2328,34 @@ async fn ready_for_recheck_needs_a_fix_waiting_for_confirmation() {
     assert_eq!(fx.fixed_counts(ready).await, expected);
 }
 
+/// 助けを求めている指摘は直っていないので、残っている間は送らず、直った時点で送る
+#[tokio::test]
+async fn ready_for_recheck_counts_help_wanted_as_not_yet_addressed() {
+    let fx = setup().await;
+    let reviewer = fx.review_token(fx.owner.id).await;
+    let developer = fx.review_token(fx.member.id).await;
+    let ready = fx
+        .create_webhook("https://203.0.113.10/hook", &[READY], "json")
+        .await;
+
+    let (_, findings) = fx.submit_round(&reviewer, 840, &["high", "low"]).await;
+    fx.set_finding(&developer, findings[0], "help_wanted").await;
+    fx.set_finding(&developer, findings[1], "fixed").await;
+    assert_eq!(fx.fixed_counts(ready).await, Vec::<i64>::new());
+    fx.set_finding(&developer, findings[0], "fixed").await;
+    assert_eq!(fx.fixed_counts(ready).await, vec![2]);
+
+    // 着手を経た help_wanted と、その取り消しも未対応のまま
+    let (_, findings) = fx.submit_round(&reviewer, 841, &["medium", "nit"]).await;
+    fx.set_finding(&developer, findings[0], "fixed").await;
+    for state in ["fixing", "help_wanted", "open", "help_wanted"] {
+        fx.set_finding(&developer, findings[1], state).await;
+        assert_eq!(fx.fixed_counts(ready).await, vec![2], "{state}");
+    }
+    fx.set_finding(&developer, findings[1], "fixed").await;
+    assert_eq!(fx.fixed_counts(ready).await, vec![2, 2]);
+}
+
 /// 指摘の追加と遷移を PR 単位で直列にするロックを外から持つ
 async fn hold_review_lock(
     db: &sea_orm::DatabaseConnection,
