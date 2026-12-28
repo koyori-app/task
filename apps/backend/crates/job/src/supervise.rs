@@ -68,7 +68,8 @@ where
         let cause = match outcome {
             Ok(Ok(())) => "exited without error".to_string(),
             Ok(Err(e)) => e.to_string(),
-            Err(e) => e.to_string(),
+            // JoinError を書式化すると panic の文言が出る
+            Err(e) => service::join_error::join_error_cause(&e).to_string(),
         };
         if backoff == INITIAL_BACKOFF {
             error!(worker = %logical_name, generation, cause = %cause, retry_in = ?backoff, "apalis worker stopped; restarting");

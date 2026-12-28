@@ -78,6 +78,7 @@ mod notification_email_integration;
 mod oauth_instances_integration;
 mod oauth_integration;
 mod openapi_drift;
+mod panic_hook_integration;
 mod passkey_reauth_integration;
 mod password_attempts_integration;
 mod password_reset_integration;

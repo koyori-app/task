@@ -1,6 +1,10 @@
 //! Sentry の初期化と、tracing・HTTP レイヤーへの組み込み。
 
+use std::any::Any;
+use std::backtrace::{Backtrace, BacktraceStatus};
 use std::borrow::Cow;
+use std::io::Write;
+use std::panic::PanicHookInfo;
 use std::sync::LazyLock;
 
 use axum::{Router, body::Body, http::Request, middleware};
@@ -10,7 +14,7 @@ use handler::middlewares::sentry_context::scrub_request;
 use regex::Regex;
 use sentry::integrations::tower::{NewSentryLayer, SentryHttpLayer};
 use sentry::integrations::tracing::{BreadcrumbLayer, ErrorLayer, SpanLayer};
-use sentry::protocol::{Breadcrumb, Context, Event, Value};
+use sentry::protocol::{Breadcrumb, Context, Event, Exception, Mechanism, Value};
 use tower::ServiceBuilder;
 use tracing::{Level, Metadata, Subscriber};
 use tracing_subscriber::Layer;
@@ -101,6 +105,67 @@ pub fn client_options(
         .filter(|env| !env.is_empty())
         .map(|env| Cow::Owned(env.to_owned()));
     Ok(Some(options))
+}
+
+/// 実行時に組み立てられた panic の文言の代わりに出す固定の文
+pub const PANIC_MESSAGE_WITHHELD: &str = "<panic message withheld>";
+
+/// コンパイル時に決まる文言（`&'static str`）だけを返す。ほかは固定の文にする。
+/// `format!` された文言（`String`）には宛先などの実行時の値が混ざりうる
+pub fn panic_message(payload: &(dyn Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&'static str>()
+        .copied()
+        .unwrap_or(PANIC_MESSAGE_WITHHELD)
+}
+
+/// `main` の先頭で 1 度だけ呼ぶ。panic フックの持ち主はここだけにする
+/// （Sentry の panic 連携は入れていない）。試験のプロセスには置かない
+pub fn install_panic_hook() {
+    std::panic::set_hook(Box::new(report_panic));
+}
+
+/// panic を標準エラーに 1 行、Sentry に 1 件で報告する。出すのは場所・スレッド名・
+/// スタックトレースと [`panic_message`] の文で、std の既定のフックは呼ばない（文言を出すため）。
+/// `tracing::error!` も使わない（`ErrorLayer` が Sentry の 2 件目を作るため）
+pub fn report_panic(info: &PanicHookInfo<'_>) {
+    let message = panic_message(info.payload());
+    let location = info
+        .location()
+        .map_or_else(|| "<unknown>".to_owned(), ToString::to_string);
+    let thread = std::thread::current();
+    let name = thread.name().unwrap_or("<unnamed>");
+    // フックの中で panic すると abort になるので、書き込みの失敗は無視する
+    let mut stderr = std::io::stderr().lock();
+    let _ = writeln!(stderr, "thread '{name}' panicked at {location}: {message}");
+    let backtrace = Backtrace::capture();
+    if backtrace.status() == BacktraceStatus::Captured {
+        let _ = writeln!(stderr, "{backtrace}");
+    }
+    drop(stderr);
+
+    // Sentry の panic 連携と同じ形のイベント。クライアントが無ければ何もしない
+    sentry::Hub::with_active(|hub| {
+        hub.capture_event(Event {
+            exception: vec![Exception {
+                ty: "panic".into(),
+                mechanism: Some(Mechanism {
+                    ty: "panic".into(),
+                    handled: Some(false),
+                    ..Default::default()
+                }),
+                value: Some(format!("{message} at {location}")),
+                stacktrace: sentry::integrations::backtrace::current_stacktrace(),
+                ..Default::default()
+            }]
+            .into(),
+            level: sentry::Level::Fatal,
+            ..Default::default()
+        });
+        if let Some(client) = hub.client() {
+            client.flush(None);
+        }
+    });
 }
 
 /// Sentry を初期化済みか。未初期化なら送り先が無いので、レイヤーを積まずコストをなくす。
@@ -278,6 +343,21 @@ mod tests {
             let subscriber = tracing_subscriber::registry().with(tracing_layer());
             tracing::subscriber::with_default(subscriber, run);
         })
+    }
+
+    #[test]
+    fn panic_message_keeps_only_compile_time_text() {
+        let payload = |f: fn()| std::panic::catch_unwind(f).unwrap_err();
+        let secret = "secret@example.com";
+
+        let constant = payload(|| panic!("static text"));
+        assert_eq!(panic_message(&*constant), "static text");
+        let formatted =
+            payload(|| panic!("{} exploded", std::hint::black_box("secret@example.com")));
+        assert!(formatted.downcast_ref::<String>().unwrap().contains(secret));
+        assert_eq!(panic_message(&*formatted), PANIC_MESSAGE_WITHHELD);
+        let other = payload(|| std::panic::panic_any(42u8));
+        assert_eq!(panic_message(&*other), PANIC_MESSAGE_WITHHELD);
     }
 
     #[test]

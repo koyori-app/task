@@ -5,6 +5,7 @@
 //! `Pending` に戻って回数を見ずに走り直す。本番と同じ `job::worker::with_job_layers` と
 //! `job::supervise::supervise` の組み方で動かす。
 
+use std::panic::PanicHookInfo;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -166,11 +167,40 @@ async fn stop_worker(tx: watch::Sender<bool>, handle: JoinHandle<()>) {
         .expect("supervisor join");
 }
 
+type PanicHook = dyn Fn(&PanicHookInfo<'_>) + Send + Sync;
+
+/// 本番のフック（`report_panic`）を置き、drop で元へ戻す。
+/// 元のフックも呼ぶ（試験の失敗の文言を読めるままにするため）
+struct ProductionPanicHook(Arc<PanicHook>);
+
+impl ProductionPanicHook {
+    fn install() -> Self {
+        let previous: Arc<PanicHook> = Arc::from(std::panic::take_hook());
+        let chained = previous.clone();
+        std::panic::set_hook(Box::new(move |info| {
+            backend::observability::report_panic(info);
+            chained(info);
+        }));
+        Self(previous)
+    }
+}
+
+impl Drop for ProductionPanicHook {
+    fn drop(&mut self) {
+        // 巻き戻しの途中で `set_hook` を呼ぶと abort になる
+        if !std::thread::panicking() {
+            let previous = self.0.clone();
+            std::panic::set_hook(Box::new(move |info| previous(info)));
+        }
+    }
+}
+
 /// panic するジョブと正常なジョブ（2 秒かかる）を 1 件ずつ、同じワーカーで動かす。
 /// Sentry の Hub はスレッドに紐づくので、current_thread のランタイムでワーカーも同じスレッドで動かす
 fn run_panicking_job() -> Vec<Event<'static>> {
     let _watchdog = crate::common::watchdog("panic するジョブの試行が止まること", WATCHDOG);
     sentry::test::with_captured_events(|| {
+        let _hook = ProductionPanicHook::install();
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -218,7 +248,7 @@ fn panicking_job_stops_at_max_attempts_and_spares_the_others() {
 }
 
 /// 最終的に失敗した panic は 1 件だけ報告され、panic の文言はどの報告にも載らない。
-/// 試験の中では Sentry の panic 連携は入っていないので、数えるのは `JobFailureReportLayer` の報告だけ
+/// 試行ごとの panic は、フックが場所だけを報告する（上限の回数ちょうど）
 #[test]
 fn final_panic_is_reported_once() {
     let events = run_panicking_job();
@@ -229,6 +259,20 @@ fn final_panic_is_reported_once() {
         })
         .count();
     assert_eq!(reports, 1, "{events:?}");
+    let panics: Vec<_> = events
+        .iter()
+        .flat_map(|e| e.exception.iter())
+        .filter(|x| x.mechanism.as_ref().is_some_and(|m| m.ty == "panic"))
+        .map(|x| x.value.clone().unwrap_or_default())
+        .collect();
+    assert_eq!(panics.len(), job::DEFAULT_MAX_ATTEMPTS, "{events:?}");
+    for value in &panics {
+        assert!(
+            value.starts_with(backend::observability::PANIC_MESSAGE_WITHHELD),
+            "{value}"
+        );
+        assert!(value.contains("job_panic_integration.rs"), "{value}");
+    }
     assert!(!format!("{events:?}").contains(SECRET), "{events:?}");
 }
 

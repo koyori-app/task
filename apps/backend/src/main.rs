@@ -1,7 +1,15 @@
 use backend::{AppState, server::run, utils::smtp::SmtpClient};
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+// 起動時の panic も伏せるため、ランタイムを作る前にフックを置く（`#[tokio::main]` は本体より先にランタイムを作る）
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    backend::observability::install_panic_hook();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run_server())
+}
+
+async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     let settings = backend::settings::load_settings()?;
     backend::utils::drive::reject_legacy_quota_env().map_err(std::io::Error::other)?;
     let _guard = backend::observability::client_options(&settings)?.map(sentry::init);

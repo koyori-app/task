@@ -418,7 +418,12 @@ where
         f()
     })
     .await
-    .map_err(|e| AuthError::Internal(anyhow::anyhow!("argon2 task: {e}")))?
+    .map_err(|e| {
+        AuthError::Internal(anyhow::anyhow!(
+            "argon2 task: {}",
+            crate::join_error::join_error_cause(&e)
+        ))
+    })?
 }
 
 /// [`create_password_hash`] を枠の内側の blocking スレッドで行う。HTTP の入口はこちらを使う。
