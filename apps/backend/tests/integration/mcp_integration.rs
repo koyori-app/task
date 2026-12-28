@@ -2339,7 +2339,8 @@ async fn set_visibility_is_refused_to_others_without_write_task_and_for_a_bad_co
         json!({ "task": reference, "members_only": true }),
     )
     .await;
-    assert!(outcome.error().starts_with("403"), "{}", outcome.error());
+    let forbidden = "403 forbidden (only the creator of the task (the author of the comment) or a project admin can change it, and the token needs write:task)";
+    assert_eq!(outcome.error(), forbidden);
 
     // write:task の無い PAT
     let read_only = app
@@ -2357,17 +2358,23 @@ async fn set_visibility_is_refused_to_others_without_write_task_and_for_a_bad_co
         json!({ "task": reference, "members_only": true }),
     )
     .await;
-    assert!(outcome.error().starts_with("403"), "{}", outcome.error());
+    assert_eq!(outcome.error(), forbidden);
 
-    // UUID でない comment_id は API を呼ぶ前に断る
-    let outcome = call(
-        &app,
-        &token,
-        "set_visibility",
-        json!({ "task": reference, "comment_id": "bad", "members_only": true }),
-    )
-    .await;
-    assert_eq!(outcome.error(), "comment_id must be a UUID");
+    // UUID でない comment_id は API を呼ぶ前に断る。空文字と空白も省略と読まず、タスク本体は変えない
+    for bad in ["bad", "", "  "] {
+        let outcome = call(
+            &app,
+            &token,
+            "set_visibility",
+            json!({ "task": reference, "comment_id": bad, "members_only": true }),
+        )
+        .await;
+        assert_eq!(outcome.error(), "comment_id must be a UUID", "{bad:?}");
+    }
+    let task = call(&app, &token, "get_task", json!({ "task": reference }))
+        .await
+        .json();
+    assert_eq!(task["members_only"], false);
 
     // 対照: 作成者は同じ切り替えが通る
     let changed = call(

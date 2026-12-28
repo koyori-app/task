@@ -495,8 +495,9 @@ pub enum TasksCommand {
     /// Show a task or one of its comments to members only, or lift that
     ///
     /// In a public project, a task or comment that is not members-only can be read without
-    /// signing in. Only the creator of the task (the author of the comment) or a project admin
-    /// can change it.
+    /// signing in, but a comment stays hidden while its task or, for a reply, its parent comment
+    /// is members-only. Only the creator of the task (the author of the comment) or a project
+    /// admin can change it.
     #[command(group(clap::ArgGroup::new("visibility").required(true).multiple(false)))]
     Visibility {
         /// Task ref (KEY-N or UUID)

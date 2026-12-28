@@ -219,9 +219,11 @@ UTF-8 として読めない本文は `200 The response is not valid UTF-8` を�
 文書に紛れた指示にクライアントが従わないよう、2 つのツールの説明とサーバーの説明に、信頼しないデータとして扱うことを書いている。
 
 任意の引数のうち `tenant`、`project`、`status`、`priority`、`q`、`sort`、`filter`、`cursor`、`task_type`、`milestone`、`sprint`、`file`、`repo`、`from_repo`、ID、日付は、空文字を省略として読む。
+ただし `set_visibility` の `comment_id` は、空文字や空白を UUID でない値として断る。省略として読むと、コメントのつもりの切り替えがタスク本体に当たるためである。
 `title`、`description`、`body`、`summary`、`note` は空文字のまま API へ渡す。
 
 公開プロジェクトでは、`create_task`、`bulk_create_tasks`、`add_task_comment` で作ったタスクとコメントは、`members_only` を true にしない限り未認証の人から読める。
+ただし、タスクがメンバーのみのとき、そのコメントは未認証の人から読めない。返信は、親のコメントがメンバーのみのときも読めない。
 作った後に隠すときと隠すのをやめるときは `set_visibility` を使う。3 つの作成のツールと `set_visibility` の説明にも、このことを書いている。
 
 ### テナントの決め方
