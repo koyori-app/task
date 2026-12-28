@@ -15,12 +15,12 @@
     "test:style": "node --test scripts/lint-style.test.mjs"
   },
   "dependencies": {
-    "@cloudflare/nimbus-docs": "^0.20.0",
+    "@cloudflare/nimbus-docs": "^0.21.0",
     "@fontsource-variable/inter": "^5.2.8",
     "@fontsource-variable/jetbrains-mono": "^5.2.8",
     "@iconify-json/ph": "^1.2.0",
     "@resvg/resvg-js": "^2.6.2",
-    "astro": "7.5.1",
+    "astro": "7.5.3",
     "clsx": "^2.1.1",
     "mermaid": "12.4.1",
     "satori": "^0.64.0",
@@ -29,7 +29,7 @@
   },
   "devDependencies": {
     "@astrojs/check": "^0.9.8",
-    "@astrojs/language-server": "2.17.4",
+    "@astrojs/language-server": "2.17.5",
     "@expo-google-fonts/noto-sans-jp": "0.4.4",
     "@tailwindcss/vite": "^4.1.4",
     "pagefind": "^1.5.2",
