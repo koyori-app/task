@@ -173,7 +173,7 @@ struct ListReviewFindingsArgs {
     tenant: Option<String>,
 }
 
-/// 知らない引数は断る。`findings` は省けるので、綴りを誤ったキーを捨てると指摘 0 件のラウンドになる
+// 知らない引数は断る。`findings` は省けるので、綴りを誤ったキーを捨てると指摘 0 件のラウンドになる
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct FindingArg {
@@ -190,7 +190,7 @@ struct FindingArg {
     line: Option<i32>,
 }
 
-/// 知らない引数は断る。`findings` は省けるので、綴りを誤ったキーを捨てると指摘 0 件のラウンドになる
+// 知らない引数は断る。`findings` は省けるので、綴りを誤ったキーを捨てると指摘 0 件のラウンドになる
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SubmitReviewArgs {
