@@ -1121,3 +1121,123 @@ async fn public_milestone_counts_exclude_members_only_tasks() {
         "匿名にメンバー限定タスクの件数が漏れた: {detail}"
     );
 }
+
+/// 「メンバーのみ」の切り替えは、値が変わったときだけ履歴と監査ログに 1 行ずつ残り、
+/// 公開読み取りの履歴には出ない（TASK-936）。
+#[tokio::test]
+async fn visibility_changes_are_recorded_once_and_hidden_from_public_history() {
+    use sea_orm::{ColumnTrait, PaginatorTrait, QueryFilter};
+
+    let mut app = TestApp::new().await;
+    let fx = setup(&mut app).await;
+    enable_public(&mut app, &fx, false).await;
+    let (task_id, _) = create_task(
+        &mut app,
+        &fx,
+        json!({ "title": "切り替えの対象", "status_id": fx.status_id }),
+    )
+    .await;
+    let comment_id = create_comment(&mut app, &fx, task_id, "コメント", None, false).await;
+    let task_vis = format!("{}/tasks/{task_id}/visibility", base(&fx));
+    let comment_vis = format!(
+        "{}/tasks/{task_id}/comments/{comment_id}/visibility",
+        base(&fx)
+    );
+    let activities_path = format!("{}/tasks/{task_id}/activities?limit=100", base(&fx));
+
+    async fn changes(app: &TestApp, path: &str) -> (Vec<Value>, i64) {
+        let res = app.get_with_session(path).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: Value = res.json().await.expect("activities json");
+        let rows = body["activities"]
+            .as_array()
+            .expect("activities")
+            .iter()
+            .filter(|a| a["event_type"] == "visibility_changed")
+            .cloned()
+            .collect();
+        (rows, body["total"].as_i64().expect("total"))
+    }
+    async fn put(app: &TestApp, path: &str, members_only: bool) -> StatusCode {
+        app.put_json_with_session(path, json!({ "members_only": members_only }))
+            .await
+            .status()
+    }
+    let audit_db = app.state.db.clone();
+    let tenant_id = fx.tp.tenant_id;
+    let audit_count = |action: &'static str| {
+        let db = audit_db.clone();
+        async move {
+            entity::audit_logs::Entity::find()
+                .filter(entity::audit_logs::Column::Action.eq(action))
+                .filter(entity::audit_logs::Column::TenantId.eq(tenant_id))
+                .count(&db)
+                .await
+                .expect("audit count")
+        }
+    };
+
+    // タスク: 付ける → 同じ値 → 外す
+    assert_eq!(put(&app, &task_vis, true).await, StatusCode::OK);
+    let (rows, _) = changes(&app, &activities_path).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["payload"], json!({ "members_only": true }));
+    assert_eq!(rows[0]["user"]["id"], fx.owner.id.to_string());
+    assert_eq!(put(&app, &task_vis, true).await, StatusCode::OK);
+    assert_eq!(changes(&app, &activities_path).await.0.len(), 1);
+    assert_eq!(audit_count("task.visibility.update").await, 1);
+    assert_eq!(put(&app, &task_vis, false).await, StatusCode::OK);
+    let (rows, _) = changes(&app, &activities_path).await;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["payload"], json!({ "members_only": false }));
+
+    // コメント: 付ける → 同じ値 → 外す
+    assert_eq!(put(&app, &comment_vis, true).await, StatusCode::OK);
+    assert_eq!(put(&app, &comment_vis, true).await, StatusCode::OK);
+    assert_eq!(put(&app, &comment_vis, false).await, StatusCode::OK);
+    let (rows, owner_total) = changes(&app, &activities_path).await;
+    assert_eq!(rows.len(), 4);
+    let with_comment = rows
+        .iter()
+        .filter(|a| a["payload"]["comment_id"] == comment_id.to_string())
+        .count();
+    assert_eq!(with_comment, 2, "{rows:?}");
+
+    let log = entity::audit_logs::Entity::find()
+        .filter(entity::audit_logs::Column::Action.eq("task.comment.visibility.update"))
+        .filter(entity::audit_logs::Column::TenantId.eq(fx.tp.tenant_id))
+        .all(&app.state.db)
+        .await
+        .expect("audit rows");
+    assert_eq!(log.len(), 2);
+    assert!(log.iter().all(|l| l.actor_id == Some(fx.owner.id)
+        && l.resource_type == "task_comment"
+        && l.resource_id == comment_id.to_string()));
+    assert!(log.iter().any(|l| {
+        l.metadata.as_ref().is_some_and(|m| {
+            m["before"] == json!({ "members_only": false })
+                && m["after"] == json!({ "members_only": true })
+                && m["task_id"] == task_id.to_string()
+        })
+    }));
+    assert_eq!(audit_count("task.visibility.update").await, 2);
+
+    // 権限の無い所属者は 403 で、記録は増えない
+    login(&mut app, &fx.member).await;
+    assert_eq!(put(&app, &task_vis, true).await, StatusCode::FORBIDDEN);
+    login(&mut app, &fx.owner).await;
+    assert_eq!(changes(&app, &activities_path).await.0.len(), 4);
+    assert_eq!(audit_count("task.visibility.update").await, 2);
+
+    // 未認証の履歴には 1 行も出ず、件数にも入らない
+    let anon = anon_json(&app, &activities_path).await;
+    let events: Vec<&str> = anon["activities"]
+        .as_array()
+        .expect("activities")
+        .iter()
+        .filter_map(|a| a["event_type"].as_str())
+        .collect();
+    assert!(events.contains(&"task_created"), "{anon}");
+    assert!(!events.contains(&"visibility_changed"), "{anon}");
+    assert_eq!(anon["total"].as_i64().expect("total"), owner_total - 4);
+}

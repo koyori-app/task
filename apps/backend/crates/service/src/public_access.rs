@@ -11,6 +11,7 @@ use crate::access::{AccessSubject, authorize_tenant, tenant_role};
 use crate::audit::{self, AuditOrigin};
 use crate::db_handle::DbConn;
 use crate::error::AppError;
+use crate::events::task::{TaskEvent, TaskEventContext, dispatch};
 use crate::project_members::{
     lock_membership_changes, project_admin_ground, require_project_admin,
 };
@@ -137,6 +138,8 @@ pub async fn set_project_public_access(
 ///
 /// 所属変更と同じロックを取り、ロック後に所属を認可し直す。タスクは作成者かプロジェクト
 /// Admin 以上、コメントは投稿者かプロジェクト Admin 以上が変えられる。
+/// 値が変わったときだけ、同じトランザクションで活動 `visibility_changed` と監査ログを書く。
+#[allow(clippy::too_many_arguments)]
 pub async fn set_visibility(
     db: &impl DbConn<Conn = DatabaseConnection>,
     subject: AccessSubject,
@@ -145,6 +148,7 @@ pub async fn set_visibility(
     task_id: Uuid,
     comment_id: Option<Uuid>,
     visibility: Visibility,
+    origin: AuditOrigin,
 ) -> Result<Visibility, AppError> {
     let db = db.conn();
     let txn = db.begin().await?;
@@ -160,14 +164,21 @@ pub async fn set_visibility(
     let admin = project_admin_ground(&txn, tenant_id, project_id, subject.user_id)
         .await?
         .is_some();
-    match comment_id {
+    let members_only = visibility.members_only;
+    // 比べるのはロック後に読んだ値。同じ値の要求は書かず、同時に 2 本来ても記録は 1 行
+    let (action, resource_type, resource_id) = match comment_id {
         None => {
             if task.created_by != subject.user_id && !admin {
                 return Err(AppError::Forbidden);
             }
+            if task.members_only == members_only {
+                txn.commit().await?;
+                return Ok(visibility);
+            }
             let mut active: tasks::ActiveModel = task.into();
-            active.members_only = Set(visibility.members_only);
+            active.members_only = Set(members_only);
             active.update(&txn).await?;
+            ("task.visibility.update", "task", task_id)
         }
         Some(comment_id) => {
             let comment = task_comments::Entity::find_by_id(comment_id)
@@ -180,11 +191,48 @@ pub async fn set_visibility(
             if comment.user_id != subject.user_id && !admin {
                 return Err(AppError::Forbidden);
             }
+            if comment.members_only == members_only {
+                txn.commit().await?;
+                return Ok(visibility);
+            }
             let mut active: task_comments::ActiveModel = comment.into();
-            active.members_only = Set(visibility.members_only);
+            active.members_only = Set(members_only);
             active.update(&txn).await?;
+            ("task.comment.visibility.update", "task_comment", comment_id)
         }
-    }
+    };
+    let ctx = TaskEventContext {
+        project_id,
+        task_id,
+        actor_id: Some(subject.user_id),
+        notify: false,
+    };
+    dispatch(
+        &txn,
+        &ctx,
+        TaskEvent::VisibilityChanged {
+            members_only,
+            comment_id,
+        },
+    )
+    .await?;
+    audit::record(
+        &txn,
+        subject.user_id,
+        action,
+        resource_type,
+        &resource_id.to_string(),
+        Some(tenant_id),
+        Some(serde_json::json!({
+            "tenant_id": tenant_id,
+            "project_id": project_id,
+            "task_id": task_id,
+            "before": { "members_only": !members_only },
+            "after": { "members_only": members_only },
+        })),
+        origin,
+    )
+    .await?;
     txn.commit().await?;
     Ok(visibility)
 }

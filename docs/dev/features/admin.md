@@ -137,6 +137,8 @@ flowchart TD
 | `system.settings.update` | `system` | システム設定の変更 |
 | `user.profile.update` | `user` | 本人によるユーザー名・アバターの更新 |
 | `task.description_revision.delete` | `task_description_revision` | [タスクの説明の版](/dev/features/tasks/core#説明文)の削除（`resource_id` は版の ID、`tenant_id` つき） |
+| `task.visibility.update` | `task` | タスクの「メンバーのみ」の切り替え。値が変わらなければ記録しない |
+| `task.comment.visibility.update` | `task_comment` | コメントの「メンバーのみ」の切り替え。値が変わらなければ記録しない |
 
 テナントの設定とロールの更新は、値が変わらなければ記録しない。部署・役職・チームだけの変更と、招待の辞退も記録しない。
 
@@ -207,9 +209,12 @@ flowchart TD
 
 // task.description_revision.delete（版の本文は載せない）
 { "tenant_id": "uuid", "task_id": "uuid", "project_id": "uuid", "revision_created_at": "...", "revision_editor_id": "uuid" }
+
+// task.visibility.update / task.comment.visibility.update
+{ "tenant_id": "uuid", "project_id": "uuid", "task_id": "uuid", "before": { "members_only": true }, "after": { "members_only": false } }
 ```
 
-メンバー・招待・BOT・タスクの説明の版の削除の記録は `resource_id` がテナントの ID ではないので、テナントの削除で `tenant_id` の列が NULL になっても追えるよう、`metadata` に `tenant_id` を載せる。
+メンバー・招待・BOT・タスクの説明の版の削除・表示制限の切り替えの記録は `resource_id` がテナントの ID ではないので、テナントの削除で `tenant_id` の列が NULL になっても追えるよう、`metadata` に `tenant_id` を載せる。
 
 `tenant.update` の `icon_url` は `changed_fields` に名前だけを載せ、値は載せない。`description` の前後の値は先頭の 1,000 文字までである。PAT と招待のトークンは、ハッシュや末尾の文字も含めて載せない。
 
@@ -217,7 +222,7 @@ flowchart TD
 
 操作が成功した後に INSERT する。バリデーションエラーなどの失敗した操作は記録しない。
 
-管理者操作では対象の更新と監査ログの INSERT は別のトランザクションなので、INSERT に失敗すると、操作は成立したまま応答が `500` になる。`user.profile.update`・`task.description_revision.delete` と、`tenant.` で始まるテナントの管理操作は、対象の更新・削除と同じトランザクションで記録する。記録に失敗すれば操作も取り消される。`tenant.delete` は削除より前に INSERT する。
+管理者操作では対象の更新と監査ログの INSERT は別のトランザクションなので、INSERT に失敗すると、操作は成立したまま応答が `500` になる。`user.profile.update`・`task.description_revision.delete`・`task.visibility.update`・`task.comment.visibility.update` と、`tenant.` で始まるテナントの管理操作は、対象の更新・削除と同じトランザクションで記録する。記録に失敗すれば操作も取り消される。`tenant.delete` は削除より前に INSERT する。
 
 監査ログは追記専用である。更新・削除する API は無く、DB では `app_role` というロールが存在する環境に限り `UPDATE` / `DELETE` を剥奪する。`app_role` は外部プロビジョニング前提で、存在しない環境もある。
 

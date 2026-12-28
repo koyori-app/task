@@ -221,6 +221,8 @@ pub async fn list_activities(
 pub async fn set_comment_visibility(
     State(state): State<AppState>,
     auth: AuthUser,
+    headers: axum::http::HeaderMap,
+    client_ip: crate::client_ip::ClientIp,
     Path((tenant_id, project_id, id, cid)): Path<(Uuid, Uuid, String, Uuid)>,
     Json(payload): Json<Visibility>,
 ) -> Result<Json<Visibility>, AppError> {
@@ -237,6 +239,7 @@ pub async fn set_comment_visibility(
             task.id,
             Some(cid),
             payload,
+            crate::handlers::admin_audit::audit_origin(&headers, &client_ip),
         )
         .await?,
     ))

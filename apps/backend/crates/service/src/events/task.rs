@@ -99,6 +99,12 @@ pub enum TaskEvent<'a> {
     AssigneeRemoved {
         user_id: Uuid,
     },
+    /// タスク（`comment_id` が None）かコメントの「メンバーのみ」の切り替え。
+    /// 記録だけ。通知も Webhook も出さない
+    VisibilityChanged {
+        members_only: bool,
+        comment_id: Option<Uuid>,
+    },
     AssigneeCompleted {
         user_id: Uuid,
     },
@@ -199,6 +205,13 @@ impl TaskEvent<'_> {
             Self::LabelRemoved { label_id, name } => ActivityEvent::LabelRemoved { label_id, name },
             Self::AssigneeAdded { user_id, role } => ActivityEvent::AssigneeAdded { user_id, role },
             Self::AssigneeRemoved { user_id } => ActivityEvent::AssigneeRemoved { user_id },
+            Self::VisibilityChanged {
+                members_only,
+                comment_id,
+            } => ActivityEvent::VisibilityChanged {
+                members_only,
+                comment_id,
+            },
             Self::AssigneeCompleted { user_id } => ActivityEvent::AssigneeCompleted { user_id },
             Self::AssigneeReopened { user_id } => ActivityEvent::AssigneeReopened { user_id },
             Self::CommentAdded { comment, .. } => ActivityEvent::CommentAdded {
@@ -255,6 +268,7 @@ impl TaskEvent<'_> {
             | Self::LabelRemoved { .. }
             | Self::AssigneeAdded { .. }
             | Self::AssigneeRemoved { .. }
+            | Self::VisibilityChanged { .. }
             | Self::AssigneeCompleted { .. }
             | Self::AssigneeReopened { .. }
             | Self::CommentAdded { .. }
@@ -457,6 +471,7 @@ pub async fn dispatch<C: ConnectionTrait>(
         | TaskEvent::LabelAdded { .. }
         | TaskEvent::LabelRemoved { .. }
         | TaskEvent::AssigneeRemoved { .. }
+        | TaskEvent::VisibilityChanged { .. }
         | TaskEvent::AssigneeCompleted { .. }
         | TaskEvent::AssigneeReopened { .. }
         | TaskEvent::RelationAdded { .. }
@@ -679,6 +694,22 @@ mod tests {
                 TaskEvent::AssigneeRemoved { user_id: id },
                 "assignee_removed",
                 json!({ "user_id": id }),
+            ),
+            (
+                TaskEvent::VisibilityChanged {
+                    members_only: false,
+                    comment_id: None,
+                },
+                "visibility_changed",
+                json!({ "members_only": false }),
+            ),
+            (
+                TaskEvent::VisibilityChanged {
+                    members_only: true,
+                    comment_id: Some(id),
+                },
+                "visibility_changed",
+                json!({ "members_only": true, "comment_id": id }),
             ),
             (
                 TaskEvent::AssigneeCompleted { user_id: id },
