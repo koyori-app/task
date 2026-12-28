@@ -32,6 +32,8 @@ jobs:
           POSTGRES_USER: test
           POSTGRES_PASSWORD: test
           POSTGRES_DB: test
+          # 既定の 100 接続では、並行系の試験が重なると too many clients で落ちる。scripts/verify.sh と揃える
+          POSTGRES_INITDB_ARGS: "-c max_connections=500"
         ports:
           - 5432:5432
         options: >-
