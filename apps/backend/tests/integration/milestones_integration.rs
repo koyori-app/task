@@ -40,6 +40,7 @@ async fn insert_task(
         completed_at: Set(None),
         deleted_at: Set(deleted.then(|| chrono::Utc::now().into())),
         members_only: Set(false),
+        created_via: Set(None),
     }
     .insert(&app.state.db)
     .await

@@ -1117,6 +1117,7 @@ async fn create_deferred_task<C: ConnectionTrait>(
         require_all_assignees_done: Set(false),
         task_type_id: Set(None),
         members_only: Set(false),
+        created_via: Set(Some(tasks::TaskCreatedVia::Review)),
         estimated_minutes: Set(None),
         is_archived: Set(false),
         created_by: Set(actor_id),

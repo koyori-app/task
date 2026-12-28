@@ -1,5 +1,5 @@
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::error::{AppError, ServerError};
-use crate::extractors::{AuthUser, ReadCredentials};
+use crate::extractors::{AuthUser, McpAudience, ReadCredentials};
 use crate::openapi::{BadInputErrors, CrudErrors, InvalidInputError};
 use entity::tasks;
 use payload::task_query::*;
@@ -100,6 +100,7 @@ pub async fn create_task(
     State(state): State<AppState>,
     auth: AuthUser,
     Path((tenant_id, project_id)): Path<(Uuid, Uuid)>,
+    mcp: Option<Extension<McpAudience>>,
     Valid(Json(payload)): Valid<Json<CreateTaskRequest>>,
 ) -> Result<(StatusCode, Json<TaskDetailResponse>), AppError> {
     auth.require_scope(entity::scopes::Scope::WriteTask)?;
@@ -110,6 +111,7 @@ pub async fn create_task(
         tenant_id,
         project_id,
         actor_id: auth.user_id,
+        created_via: auth.task_created_via(mcp.is_some()),
     };
     let model = service::tasks::create_task(&state.db, &ctx, payload).await?;
     Ok((
@@ -142,6 +144,7 @@ pub async fn bulk_create_tasks(
     State(state): State<AppState>,
     auth: AuthUser,
     Path((tenant_id, project_id)): Path<(Uuid, Uuid)>,
+    mcp: Option<Extension<McpAudience>>,
     Valid(Json(payload)): Valid<Json<BulkCreateTasksRequest>>,
 ) -> Result<(StatusCode, Json<BulkCreateTasksResponse>), AppError> {
     auth.require_scope(entity::scopes::Scope::WriteTask)?;
@@ -152,6 +155,7 @@ pub async fn bulk_create_tasks(
         tenant_id,
         project_id,
         actor_id: auth.user_id,
+        created_via: auth.task_created_via(mcp.is_some()),
     };
     let models = service::tasks::bulk_create_tasks(&state.db, &ctx, payload).await?;
 

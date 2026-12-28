@@ -314,6 +314,7 @@ mod tests {
             sprint_id: None,
             completed_at: None,
             members_only: false,
+            created_via: None,
             search_vector: None,
         }
     }

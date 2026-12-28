@@ -51,6 +51,7 @@ pub(crate) async fn insert_task(
         completed_at: Set(None),
         deleted_at: Set(None),
         members_only: Set(false),
+        created_via: Set(None),
     }
     .insert(&app.state.db)
     .await

@@ -770,6 +770,7 @@ mod tests {
             completed_at: None,
             deleted_at: None,
             members_only: false,
+            created_via: None,
             search_vector: None,
         };
         let comment_cases = [
