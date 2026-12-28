@@ -195,7 +195,9 @@ task tasks comment TASK-181 "社内の事情" --members-only
 ```
 
 公開プロジェクトでは、`--members-only` を付けずに作ったタスクとコメントは未認証の人から読める。
-付けると、メンバーだけに見せる。後から切り替えるときは `tasks visibility` を使う。
+付けると、メンバーだけに見せる。
+タスクがメンバーのみのとき、そのコメントは未認証の人から読めない。返信は、親のコメントがメンバーのみのときも読めない。
+後から切り替えるときは `tasks visibility` を使う。
 
 ```bash
 task tasks visibility TASK-181 --members-only       # タスクをメンバーだけに見せる

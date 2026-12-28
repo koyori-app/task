@@ -588,8 +588,9 @@ struct SetVisibilityArgs {
     /// Project key or UUID. Required when `task` is a UUID; ignored when `task` is KEY-N
     #[serde(default, deserialize_with = "blank_as_none")]
     project: Option<String>,
-    /// Comment UUID. Changes that comment instead of the task
-    #[serde(default, deserialize_with = "blank_as_none")]
+    /// Comment UUID. Changes that comment instead of the task. An empty string is refused
+    // 空文字を省略と読むと、コメントのつもりの切り替えがタスク本体に当たる
+    #[serde(default)]
     comment_id: Option<String>,
     /// true shows it to members only; false lifts that
     members_only: bool,
@@ -989,7 +990,11 @@ impl TaskMcp {
         let body = to_body(&Visibility {
             members_only: args.members_only,
         })?;
-        api.put(&target, &body).await
+        api.put(&target, &body).await.map_err(|failure| {
+            failure.explain_forbidden(|| {
+                "only the creator of the task (the author of the comment) or a project admin can change it, and the token needs write:task".into()
+            })
+        })
     }
 
     async fn run_link_pull_request(
@@ -1148,7 +1153,7 @@ impl TaskMcp {
     }
 
     #[tool(
-        description = "Add a comment to a task. Needs the write:task scope. In a public project it can be read without signing in unless members_only is true."
+        description = "Add a comment to a task. Needs the write:task scope. In a public project it can be read without signing in unless members_only is true, the task is members-only, or the parent comment of a reply is members-only."
     )]
     async fn add_task_comment(
         &self,
@@ -1159,7 +1164,7 @@ impl TaskMcp {
     }
 
     #[tool(
-        description = "Show a task or one of its comments to members only, or lift that. Pass comment_id to change a comment. In a public project a task or comment that is not members-only can be read without signing in. Only the creator of the task (the author of the comment) or a project admin can change it. Needs the write:task scope."
+        description = "Show a task or one of its comments to members only, or lift that. Pass comment_id to change a comment. In a public project a task or comment that is not members-only can be read without signing in, but a comment stays hidden while its task or, for a reply, its parent comment is members-only.Only the creator of the task (the author of the comment) or a project admin can change it. Needs the write:task scope."
     )]
     async fn set_visibility(
         &self,
