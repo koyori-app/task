@@ -355,6 +355,42 @@ describe('followPair', () => {
     expect(followPair(p.doc, first, null)).toEqual({ from: null, to: null });
   });
 
+  it('左端だけが前に 1 回写されていても、両端のそろう枝の組を返し、そろう組が無ければ null', () => {
+    const { doc, left, right } = twoEnds();
+    // 左端は前の分割の写し（系譜の深さ 1）、右端はその後に打った字（深さ 0）
+    const [copied] = copyTo(doc, [left]) as [Y.ID];
+    const [b, c, d] = [0, 1, 2].map(() => copyTo(doc, [copied, right])) as [
+      [Y.ID, Y.ID],
+      [Y.ID, Y.ID],
+      [Y.ID, Y.ID],
+    ];
+    kill(doc, copied);
+    const [again] = copyTo(doc, [b[0]], true);
+    gcLeaf(doc, b[0]);
+    gcLeaf(doc, b[1]);
+    gcLeaf(doc, c[0]);
+    expect(followPair(doc, copied, right)).toEqual({ from: d[0], to: d[1] });
+    kill(doc, d[0]);
+    kill(doc, d[1]);
+    expect(follow(doc, copied)).toEqual(again);
+    expect(follow(doc, right)).toEqual(c[1]);
+    expect(followPair(doc, copied, right)).toBeNull();
+    expect(followPair(doc, right, copied)).toBeNull();
+  });
+
+  it('両端のそろう枝が複数あれば、先の記録の枝が深くても、follow と同じ記録の順で選ぶ', () => {
+    const { doc, left, right } = twoEnds();
+    const b = copyTo(doc, [left, right]) as [Y.ID, Y.ID];
+    copyTo(doc, [left, right]);
+    // 先の記録 B の両端だけが、もう一度写される
+    const deep = copyTo(doc, b, true) as [Y.ID, Y.ID];
+    gcLeaf(doc, b[0]);
+    gcLeaf(doc, b[1]);
+    expect(follow(doc, left)).toEqual(deep[0]);
+    expect(followPair(doc, left, right)).toEqual({ from: deep[0], to: deep[1] });
+    expect(followPair(doc, left, null)).toEqual({ from: deep[0], to: null });
+  });
+
   it('上限を超える長さの消えた枝が記録の順で前にあっても、短い生きている枝の組を返す', () => {
     const { doc, left, right } = twoEnds();
     const long = copyTo(doc, [left, right]) as [Y.ID, Y.ID];

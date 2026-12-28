@@ -390,9 +390,14 @@ type Cand = { id: Y.ID; steps: Step[] };
 /**
  * 消えた葉の行き先の候補（系譜の先の、生きている葉）。残す 1 つが決まる段は残す写しだけへ、
  * 決まらない段は写しの全部へ進む。幅優先なので、長い消えた枝の後ろの短い枝も上限の中で拾う。
- * id を通る候補（自分の枝）を前に、あとは記録の順に並べる
+ * 並びは heir と同じで、枝の分かれる段ごとに、id へ向かう枝を前に、あとは記録の順にする
  */
 function candidates(doc: Y.Doc, index: Index, id: Y.ID): Cand[] {
+  const way = new Set<string>();
+  for (let at: Y.ID | undefined = id, hops = MAX_HOPS; at && hops > 0; hops -= 1) {
+    way.add(key(at));
+    at = index.origin.get(key(at));
+  }
   const queue: Cand[] = [{ id: rootOf(index, id), steps: [] }];
   const out: Cand[] = [];
   for (let seen = 0; seen < queue.length && seen < MAX_HOPS; seen += 1) {
@@ -404,23 +409,36 @@ function candidates(doc: Y.Doc, index: Index, id: Y.ID): Cand[] {
       queue.push({ id: to, steps: [...at.steps, { block, from: at.id, free: !top }] });
     }
   }
-  const own = ({ steps }: Cand) => Number(steps.some((step) => Y.compareIDs(step.from, id)));
-  return out.sort((a, b) => own(b) - own(a));
+  // 分かれた段 k で進んだ先が id への道にあれば最前、無ければ記録の順
+  const rank = (cand: Cand, k: number) =>
+    way.has(key(cand.steps[k + 1]?.from ?? cand.id))
+      ? -1
+      : index.blocks.indexOf(cand.steps[k]!.block);
+  return out.sort((a, b) => {
+    const k = a.steps.findIndex((step, i) => step.block !== b.steps[i]?.block);
+    return k < 0 || !b.steps[k] ? 0 : rank(a, k) - rank(b, k);
+  });
 }
 
 /**
- * 範囲選択の両端の候補が、2 重の写しの同じ枝にそろうなら真。たどった記録が初めて食い違う段で、
- * 枝を選べた（free）側が、相手の進んだ記録へ一緒に進めたのに別の枝へ進んでいたら、そろわない。
+ * 範囲選択の両端の候補が、2 重の写しの同じ枝にそろうなら真。枝を選べた（free）段で、その葉を
+ * 写した別の記録を相手がたどっていたら、一緒に進めたのに別の枝へ進んでいるので、そろわない。
+ * 両端の系譜の深さは違うことがあるので、段の添字ではなく相手の列の全体から探す。
  * 残す 1 つが決まった段で別々の記録へ進むのは、整理の後に写しが 1 つずつ残る形なので、そろう
  */
 function aligned(index: Index, a: Cand, b: Cand): boolean {
-  const k = a.steps.findIndex((step, i) => step.block !== b.steps[i]?.block);
-  const [mine, theirs] = k < 0 ? [undefined, b.steps[a.steps.length]] : [a.steps[k], b.steps[k]];
-  const strays = (free: Step | undefined, other: Step | undefined) =>
-    free?.free === true &&
-    other !== undefined &&
-    index.copies.get(key(free.from))?.some((copy) => copy.block === other.block) === true;
-  return !strays(mine, theirs) && !strays(theirs, mine);
+  const strays = (mine: Cand, theirs: Cand) =>
+    mine.steps.some(
+      (step) =>
+        step.free &&
+        index.copies
+          .get(key(step.from))
+          ?.some(
+            (copy) =>
+              copy.block !== step.block && theirs.steps.some((other) => other.block === copy.block),
+          ),
+    );
+  return !strays(a, b) && !strays(b, a);
 }
 
 /**
@@ -453,8 +471,9 @@ export function followPair(
     return [{ id, steps }];
   };
   const [lefts, rights] = [options(from), options(to)];
+  // 組にする相手が無ければ、端 1 つの follow と同じ葉を返す
   if (!lefts?.length || !rights?.length) {
-    return { from: lefts?.[0]?.id ?? null, to: rights?.[0]?.id ?? null };
+    return { from: from && follow(doc, from), to: to && follow(doc, to) };
   }
   for (const left of lefts) {
     const right = rights.find((other) => aligned(index, left, other));
