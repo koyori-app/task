@@ -1045,3 +1045,156 @@ async fn deleting_a_project_is_refused_and_keeps_rows() {
         app.cleanup_user(u.id).await;
     }
 }
+
+/// 名前は 255 文字、説明は 10,000 文字まで。修正前は上限が無く、超えても通る。
+#[tokio::test]
+async fn project_name_and_description_are_limited() {
+    let mut app = TestApp::new().await;
+    let owner = app.insert_user_default().await;
+    login(&mut app, &owner).await;
+    let tenant_id = insert_tenant(&app.state.db, owner.id).await;
+    let base = format!("/v1/tenants/{tenant_id}/projects");
+    let project = app
+        .post_json_with_session(
+            &base,
+            serde_json::json!({ "name": "base", "key": unique_key("L") }),
+        )
+        .await;
+    assert_eq!(project.status(), StatusCode::CREATED);
+    let project: serde_json::Value = project.json().await.unwrap();
+    let id: Uuid = project["id"].as_str().unwrap().parse().unwrap();
+    let path = format!("{base}/{id}");
+
+    for (name, description, accepted) in [
+        (256, 0, false),
+        (1, 10_001, false),
+        (255, 0, true),
+        (1, 10_000, true),
+    ] {
+        let mut body = serde_json::json!({
+            "name": "あ".repeat(name),
+            "description": "あ".repeat(description),
+        });
+        let updated = app.put_json_with_session(&path, body.clone()).await;
+        body["key"] = unique_key("L").into();
+        let created = app.post_json_with_session(&base, body).await;
+        let (create, update) = if accepted {
+            (StatusCode::CREATED, StatusCode::OK)
+        } else {
+            (StatusCode::BAD_REQUEST, StatusCode::BAD_REQUEST)
+        };
+        assert_eq!(created.status(), create, "作成 {name}/{description}");
+        assert_eq!(updated.status(), update, "更新 {name}/{description}");
+    }
+
+    // 上限を付ける前に入った長い説明は、読めるし、説明を送らない更新も通る
+    app.state
+        .db
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE projects SET description = repeat('あ', 10001) WHERE id = $1",
+            [id.into()],
+        ))
+        .await
+        .unwrap();
+    let renamed = app
+        .put_json_with_session(&path, serde_json::json!({ "name": "renamed" }))
+        .await;
+    assert_eq!(renamed.status(), StatusCode::OK);
+    let renamed: serde_json::Value = renamed.json().await.unwrap();
+    assert_eq!(
+        renamed["description"].as_str().unwrap().chars().count(),
+        10_001
+    );
+
+    // 設定画面は変えた欄だけを送るので、何も変えない保存は空の更新になる
+    let unchanged = app
+        .put_json_with_session(&path, serde_json::json!({}))
+        .await;
+    assert_eq!(unchanged.status(), StatusCode::OK);
+}
+
+/// 「完了時に進捗を 100% にする」は既定で無効。送った欄だけが変わり、別のプロジェクトへは及ばない
+/// （TASK-686）。共有プロジェクトはテナントの `Admin` も、個人プロジェクトはオーナーだけが変えられる
+#[tokio::test]
+async fn auto_progress_setting_is_off_by_default_and_kept_by_other_updates() {
+    let mut app = TestApp::new().await;
+    let owner = app.insert_user_default().await;
+    let admin = app.insert_user_default().await;
+    let member = app.insert_user_default().await;
+    let tenant_id = insert_tenant(&app.state.db, owner.id).await;
+    add_tenant_member(&mut app, tenant_id, &owner, &admin, "Admin").await;
+    add_tenant_member(&mut app, tenant_id, &owner, &member, "Member").await;
+    let projects_path = format!("/v1/tenants/{tenant_id}/projects");
+    let personal_path = format!("/v1/tenants/{tenant_id}/users/me/personal-project");
+
+    login(&mut app, &admin).await;
+    let mut paths = Vec::new();
+    for prefix in ["A", "B"] {
+        let created: serde_json::Value = app
+            .post_json_with_session(
+                &projects_path,
+                serde_json::json!({"name": "p", "key": unique_key(prefix)}),
+            )
+            .await
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(created["auto_progress_on_done"], false);
+        paths.push(format!(
+            "{projects_path}/{}",
+            created["id"].as_str().unwrap()
+        ));
+    }
+    for (body, expected) in [
+        (serde_json::json!({"auto_progress_on_done": true}), true),
+        (serde_json::json!({"name": "renamed"}), true),
+        (serde_json::json!({"auto_progress_on_done": null}), true),
+        (serde_json::json!({"auto_progress_on_done": false}), false),
+        (serde_json::json!({"auto_progress_on_done": true}), true),
+    ] {
+        let res = app.put_json_with_session(&paths[0], body.clone()).await;
+        assert_eq!(res.status(), StatusCode::OK, "{body}");
+        let updated: serde_json::Value = res.json().await.unwrap();
+        assert_eq!(updated["auto_progress_on_done"], expected, "{body}");
+    }
+    let listed: serde_json::Value = app
+        .get_with_session(&projects_path)
+        .await
+        .json()
+        .await
+        .unwrap();
+    for (path, expected) in paths.iter().zip([true, false]) {
+        let id = path.rsplit('/').next().unwrap();
+        let project = listed.as_array().unwrap().iter().find(|p| p["id"] == id);
+        assert_eq!(project.unwrap()["auto_progress_on_done"], expected);
+    }
+
+    login(&mut app, &member).await;
+    let body = serde_json::json!({"auto_progress_on_done": false});
+    let denied = app.put_json_with_session(&paths[0], body.clone()).await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+    // 個人プロジェクト。テナントのオーナーは自分のものを変えられ、オーナーでない人は変えられない
+    for (user, status) in [
+        (&owner, StatusCode::OK),
+        (&admin, StatusCode::FORBIDDEN),
+        (&member, StatusCode::FORBIDDEN),
+    ] {
+        login(&mut app, user).await;
+        let personal: serde_json::Value = app
+            .get_with_session(&personal_path)
+            .await
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(personal["auto_progress_on_done"], false);
+        let res = app
+            .put_json_with_session(
+                &format!("{projects_path}/{}", personal["id"].as_str().unwrap()),
+                serde_json::json!({"auto_progress_on_done": true}),
+            )
+            .await;
+        assert_eq!(res.status(), status);
+    }
+}

@@ -8,6 +8,7 @@ pnpm のワークスペースはリポジトリ直下と分かれているので
 pnpm install
 pnpm dev                  # http://localhost:4321/
 pnpm build && pnpm preview # 検索は build の索引を読むので preview で確かめる
+pnpm typecheck            # 型の検査（astro check。CI の docs-lint と同じ）
 ```
 
 - ページは `dev/` の下と `index.md`（`src/content.config.ts` の `pattern`）。階層がそのまま URL とサイドバーになる

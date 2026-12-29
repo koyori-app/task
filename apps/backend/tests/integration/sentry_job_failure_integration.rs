@@ -6,11 +6,10 @@
 use std::time::Duration;
 
 use apalis::layers::WorkerBuilderExt;
-use apalis::layers::retry::RetryPolicy;
 use apalis::prelude::{BoxDynError, TaskBuilder, TaskSink, WorkerBuilder};
 use apalis_postgres::{Config, PostgresStorage};
 use backend::observability;
-use job::AttemptLimit;
+use job::RetryDelayLayer;
 use job::failure_report::JobFailureReportLayer;
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
 use sentry::protocol::Event;
@@ -25,10 +24,11 @@ const QUEUE_LABEL: &str = "sentry-probe";
 const VICTIM: &str = "victim@example.com";
 /// 使い切っていない行は、ワーカーの poll の間隔（空振りが続くと最大 60 秒まで伸びる）を挟んで取り直される
 const DEADLINE: Duration = Duration::from_secs(180);
-/// 使い切った後も回り続けるリトライが、重複して報告しないことを見る長さ
+/// 失敗した試行の後の待ち。本番の値は待てない
+const DELAYS: [Duration; 1] = [Duration::from_millis(100)];
+/// 使い切った後に取り直された試行が、重複して報告しないことを見る長さ
 const SETTLE: Duration = Duration::from_secs(3);
-/// 試験ごとの見張り。上限で打ち切られないリトライは休まず回って tokio のタイマーを止めるので、
-/// `DEADLINE` の timeout は効かない。正常の最長（初回の schema 同期込みで 1 分余り）の三倍ほど
+/// 試験ごとの見張り。正常の最長（初回の schema 同期込みで 1 分余り）の三倍ほど
 const WATCHDOG: Duration = Duration::from_secs(240);
 
 fn probe_storage(app: &TestApp, queue: &str) -> ProbeStorage {
@@ -106,11 +106,8 @@ fn runtime() -> tokio::runtime::Runtime {
         .expect("runtime")
 }
 
-/// 失敗し続けるジョブを `policy` のリトライで最後まで動かし、送られたイベントを返す
-fn events_of_failing_job(
-    policy: AttemptLimit<RetryPolicy>,
-    max_attempts: usize,
-) -> Vec<Event<'static>> {
+/// 失敗し続けるジョブを、試行を使い切るまで動かし、送られたイベントを返す
+fn events_of_failing_job(max_attempts: usize) -> Vec<Event<'static>> {
     let _watchdog = crate::common::watchdog("失敗し続けるジョブの試行の使い切り", WATCHDOG);
     sentry::test::with_captured_events(|| {
         let subscriber = tracing_subscriber::registry().with(observability::tracing_layer());
@@ -130,7 +127,7 @@ fn events_of_failing_job(
 
                 let worker = WorkerBuilder::new(format!("{queue}-worker"))
                     .backend(job::worker_backend(&storage, Duration::from_millis(100)))
-                    .retry(policy)
+                    .layer(RetryDelayLayer::with_delays(app.pg_pool.clone(), &DELAYS))
                     .layer(JobFailureReportLayer::new(QUEUE_LABEL))
                     .enable_tracing()
                     .build(always_fails);
@@ -158,22 +155,11 @@ fn assert_single_failure_report(events: &[Event<'static>]) {
     assert!(!rendered.contains(VICTIM), "{rendered}");
 }
 
-/// 再試行の回数に上限を置かない方針（認証メールなど）: 試行を使い切る最後の試行の失敗を 1 件だけ送る
+/// 失敗した行は取り直されて試行を続けるので、試行を使い切る最後の失敗だけを 1 件送る
 #[test]
 fn exhausted_retries_report_once() {
     // 本番のジョブと同じ上限（`job::DEFAULT_MAX_ATTEMPTS`）
-    assert_single_failure_report(&events_of_failing_job(
-        job::retry_policy(),
-        job::DEFAULT_MAX_ATTEMPTS,
-    ));
-}
-
-/// リトライが max_attempts に満たないキュー: 使い切っても Failed で再取得されるので、
-/// 試行を使い切る最後の試行まで送らない
-#[test]
-fn refetched_job_reports_only_when_killed() {
-    // 1 回の取得で 2 回試し、2 回目の取得で 3 回目の試行が最後になる
-    assert_single_failure_report(&events_of_failing_job(job::retry_policy_within(1), 3));
+    assert_single_failure_report(&events_of_failing_job(job::DEFAULT_MAX_ATTEMPTS));
 }
 
 #[test]
@@ -191,7 +177,7 @@ fn successful_job_reports_nothing() {
 
             let worker = WorkerBuilder::new(format!("{queue}-worker"))
                 .backend(job::worker_backend(&storage, Duration::from_millis(100)))
-                .retry(job::retry_policy_within(1))
+                .layer(RetryDelayLayer::with_delays(app.pg_pool.clone(), &DELAYS))
                 .layer(JobFailureReportLayer::new(QUEUE_LABEL))
                 .build(succeeds);
             let handle = tokio::spawn(worker.run());

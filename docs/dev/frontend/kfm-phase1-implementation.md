@@ -338,7 +338,7 @@ fingerprint は plugin 列と sanitize スキーマから導出するので、�
 
 入力長の上限は、呼び出し側が `renderDescription` を呼ぶ前に敷く。renderDescription の CPU も L1 キャッシュのメモリも本文長に比例するので、サーバーに上限の無い入力を入れない。超過すると `descriptionHtml: null` などでプレーンテキスト表示になり、エラーは出さない。値は[描画する箇所](#描画する箇所)の表のとおりである。
 
-タスク詳細は backend の保存上限 `payload::tasks::MAX_DESCRIPTION_LEN`（100,000）に手で合わせており、backend は code point、フロントエンドは UTF-16 単位で数える。内部エンドポイント、ドキュメント詳細、コメントは 65,536（GitHub issue 本文の上限と同値）のままである。コメントの長さは backend が制限しないので、上限を超えるコメントも保存はでき、表示だけがプレーンになる。
+タスク詳細は backend の保存上限 `payload::tasks::MAX_DESCRIPTION_LEN`（100,000）に手で合わせており、backend は code point、フロントエンドは UTF-16 単位で数える。内部エンドポイント、ドキュメント詳細、コメントは 65,536（GitHub issue 本文の上限と同値）のままである。コメントは backend の保存上限 `payload::task_comments::MAX_COMMENT_LEN` と同じ値で、フロントエンドも code point で数える。上限を設ける前に保存した長いコメントは、表示だけがプレーンになる。
 
 ### backend からの取得の時間上限
 
@@ -385,7 +385,7 @@ scope 付き描画では脚注 id（`fn-*` / `fnref-*`）に加え、`footnote-l
 コメントとレビュー指摘は、画面に並ぶ本文をまとめて送る。
 
 - 受け取るのは `{ items: [{ description, scope, profile?, tenant?, mentions?, currentUserId? }] }` で、返すのは入力と同じ順の `{ items: [{ html }] }` である。`profile` は `comment` だけを受ける
-- 件数は 32 件まで（超えれば `422`）、本文の合計は 65,536 文字まで（超えれば `413`）。入口の確認（`411` / `413` / `401`）は一件の形と同じである
+- 件数は 32 件まで（超えれば `422`）、本文の合計は code point で数えて 65,536 文字まで（超えれば `413`）。入口の確認（`411` / `413` / `401`）は一件の形と同じである
 - 各要素の `tenant` と `mentions` は一件の形と同じ規則で検査する。`mentions` はチップの画像（`avatar_url`）も受ける。`currentUserId` は UUID だけを受ける
 - `scope` が `[A-Za-z0-9_-]{1,64}` に合わない要素と空の本文は、その要素だけ `html: null` にする
 - 要素は順に描く。描画の結果は一件の形と同じ L1 キャッシュに載る

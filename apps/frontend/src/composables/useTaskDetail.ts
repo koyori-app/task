@@ -517,6 +517,36 @@ export function useTaskDetail(params: UseTaskDetailParams) {
     else fieldErrors.value = { ...fieldErrors.value, [field]: message };
   }
 
+  // 状態か進捗を保存中のタスク（開始時の query key ごと）。状態を変えると backend が進捗も
+  // 書き換えうるので、2 つが重なると、送った順だけではどちらの値が残ったか決まらない
+  const savingProgress = new Map<
+    string,
+    { pending: number; fields: Set<MutatingField>; refetch: boolean }
+  >();
+
+  /**
+   * 状態か進捗の保存を数え始める。返す関数を保存が終わったら呼ぶ（`uncertain` は、確定したか
+   * 分からない失敗）。重なった保存が全部終わったら、詳細を取り直して確定値に揃える。
+   */
+  function trackProgressSave(field: MutatingField, queryKey: typeof taskQueryKey.value) {
+    if (field !== 'status_id' && field !== 'progress_pct') return null;
+    const key = JSON.stringify(queryKey);
+    const saving = savingProgress.get(key) ?? { pending: 0, fields: new Set(), refetch: false };
+    savingProgress.set(key, saving);
+    saving.pending += 1;
+    saving.fields.add(field);
+    return (uncertain: boolean) => {
+      saving.pending -= 1;
+      // 保存が終わったときに続いている取得は、確定前に読んだ古い値を後から書きうる
+      if (uncertain || queryClient.isFetching({ queryKey }) > 0) saving.refetch = true;
+      if (saving.pending > 0) return;
+      savingProgress.delete(key);
+      if (saving.refetch || saving.fields.size > 1) {
+        void queryClient.invalidateQueries({ queryKey });
+      }
+    };
+  }
+
   function applyMutationSuccess(
     field: MutatingField,
     revision: number,
@@ -525,9 +555,16 @@ export function useTaskDetail(params: UseTaskDetailParams) {
     queryKey: typeof taskQueryKey.value,
   ) {
     const { project_id, id } = queryKey[2].params.path;
-    const appliedKey = `${project_id}/${id}:${field}`;
-    if (revision > (appliedFieldRevisions.get(appliedKey) ?? 0)) {
+    const isNewer = (name: MutatingField) => {
+      const appliedKey = `${project_id}/${id}:${name}`;
+      if (revision <= (appliedFieldRevisions.get(appliedKey) ?? 0)) return false;
       appliedFieldRevisions.set(appliedKey, revision);
+      return true;
+    };
+    if (isNewer(field)) {
+      // 完了時に進捗を 100% にするプロジェクトでは、状態の応答に進捗の確定値が載る。
+      // 後から送った進捗の応答を先に反映していれば、そちらを残す
+      const takesProgress = field === 'status_id' && isNewer('progress_pct');
       // 状態を変えると backend が completed_at も書き換える（完了へ移れば入り、出れば空になる）。
       // 期限の遅れはこれで数えるので、状態と一緒に応答から取る。
       // 完了から戻すと backend が担当者ごとの完了も全員分消すので、assignees も応答から取る
@@ -542,6 +579,7 @@ export function useTaskDetail(params: UseTaskDetailParams) {
                 completed_at: data.completed_at,
                 assignees: data.assignees,
               }),
+              ...(takesProgress && { progress_pct: data.progress_pct }),
             }
           : data,
       );
@@ -604,6 +642,7 @@ export function useTaskDetail(params: UseTaskDetailParams) {
         ? trackMutation(scope.projectId, selfCovers(TASK_MUTATION_PATHS))
         : null;
     const generation = viewGeneration;
+    const progressSaved = trackProgressSave(field, queryKey);
     const savePrefix = `${saveScope.value}${field}/`;
     const serial = ++nextSaveSerial;
     // 保存し直したら、その欄の古い失敗は消す
@@ -638,6 +677,7 @@ export function useTaskDetail(params: UseTaskDetailParams) {
     request
       .then((data: TaskDetail) => {
         applyMutationSuccess(field, revision, data, queryKey);
+        progressSaved?.(false);
         // 古い revision の成功でも一覧は取り直す（revision は表示の更新だけを決める）
         void invalidateAfterTaskMutation(scope);
         tracked?.done();
@@ -648,6 +688,7 @@ export function useTaskDetail(params: UseTaskDetailParams) {
         params.onAfterFieldSaved?.(field);
       })
       .catch((error: unknown) => {
+        progressSaved?.(!(error instanceof OpenApiVueQueryError));
         if (tracked) {
           tracked.fail();
           // 通信が切れた（確定したか分からない）ときは、成功と同じ範囲を取り直す

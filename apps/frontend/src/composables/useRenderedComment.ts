@@ -1,5 +1,6 @@
 import { onScopeDispose, ref, watchEffect, type Ref } from 'vue';
 
+import { codePointLength } from '@/lib/code-points';
 import { findMarkers, lookup, type MentionTable } from '@/lib/comment-mention';
 import { RENDER_DESCRIPTION_PATH } from '@/composables/useRenderedDescription';
 
@@ -22,7 +23,7 @@ export type RenderItem = {
 };
 
 // サーバ（server/middlewares/render-description.ts）の上限と同じ値。向こうを import すると
-// 描画器ごとクライアントへ載るので、値だけ写す
+// 描画器ごとクライアントへ載るので、値だけ写す。文字数は backend の本文の上限と同じく code point で数える
 const MAX_BATCH_ITEMS = 32;
 const MAX_BATCH_CHARS = 65_536;
 const MAX_BATCH_BYTES = MAX_BATCH_CHARS * 8;
@@ -76,7 +77,7 @@ function split(jobs: Job[]): Job[][] {
   let chars = 0;
   let bytes = ENVELOPE_BYTES;
   for (const job of jobs) {
-    const length = job.item.description.length;
+    const length = codePointLength(job.item.description);
     const full =
       current.length === MAX_BATCH_ITEMS ||
       chars + length > MAX_BATCH_CHARS ||
@@ -127,7 +128,10 @@ export function renderComment(item: RenderItem): Promise<string | null> {
   if (cached !== undefined) return Promise.resolve(cached);
   const bytes = new TextEncoder().encode(key).byteLength;
   // 1 件で上限を超える本文は送らない（その本文だけ素の文字で出す）
-  if (item.description.length > MAX_BATCH_CHARS || bytes + ENVELOPE_BYTES > MAX_BATCH_BYTES) {
+  if (
+    codePointLength(item.description) > MAX_BATCH_CHARS ||
+    bytes + ENVELOPE_BYTES > MAX_BATCH_BYTES
+  ) {
     return Promise.resolve(null);
   }
   return new Promise((resolve) => {

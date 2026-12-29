@@ -25,6 +25,7 @@ const project = {
   is_personal: false,
   personal_owner_id: null,
   inherit_tenant_members: true,
+  auto_progress_on_done: false,
 };
 const status = {
   id: 'todo',
