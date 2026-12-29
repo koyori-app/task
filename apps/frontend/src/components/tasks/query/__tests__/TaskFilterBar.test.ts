@@ -152,3 +152,38 @@ describe('ブロック関係の段', () => {
     w.unmount();
   });
 });
+
+describe('作成のしかたの段', () => {
+  const item = (w: ReturnType<typeof setup>, text: string) =>
+    w.findAll('[role="menuitemcheckbox"]').find((e) => e.text() === text)!;
+  it('その他に「作成のしかた」の見出しと 2 項目を出す', () => {
+    const w = setup('');
+    expect(w.text()).toContain('作成のしかた');
+    for (const text of ['画面で作成・記録なし', '自動で作成'])
+      expect(item(w, text).exists()).toBe(true);
+    w.unmount();
+  });
+  it('自動で作成を選ぶと is:automated を足し、画面で作成・記録なしで -is:automated に入れ替える', async () => {
+    const w = setup('label:保留');
+    await item(w, '自動で作成').trigger('click');
+    expect(w.emitted('update:modelValue')!.at(-1)).toEqual(['label:保留 is:automated']);
+    await w.setProps({ modelValue: 'label:保留 is:automated' });
+    expect(w.text()).toContain('その他: 自動で作成');
+    await item(w, '画面で作成・記録なし').trigger('click');
+    expect(w.emitted('update:modelValue')!.at(-1)).toEqual(['label:保留 -is:automated']);
+    w.unmount();
+  });
+  it('-is:automated は「以外」を付けずに「画面で作成・記録なし」と出す', () => {
+    const w = setup('-is:automated');
+    expect(w.text()).toContain('その他: 画面で作成・記録なし');
+    expect(w.text()).not.toContain('automated以外');
+    expect(item(w, '画面で作成・記録なし').attributes('aria-checked')).toBe('true');
+    expect(item(w, '自動で作成').attributes('aria-checked')).toBe('false');
+    w.unmount();
+  });
+  it('既定の -is:blocked と並べると件数を出す', () => {
+    const w = setup('-is:blocked -is:automated');
+    expect(w.text()).toContain('その他: 2 件');
+    w.unmount();
+  });
+});

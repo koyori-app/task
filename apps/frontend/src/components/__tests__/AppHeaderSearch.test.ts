@@ -102,6 +102,33 @@ describe('AppHeaderSearch', () => {
     expect(wrapper.text()).toContain('回復後のタスク');
   });
 
+  const words = (prefix: string, count: number) =>
+    Array.from({ length: count }, (_, i) => `${prefix}${i}`).join(' ');
+
+  it.each([
+    ['文字数', '😀'.repeat(255), '😀'.repeat(256), '検索語は 255 文字以内で入力してください'],
+    ['語数', words('w', 30), words('w', 31), '検索語は 30 語以内で入力してください'],
+    [
+      '@名 の数',
+      `${words('@u', 10)} @`,
+      words('@u', 11),
+      '検索語の @名 は 10 語以内で入力してください',
+    ],
+  ])('%sが上限を超えた検索語は送らずに理由を出す', async (_name, accepted, rejected, message) => {
+    vi.useFakeTimers();
+    setProjects(1);
+    GET.mockImplementation(async () => ({ data: { tasks: [] } }));
+
+    const wrapper = mountSearch();
+    await searchFor(wrapper, rejected);
+    expect(GET).not.toHaveBeenCalled();
+    expect(wrapper.text()).toContain(message);
+
+    await searchFor(wrapper, accepted);
+    expect(GET).toHaveBeenCalledTimes(1);
+    expect(wrapper.text()).not.toContain(message);
+  });
+
   it('すべての検索が失敗したら失敗の案内を出す', async () => {
     vi.useFakeTimers();
     setProjects(2);

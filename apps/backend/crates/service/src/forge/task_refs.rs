@@ -76,6 +76,29 @@ pub fn extract_limited(text: &str, limit: usize) -> Vec<TaskRef> {
     refs
 }
 
+/// ホストから届く 1 つの本文から拾う参照の上限。現れた順で数え、超えた分は捨てる。
+pub const MAX_REFS_PER_HOST_TEXT: usize = 50;
+
+/// ホストから届く本文（PR の題・本文・ブランチ名、コミットメッセージ）から、
+/// [`MAX_REFS_PER_HOST_TEXT`] 件まで参照を拾う。`origin` は超えたときの警告に載せる出どころ。
+///
+/// 数えるのは解決する前の一意な参照なので、`SHA256-1` のような解決できない参照も 1 件に数える。
+/// 上限を超えたところで走査を止めるので、それより後ろの `Closes KEY-1` は、前で拾った同じ参照の
+/// `closes` に反映されない。
+pub fn extract_from_host(text: &str, origin: &dyn std::fmt::Display) -> Vec<TaskRef> {
+    // 上限ちょうどと超過を見分けるため、1 件多く拾う
+    let mut refs = extract_limited(text, MAX_REFS_PER_HOST_TEXT + 1);
+    if refs.len() > MAX_REFS_PER_HOST_TEXT {
+        refs.truncate(MAX_REFS_PER_HOST_TEXT);
+        tracing::warn!(
+            %origin,
+            limit = MAX_REFS_PER_HOST_TEXT,
+            "task references beyond the limit were dropped"
+        );
+    }
+    refs
+}
+
 /// 題の末尾の `(KEY-N)` が指す参照。このリポジトリの PR の題の決まり（`feat: … (TASK-123)`）を
 /// 「この PR はそのタスクの実装」と読むために使う。
 ///
@@ -172,6 +195,32 @@ mod tests {
             seq_id,
             closes,
         }
+    }
+
+    fn numbered_refs(count: i32) -> String {
+        (1..=count).map(|n| format!("APP-{n} ")).collect()
+    }
+
+    #[test]
+    fn extract_from_host_keeps_the_first_refs_up_to_the_limit() {
+        // 上限より後ろのクローズの語は、前で拾った参照に反映されない
+        let refs = extract_from_host(&format!("{}Closes APP-1", numbered_refs(51)), &"test");
+        assert_eq!(refs.len(), 50);
+        assert_eq!(refs[0], r("APP", 1, false));
+        assert_eq!(refs[49], r("APP", 50, false));
+    }
+
+    #[test]
+    fn extract_from_host_keeps_every_ref_at_the_limit() {
+        assert_eq!(extract_from_host(&numbered_refs(50), &"test").len(), 50);
+    }
+
+    #[test]
+    fn extract_from_host_counts_a_repeated_ref_once() {
+        assert_eq!(
+            extract_from_host(&format!("{}APP-2", "APP-1 ".repeat(60)), &"test"),
+            vec![r("APP", 1, false), r("APP", 2, false)]
+        );
     }
 
     #[test]

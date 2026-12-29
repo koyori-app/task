@@ -8,6 +8,7 @@ use axum::{
 use axum_session_redispool::SessionRedisPool;
 use uuid::Uuid;
 
+use entity::tasks::TaskCreatedVia;
 use entity::{scopes::Scope, tenants, users};
 
 use std::collections::HashSet;
@@ -33,7 +34,7 @@ type Session = axum_session::Session<SessionRedisPool>;
 /// 要求の extension に載せる。extension は外から偽装できないので、OAuth のアクセストークン
 /// （MCP の入口宛てに発行したもの）を REST API へ直接は使えない。
 #[derive(Clone, Copy)]
-pub(crate) struct McpAudience;
+pub struct McpAudience;
 
 async fn session_from_parts(parts: &mut Parts, state: &AppState) -> Result<Session, AuthError> {
     Session::from_request_parts(parts, state)
@@ -111,6 +112,17 @@ pub struct AuthUser {
 }
 
 impl AuthUser {
+    /// タスクに記録する作成の経路。`via_mcp` は要求に `McpAudience` があるか
+    pub(crate) fn task_created_via(&self, via_mcp: bool) -> TaskCreatedVia {
+        if via_mcp {
+            return TaskCreatedVia::Mcp;
+        }
+        match self.method {
+            AuthMethod::Session | AuthMethod::DeviceToken { .. } => TaskCreatedVia::User,
+            AuthMethod::PersonalToken { .. } => TaskCreatedVia::Api,
+        }
+    }
+
     /// PAT 管理 API などセッション専用エンドポイント向け。
     pub fn require_session(&self) -> Result<(), AppError> {
         match self.method {
@@ -942,5 +954,50 @@ impl FromRequestParts<AppState> for CurrentUser {
         }
         sentry_context::set_user(user.id);
         Ok(CurrentUser(user))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user(method: AuthMethod) -> AuthUser {
+        AuthUser {
+            user_id: Uuid::nil(),
+            username: "u".into(),
+            method,
+            is_bot: false,
+            totp_enabled: false,
+        }
+    }
+
+    fn pat() -> AuthMethod {
+        AuthMethod::PersonalToken {
+            token_id: Uuid::nil(),
+            token_name: "t".into(),
+            tenant_ids: vec![Uuid::nil()],
+            allowed_project_ids: None,
+            scopes: entity::scopes::ScopeList(vec![Scope::Api]),
+            expires_at: None,
+        }
+    }
+
+    /// 人の操作は `user`、PAT は `api`。MCP の目印があれば方式によらず `mcp`
+    #[test]
+    fn task_created_via_follows_auth_method_and_mcp_mark() {
+        let device = || AuthMethod::DeviceToken {
+            token_id: Uuid::nil(),
+        };
+        assert_eq!(
+            user(AuthMethod::Session).task_created_via(false),
+            TaskCreatedVia::User
+        );
+        assert_eq!(user(device()).task_created_via(false), TaskCreatedVia::User);
+        assert_eq!(user(pat()).task_created_via(false), TaskCreatedVia::Api);
+        assert_eq!(user(pat()).task_created_via(true), TaskCreatedVia::Mcp);
+        assert_eq!(
+            user(AuthMethod::Session).task_created_via(true),
+            TaskCreatedVia::Mcp
+        );
     }
 }

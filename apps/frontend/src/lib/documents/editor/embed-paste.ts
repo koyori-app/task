@@ -115,14 +115,16 @@ export const EmbedPaste = Extension.create<{
           handleKeyDown(view, event) {
             const current = embedPasteKey.getState(view.state);
             if (!current) return false;
-            if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+            // Shift を押した時点で閉じると、続く Tab を `@` などの候補が受け取る。次のキーで閉じる
+            if (event.key === 'Shift') return false;
+            if (!event.shiftKey && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
               const step = event.key === 'ArrowDown' ? 1 : -1;
               const selected =
                 (current.selected + step + EMBED_CHOICES.length) % EMBED_CHOICES.length;
               view.dispatch(view.state.tr.setMeta(embedPasteKey, { ...current, selected }));
               return true;
             }
-            if (event.key === 'Enter' && !event.isComposing) {
+            if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
               applyEmbedChoice(view, EMBED_CHOICES[current.selected]!);
               return true;
             }

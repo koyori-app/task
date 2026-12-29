@@ -37,9 +37,15 @@ jobs:
             dockerfile: apps/frontend/Dockerfile
             # ブラウザ側 Sentry の DSN はバンドルに埋め込むのでビルド時に渡す。
             # リポジトリの Actions variables（secrets ではない。公開値）の FRONTEND_SENTRY_DSN。
-            # 未設定なら空になり、ブラウザ側は送信しない
+            # 未設定なら空になり、ブラウザ側は送信しない。
+            # SENTRY_RELEASE は sentryVitePlugin がバンドルへ注入し、SDK の release になる。
+            # SENTRY_ORG / FRONTEND_SENTRY_PROJECT（variables）と secrets の SENTRY_AUTH_TOKEN が
+            # 揃うとソースマップを Sentry へ送る。token が無ければ release だけが入る
             build-args: |
               PUBLIC_ENV__SENTRY_DSN=${{ vars.FRONTEND_SENTRY_DSN }}
+              SENTRY_RELEASE=task-frontend@${{ github.ref_name }}
+              SENTRY_ORG=${{ vars.SENTRY_ORG }}
+              SENTRY_PROJECT=${{ vars.FRONTEND_SENTRY_PROJECT }}
 
     steps:
       - name: Checkout
@@ -75,6 +81,8 @@ jobs:
           file: ${{ matrix.dockerfile }}
           target: production
           build-args: ${{ matrix.build-args }}
+          # matrix では secrets を使えないのでここで渡す。未設定なら空の secret を渡さない
+          secrets: ${{ matrix.name == 'frontend' && secrets.SENTRY_AUTH_TOKEN != '' && format('sentry_auth_token={0}', secrets.SENTRY_AUTH_TOKEN) || '' }}
           platforms: linux/amd64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
@@ -85,7 +93,7 @@ jobs:
       - name: Install cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
-          cosign-release: 'v3.1.6'
+          cosign-release: 'v3.1.7'
 
       # push したイメージの digest へ keyless 署名する。tag は動かせるが digest は
       # 中身そのものを指すので、署名は tag ではなく digest に付ける

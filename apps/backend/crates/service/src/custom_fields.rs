@@ -5,8 +5,8 @@ use chrono::NaiveDate;
 use common::ids::ProjectId;
 use entity::{project_custom_fields, task_custom_field_values, tasks};
 use payload::custom_fields::{
-    CreateCustomFieldRequest, CustomFieldDefinitionSummary, CustomFieldValueInput, SelectOption,
-    TaskCustomFieldValueResponse, UpdateCustomFieldRequest,
+    CreateCustomFieldRequest, CustomFieldDefinitionSummary, CustomFieldValueInput,
+    MAX_CUSTOM_FIELD_URL_LEN, SelectOption, TaskCustomFieldValueResponse, UpdateCustomFieldRequest,
 };
 use sea_orm::sea_query::{Expr, LockType, Query};
 use sea_orm::{
@@ -77,6 +77,11 @@ pub fn validate_custom_field_value(
                 .map_err(|_| AppError::BadRequest)
         }
         project_custom_fields::CustomFieldType::Url => {
+            if value.chars().count() > MAX_CUSTOM_FIELD_URL_LEN {
+                return Err(AppError::BadRequestDetail(
+                    "custom_field_values: url 型の値は 2,048 文字以内で指定してください".into(),
+                ));
+            }
             let parsed = url::Url::parse(value).map_err(|_| AppError::BadRequest)?;
             if matches!(parsed.scheme(), "http" | "https") {
                 Ok(())

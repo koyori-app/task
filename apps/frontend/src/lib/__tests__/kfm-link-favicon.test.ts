@@ -14,6 +14,23 @@ describe('rehype-kfm-link-favicon (外部リンクの favicon)', () => {
     );
   });
 
+  it('linkFavicons: false なら付けない (公開読み取りの画面)', async () => {
+    expect(
+      await renderDescription('[例](https://example.com/no-favicon)', { linkFavicons: false }),
+    ).toBe('<p><a href="https://example.com/no-favicon">例</a></p>');
+  });
+
+  it('同じ本文でも favicon の有無をキャッシュで取り違えない', async () => {
+    // 付けない側を先に描いても、既定の描画には付く
+    const a = '[例](https://example.com/order-a)';
+    expect(await renderDescription(a, { linkFavicons: false })).not.toContain('kfm-link-favicon');
+    expect(await renderDescription(a)).toContain(favicon('example.com'));
+    // 既定を先に描いても、付けない側に混ざらない
+    const b = '[例](https://example.com/order-b)';
+    expect(await renderDescription(b)).toContain(favicon('example.com'));
+    expect(await renderDescription(b, { linkFavicons: false })).not.toContain('kfm-link-favicon');
+  });
+
   it('GFM の autolink literal と <URL> にも付く', async () => {
     expect(await renderDescription('https://example.org/')).toBe(
       `<p><a href="https://example.org/">${favicon('example.org')}https://example.org/</a></p>`,

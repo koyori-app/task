@@ -413,6 +413,8 @@ describe('activityLine', () => {
       'Forgejo Issue（acme/backend#42）からタスクを作成',
     ],
     ['unarchived', {}, 'タスクのアーカイブを解除'],
+    ['visibility_changed', { members_only: false }, 'タスクのメンバーのみを解除'],
+    ['visibility_changed', { members_only: true, comment_id: 'c1' }, 'コメントをメンバーのみに'],
     [
       'github_issue_imported',
       { repo_owner: 'acme', repo_name: 'backend', issue_number: 42, host: 'gitlab' },

@@ -390,7 +390,7 @@ fn header_number(headers: &reqwest::header::HeaderMap, name: &str) -> Option<u64
 
 /// 一次レート制限を使い切った応答か。GitHub は一次制限に `Retry-After` を付けず、
 /// `x-ratelimit-remaining: 0` と `x-ratelimit-reset`（Unix 秒）で知らせる。
-fn rate_limit_exhausted(headers: &reqwest::header::HeaderMap) -> bool {
+pub(super) fn rate_limit_exhausted(headers: &reqwest::header::HeaderMap) -> bool {
     header_number(headers, "x-ratelimit-remaining") == Some(0)
 }
 
@@ -410,7 +410,7 @@ fn rate_limit_reset_secs(headers: &reqwest::header::HeaderMap, now_unix: u64) ->
 ///
 /// 秒数は `Retry-After`、無ければ一次制限を使い切っているときの reset までの秒数。
 /// 残りが 0 で reset が読めない応答（中継が片方を落とした場合）も止め、秒数は既定にする。
-fn pause_for_status(
+pub(super) fn pause_for_status(
     status: StatusCode,
     headers: &reqwest::header::HeaderMap,
     now_unix: u64,
@@ -437,16 +437,20 @@ const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
 /// 403 の本文がレート制限を知らせているか。
 ///
 /// GitHub の二次レート制限は、`Retry-After` も `x-ratelimit-remaining: 0` も付けない 403 で
-/// 返ることがある（本文の `message` は `You have exceeded a secondary rate limit…`）。
+/// 返ることがある（本文の `message` は `You have exceeded a secondary rate limit…`。古い文言は
+/// `You have triggered an abuse detection mechanism…`）。
 /// これを「その要求に固有の拒否」と読むと、実在する抜粋を「無い」と覚え、制限中も
 /// 取りに行き続ける。
-fn is_rate_limit_body(body: &[u8]) -> bool {
+pub(super) fn is_rate_limit_body(body: &[u8]) -> bool {
     serde_json::from_slice::<serde_json::Value>(body)
         .ok()
         .and_then(|json| {
             json.get("message")
                 .and_then(|message| message.as_str())
-                .map(|message| message.to_ascii_lowercase().contains("rate limit"))
+                .map(|message| {
+                    let message = message.to_ascii_lowercase();
+                    message.contains("rate limit") || message.contains("abuse detection")
+                })
         })
         .unwrap_or(false)
 }
@@ -1141,6 +1145,9 @@ mod tests {
         ));
         assert!(is_rate_limit_body(
             br#"{"message":"API rate limit exceeded for installation ID 1."}"#
+        ));
+        assert!(is_rate_limit_body(
+            br#"{"message":"You have triggered an abuse detection mechanism. Please wait a few minutes before you try again."}"#
         ));
         // レート制限でない拒否・本文なし・JSON でない本文は止めない
         assert!(!is_rate_limit_body(

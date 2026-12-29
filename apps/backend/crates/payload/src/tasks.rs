@@ -50,6 +50,10 @@ pub struct TaskResponse {
     /// 作成者。ユーザー行が欠損している場合（FK 制約外の経路で削除された等）は null
     #[schema(nullable)]
     pub created_by: Option<UserSummary>,
+    /// 作成の経路。この項目を足す前に作られたタスクは null。古いサーバーの応答には無いので、無ければ null
+    #[serde(default)]
+    #[schema(inline)]
+    pub created_via: Option<OrUnknown<tasks::TaskCreatedVia>>,
     pub assignees: Vec<TaskAssigneeSummary>,
     pub labels: Vec<LabelResponse>,
     /// タスクの種別。未設定なら null。古いサーバーの応答には無いので、無ければ null
@@ -130,6 +134,7 @@ impl TaskResponse {
             estimated_minutes: model.estimated_minutes,
             is_archived: model.is_archived,
             created_by,
+            created_via: model.created_via.map(Into::into),
             assignees,
             labels,
             task_type,
@@ -207,6 +212,7 @@ pub struct CreateTaskRequest {
     #[serde(default)]
     pub label_ids: Vec<Uuid>,
     #[serde(default)]
+    #[validate(nested)]
     pub custom_field_values: Vec<CustomFieldValueInput>,
 }
 
@@ -274,6 +280,7 @@ pub struct UpdateTaskRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[validate(nested)]
     pub assignees: Option<Vec<AssigneeInput>>,
+    #[validate(nested)]
     pub custom_field_values: Option<Vec<CustomFieldValueInput>>,
 }
 
@@ -542,6 +549,8 @@ mod tests {
         }))
         .expect("task without require_all_assignees_done");
         assert!(!task.require_all_assignees_done);
+        // 作成の経路を知らない古いサーバーの応答も読める
+        assert!(task.created_via.is_none());
         // 種別を知らない古いサーバーの応答も読める
         assert!(task.task_type.is_none());
         // ブロック関係を知らない古いサーバーの応答も読める

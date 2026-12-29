@@ -298,6 +298,7 @@ mod tests {
             status_id: Uuid::new_v4(),
             priority: entity::tasks::TaskPriority::Medium,
             progress_pct: 0,
+            progress_before_done: None,
             parent_task_id: None,
             milestone_id: None,
             soft_deadline: None,
@@ -314,6 +315,7 @@ mod tests {
             sprint_id: None,
             completed_at: None,
             members_only: false,
+            created_via: None,
             search_vector: None,
         }
     }
@@ -335,6 +337,7 @@ mod tests {
             is_public: false,
             public_attachments: false,
             public_reviews: false,
+            auto_progress_on_done: false,
         }
     }
 

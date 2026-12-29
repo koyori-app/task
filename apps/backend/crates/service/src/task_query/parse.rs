@@ -46,6 +46,8 @@ pub enum FilterValue {
     Subtask,
     Blocked,
     Blocking,
+    /// 画面（`user`）以外の経路で作られた。経路の記録が無い（NULL）タスクは当たらない
+    Automated,
 }
 #[derive(Debug)]
 pub struct FilterTerm {
@@ -202,7 +204,7 @@ pub fn parse(input: &str) -> Result<ParsedTaskQuery, Vec<TaskQueryError>> {
                 Key::No => matches!(lower.as_str(), "assignee" | "label"),
                 Key::Is => matches!(
                     lower.as_str(),
-                    "archived" | "subtask" | "blocked" | "blocking"
+                    "archived" | "subtask" | "blocked" | "blocking" | "automated"
                 ),
                 Key::In => matches!(lower.as_str(), "title" | "comment"),
                 Key::Sort => sort_spec(&lower).is_some(),
@@ -235,6 +237,7 @@ pub fn parse(input: &str) -> Result<ParsedTaskQuery, Vec<TaskQueryError>> {
                 match values[0].to_ascii_lowercase().as_str() {
                     "blocked" => FilterValue::Blocked,
                     "blocking" => FilterValue::Blocking,
+                    "automated" => FilterValue::Automated,
                     _ => FilterValue::Subtask,
                 }
             }
@@ -291,6 +294,9 @@ mod tests {
             "is:blocking",
             "-is:blocking",
             "IS:BLOCKED",
+            "is:automated",
+            "-is:automated",
+            "IS:AUTOMATED",
         ] {
             assert!(parse(q).is_ok(), "{q}");
         }

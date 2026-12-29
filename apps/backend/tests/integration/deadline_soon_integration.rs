@@ -82,6 +82,7 @@ async fn task(
         status_id: Set(status_id),
         priority: Set(tasks::TaskPriority::Medium),
         progress_pct: Set(0),
+        progress_before_done: Set(None),
         parent_task_id: Set(None),
         milestone_id: Set(None),
         soft_deadline: Set(soft.map(Into::into)),
@@ -98,6 +99,7 @@ async fn task(
         sprint_id: Set(None),
         completed_at: Set(None),
         members_only: Set(false),
+        created_via: Set(None),
     }
     .insert(&fx.app.state.db)
     .await

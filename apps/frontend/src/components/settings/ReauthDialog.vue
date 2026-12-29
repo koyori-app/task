@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { PhCaretRight, PhFingerprint, PhLink, PhLockKey } from '@phosphor-icons/vue';
-import { computed, ref, watch, type Component } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch, type Component } from 'vue';
 import { Alert, Button, Dialog, Field, PasswordInput, Spinner } from '@koyori-app/ui-vue';
 import { useReauthGate } from '@/composables/useReauthGate';
 import { fetchClient } from '@/lib/api-vue-query';
-import { markNotice, REAUTH_RESUME_NOTICE } from '@/lib/one-time-notice';
+import { consumeNotice, markNotice, REAUTH_RESUME_NOTICE } from '@/lib/one-time-notice';
 import { providerLabel, startOAuth } from '@/lib/oauth-providers';
 import {
   reauthOAuthLabel,
@@ -74,6 +74,9 @@ const password = ref('');
 const passwordError = ref<string | null>(null);
 const error = ref<string | null>(null);
 const busy = ref(false);
+// このダイアログが全画面の遷移を始めた問いの番号と、そのとき置いた印。bfcache から戻ったときに取り消すのは、
+// 遷移を始めた問いと自分の印だけにする（後から開いた問い・後の試行が置いた印は残す）
+let leaving: { seq: number; notice: string | null } | null = null;
 
 // 問いごとに中身を戻す。開いたままの dialog に次の問いが来た時も、前の知らせや選びを持ち越さない
 watch(
@@ -168,8 +171,15 @@ async function byPasskey() {
 function byOAuth(oauth: ReauthOAuthMethod) {
   if (!state.resume) return;
   // 戻った画面で続ける操作と、確かめに使った連携（失敗の知らせに使う）を、このタブに置く
-  markNotice(REAUTH_RESUME_NOTICE, JSON.stringify({ ...state.resume, via: oauth.provider }));
+  // attempt は同じ操作を同じ連携先でやり直した印と見分けるため
+  const notice = JSON.stringify({
+    ...state.resume,
+    via: oauth.provider,
+    attempt: crypto.randomUUID(),
+  });
+  markNotice(REAUTH_RESUME_NOTICE, notice);
   busy.value = true;
+  leaving = { seq: state.seq, notice };
   startOAuth(oauth.provider, {
     redirectAfter: props.returnPath,
     errorRedirectAfter: props.returnPath,
@@ -180,10 +190,27 @@ function byOAuth(oauth: ReauthOAuthMethod) {
 
 async function signInAgain() {
   busy.value = true;
+  leaving = { seq: state.seq, notice: null };
   // サインインで本人確認の印が立つ。サインアウトに失敗しても、サインイン画面へは移す
   await fetchClient.POST('/v1/auth/logout').catch(() => undefined);
   window.location.assign('/signin');
 }
+
+// 外部の画面から「戻る」で bfcache から復元されると、busy が立ったまま残り、印も残る。待っている問いを取り消す
+function onPageShow(event: PageTransitionEvent) {
+  if (!event.persisted || !leaving) return;
+  const { seq, notice } = leaving;
+  leaving = null;
+  busy.value = false;
+  if (notice !== null) {
+    const current = consumeNotice(REAUTH_RESUME_NOTICE);
+    if (current !== null && current !== notice) markNotice(REAUTH_RESUME_NOTICE, current);
+  }
+  if (state.open && state.seq === seq) finish(false);
+}
+
+onMounted(() => window.addEventListener('pageshow', onPageShow));
+onBeforeUnmount(() => window.removeEventListener('pageshow', onPageShow));
 
 function cancel() {
   if (busy.value && selected.value === 'passkey') return;
