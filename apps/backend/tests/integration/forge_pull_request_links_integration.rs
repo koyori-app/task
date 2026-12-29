@@ -50,7 +50,7 @@ pub(crate) async fn github_mock() -> MockServer {
     mock_server
 }
 
-/// installation token と、空のコミット一覧（個別のモックより優先度を下げる）
+/// installation token と、空のコミット一覧と、作者の write 権限（個別のモックより優先度を下げる）
 pub(crate) async fn mount_github_defaults(mock_server: &MockServer) {
     Mock::given(method("POST"))
         .and(path_regex(r"^/app/installations/\d+/access_tokens$"))
@@ -63,6 +63,16 @@ pub(crate) async fn mount_github_defaults(mock_server: &MockServer) {
     Mock::given(method("GET"))
         .and(path_regex(r"^/repos/[^/]+/[^/]+/pulls/\d+/commits$"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .with_priority(10)
+        .mount(mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(
+            r"^/repos/[^/]+/[^/]+/collaborators/[^/]+/permission$",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "permission": "write" })),
+        )
         .with_priority(10)
         .mount(mock_server)
         .await;
@@ -718,6 +728,7 @@ async fn a_sha_256_pull_request_head_is_stored_whole() {
         false,
         None,
         || async { Err(anyhow::anyhow!("取り直さない")) },
+        |_| async { Ok(true) },
     )
     .await
     .expect("apply pull request");
@@ -813,6 +824,73 @@ async fn task_forge_requires_access_to_the_task() {
     assert_eq!(status, 403);
 
     app.cleanup_user(outsider.id).await;
+    // SAFETY: serial アトリビュートにより他テストとの並列実行を防いでいる。
+    unsafe {
+        std::env::remove_var("GITHUB_API_BASE_URL");
+    }
+    app.cleanup_user(fx.owner_id).await;
+}
+
+/// 1 つの本文から拾う参照は 50 件までで、51 件目はリンクもステータスの移動もしない（TASK-875）。
+// serial: GITHUB_API_BASE_URL を差し替えるため、他の GitHub テストと並列に走らせない。
+#[serial_test::serial]
+#[tokio::test]
+async fn pull_request_body_references_stop_at_the_limit() {
+    let _mock_server = github_mock().await;
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let review = crate::common::insert_status(
+        &app.state.db,
+        Uuid::new_v4(),
+        fx.tp.project_id,
+        "Review",
+        "#a855f7",
+        1,
+        entity::project_statuses::StatusCategory::Review,
+        false,
+        false,
+    )
+    .await
+    .expect("insert review status")
+    .id;
+    let mut tasks = Vec::new();
+    for seq in 1..=51 {
+        tasks.push(insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, seq).await);
+    }
+    let body: String = (1..=51)
+        .map(|seq| format!("Closes {}-{seq}\n", fx.key))
+        .collect();
+    let mut opened = pr_payload(
+        fx.installation_id,
+        "opened",
+        875,
+        "feat",
+        Some(&body),
+        "2026-10-01T00:00:00Z",
+    );
+    opened["pull_request"]["draft"] = false.into();
+    deliver(&app, &fx, &opened).await.expect("opened");
+
+    for (index, task) in tasks.iter().enumerate() {
+        let (expected_links, expected_status) = if index < 50 {
+            (vec![("body".to_owned(), true)], review)
+        } else {
+            (vec![], fx.status_id)
+        };
+        assert_eq!(
+            links(&app, *task).await,
+            expected_links,
+            "{} 件目",
+            index + 1
+        );
+        let row = entity::tasks::Entity::find_by_id(*task)
+            .one(&app.state.db)
+            .await
+            .expect("query task")
+            .expect("task row");
+        assert_eq!(row.status_id, expected_status, "{} 件目", index + 1);
+    }
+
     // SAFETY: serial アトリビュートにより他テストとの並列実行を防いでいる。
     unsafe {
         std::env::remove_var("GITHUB_API_BASE_URL");

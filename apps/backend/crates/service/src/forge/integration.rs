@@ -368,6 +368,14 @@ pub async fn find_github_for_project<C: DbConn>(
     .await
 }
 
+/// 接続の世代（行の `id`）で引く。解除・繋ぎ直し・別のリポジトリへの切り替えの後は `None`
+pub async fn find_github_by_id<C: ConnectionTrait>(
+    db: &C,
+    id: Uuid,
+) -> Result<Option<GithubIntegration>, DbErr> {
+    github_one(db, github().filter(forge_integrations::Column::Id.eq(id))).await
+}
+
 fn forge_repo(host: &str, host_url: &str, repo_owner: &str, repo_name: &str) -> ForgeRepo {
     ForgeRepo {
         host: host.to_owned(),
@@ -411,9 +419,10 @@ pub async fn insert_github<C: ConnectionTrait>(
     .await
 }
 
-/// GitHub の連携行のリポジトリとインストールのトークンを書き換える。`created_by` /
-/// `created_at` と `id` は変えない。`host = 'github'` の行だけを書き換え、書いた行数を返す。
-/// 前のリポジトリの行は残る
+/// GitHub の連携行のインストールとそのトークンを、同じリポジトリのまま書き換える。`created_by` /
+/// `created_at` と `id` は変えない。リポジトリを変えるときは呼ばず、行を作り直す（`id` は接続の
+/// 世代なので、変えないと前に積まれたジョブが書いてしまう）。`host = 'github'` の行だけを
+/// 書き換え、書いた行数を返す
 #[allow(clippy::too_many_arguments)]
 pub async fn update_github<C: ConnectionTrait>(
     db: &C,
@@ -548,7 +557,7 @@ pub async fn forgejo_webhook_ids<C: DbConn>(
 
 /// 接続の世代を書き込みのトランザクションの中で確かめる。
 ///
-/// `None` は世代を持たない経路（GitHub・手動リンク）で常に `true`。`Some(id)` はその行を
+/// `None` は世代を照合しない経路（手動リンクと、GitHub の push・ブランチ）で常に `true`。`Some(id)` はその行を
 /// `FOR SHARE` で読み、あれば `true`。共有ロックはコミットまで持つので、解除と繋ぎ直し
 /// （行の排他ロックと DELETE）は、この書き込みのコミットを待つ
 pub async fn hold_generation<C: ConnectionTrait>(

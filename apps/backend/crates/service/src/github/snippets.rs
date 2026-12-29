@@ -410,7 +410,7 @@ fn rate_limit_reset_secs(headers: &reqwest::header::HeaderMap, now_unix: u64) ->
 ///
 /// 秒数は `Retry-After`、無ければ一次制限を使い切っているときの reset までの秒数。
 /// 残りが 0 で reset が読めない応答（中継が片方を落とした場合）も止め、秒数は既定にする。
-fn pause_for_status(
+pub(super) fn pause_for_status(
     status: StatusCode,
     headers: &reqwest::header::HeaderMap,
     now_unix: u64,

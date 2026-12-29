@@ -1804,7 +1804,10 @@ async fn pull_request_operations() {
         merged_at: None,
         head_sha: HEAD.into(),
         head_branch: "feat".into(),
-        head_repo: None,
+        head_repo: Some(service::forge::pull_requests::HeadRepo {
+            owner: REPO_OWNER.into(),
+            name: REPO_NAME.into(),
+        }),
         html_url: html_url.into(),
         updated_at: utc("2026-10-01T00:00:00Z"),
     };
@@ -1818,6 +1821,7 @@ async fn pull_request_operations() {
             requests_review,
             None,
             || async { anyhow::bail!("取り直しは要らない") },
+            |_| async { Ok(true) },
         )
     };
     apply(opened.clone(), true).await.expect("opened");
@@ -2056,6 +2060,7 @@ async fn a_merge_notifies_through_the_first_candidate_that_passes() {
             false,
             None,
             || async { anyhow::bail!("取り直しは要らない") },
+            |_| async { Ok(true) },
         )
     };
     apply(opened.clone()).await.expect("opened");
@@ -2209,6 +2214,7 @@ async fn a_merge_binds_the_notification_to_the_lowest_task_id() {
             false,
             None,
             || async { anyhow::bail!("取り直しは要らない") },
+            |_| async { Ok(true) },
         )
     };
     apply(opened.clone()).await.expect("opened");

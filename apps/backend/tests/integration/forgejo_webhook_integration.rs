@@ -198,7 +198,7 @@ impl Fx {
                 "draft": draft,
                 "merged": merged,
                 "merged_at": merged.then_some("2026-12-01T00:10:00Z"),
-                "head": { "ref": "feat", "sha": sha(0x11), "repo": null },
+                "head": { "ref": "feat", "sha": sha(0x11), "repo": self.repository(OWNER, NAME) },
                 "base": { "ref": "main", "sha": sha(0x22), "repo": null },
                 "html_url": html_url,
                 "updated_at": chrono::Utc::now(),
@@ -629,6 +629,7 @@ async fn jobs_of_a_replaced_generation_write_nothing() {
         true,
         Some(fx.row.id),
         || async { Err(anyhow::anyhow!("取り直さない")) },
+        |_| async { Ok(true) },
     )
     .await
     .expect("apply");
@@ -653,6 +654,7 @@ async fn jobs_of_a_replaced_generation_write_nothing() {
             false,
             Some(current.id),
             || async { Err(anyhow::anyhow!("取り直さない")) },
+            |_| async { Ok(true) },
         )
         .await
         .expect("apply current")
@@ -795,4 +797,127 @@ async fn a_manual_link_reads_the_pull_request_with_the_bot() {
         pr.html_url,
         format!("{}/{OWNER}/{NAME}/pulls/5", fx.mock.url)
     );
+}
+
+/// 作者の権限が write 以上の PR だけがタスクを動かす。Bot が admin でないリポジトリ（403）でも動かさない（TASK-875）。
+#[tokio::test]
+async fn only_authors_with_write_permission_move_tasks() {
+    let fx = setup().await;
+    fx.mount_pull_request_commits(json!([])).await;
+    let permission_path = |login: &str| {
+        fx.mock.api(&format!(
+            "/repos/{OWNER}/{NAME}/collaborators/{login}/permission"
+        ))
+    };
+    for (login, response) in [
+        (
+            "reader",
+            ResponseTemplate::new(200).set_body_json(json!({ "permission": "read" })),
+        ),
+        ("hidden", ResponseTemplate::new(403)),
+        ("missing", ResponseTemplate::new(404)),
+        (
+            "writer",
+            ResponseTemplate::new(200).set_body_json(json!({ "permission": "write" })),
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(permission_path(login)))
+            .and(header("authorization", bot_auth().as_str()))
+            .respond_with(response)
+            .mount(&fx.mock.server)
+            .await;
+        // 前の作者の PR 行を消し、同じ番号の最初の観測としてやり直す
+        forge_pull_requests::Entity::delete_many()
+            .filter(forge_pull_requests::Column::ProjectId.eq(fx.tp.project_id))
+            .exec(&fx.app.state.db)
+            .await
+            .expect("delete pull requests");
+        let mut event = fx.pull_request("opened", "feat", false, false);
+        event["pull_request"]["user"]["login"] = json!(login);
+        assert_eq!(fx.post("pull_request", &event, Some(SECRET)).await, 200);
+        fx.run_jobs().await;
+        assert_eq!(fx.pull_requests().await.len(), 1, "{login}");
+        let expected = if login == "writer" {
+            fx.review
+        } else {
+            fx.todo
+        };
+        assert_eq!(fx.task_status().await, expected, "{login}");
+        assert_eq!(
+            fx.mock.requests("GET", &permission_path(login)).await.len(),
+            1,
+            "{login}"
+        );
+    }
+}
+
+/// 権限の API が一時的に答えないときは、何も書かずに 1 分後へ積み直す（TASK-875）。
+#[tokio::test]
+async fn a_temporary_permission_failure_defers_the_job() {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    let fx = setup().await;
+    fx.mount_pull_request_commits(json!([])).await;
+    let permission = fx.mock.api(&format!(
+        "/repos/{OWNER}/{NAME}/collaborators/yupix/permission"
+    ));
+    Mock::given(method("GET"))
+        .and(path(permission.clone()))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&fx.mock.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(permission))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "permission": "write" })))
+        .with_priority(2)
+        .mount(&fx.mock.server)
+        .await;
+    let event = fx.pull_request("opened", "feat", false, false);
+    assert_eq!(fx.post("pull_request", &event, Some(SECRET)).await, 200);
+    let job = queued_jobs(&fx.app, fx.tp.project_id).await.remove(0);
+    job::github_webhook::process(job, Data::new(job_state(&fx.app)))
+        .await
+        .expect("the job is deferred");
+    assert!(fx.pull_requests().await.is_empty());
+    assert_eq!(fx.task_status().await, fx.todo);
+
+    let rows = fx
+        .app
+        .state
+        .db
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT convert_from(job, 'UTF8') AS job, \
+                    EXTRACT(EPOCH FROM run_at - now())::float8 AS wait \
+             FROM apalis.jobs WHERE convert_from(job, 'UTF8') LIKE $1 AND run_at > now()",
+            [format!("%{}%", fx.tp.project_id).into()],
+        ))
+        .await
+        .expect("query jobs");
+    assert_eq!(rows.len(), 1);
+    let wait: f64 = rows[0].try_get("", "wait").expect("wait");
+    assert!((30.0..65.0).contains(&wait), "{wait}");
+    let deferred: String = rows[0].try_get("", "job").expect("job");
+    let deferred: Value = serde_json::from_str(&deferred).expect("decode job");
+    assert_eq!(deferred["host_retry"], 1);
+
+    // Bot の設定の失敗はホストの失敗ではないので、使い切りの回でも確定しない
+    let mut last = deferred.clone();
+    last["host_retry"] = 6.into();
+    let mut state = job_state(&fx.app);
+    state.settings.forgejo = None;
+    job::github_webhook::process(serde_json::from_value(last).expect("job"), Data::new(state))
+        .await
+        .expect_err("the queue retries the job");
+    assert!(fx.pull_requests().await.is_empty());
+
+    job::github_webhook::process(
+        serde_json::from_value(deferred).expect("job"),
+        Data::new(job_state(&fx.app)),
+    )
+    .await
+    .expect("process deferred job");
+    assert_eq!(fx.task_status().await, fx.review);
 }
