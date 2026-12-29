@@ -427,6 +427,13 @@ async fn github_issue_sync_suite() {
         assert_eq!(rows[1].description, None, "本文 null は NULL のまま");
         assert_eq!(rows[1].status_id, done_id, "closed は完了ステータス");
         assert!(rows[1].completed_at.is_some());
+        for row in &rows {
+            assert_eq!(
+                row.created_via,
+                Some(tasks::TaskCreatedVia::IssueSync),
+                "取り込みで作ったタスクは issue_sync"
+            );
+        }
         for number in [1, 2] {
             assert_issue_activities(&app, tp.project_id, number, &["github_issue_imported"]).await;
         }
@@ -495,6 +502,11 @@ async fn github_issue_sync_suite() {
 
         let rows = project_tasks(&app, tp.project_id).await;
         assert_eq!(rows[0].status_id, done_id, "closed イベントで完了になる");
+        assert_eq!(
+            rows[0].created_via,
+            Some(tasks::TaskCreatedVia::IssueSync),
+            "再同期（更新）でも経路は変わらない"
+        );
         assert!(rows[0].completed_at.is_some());
         assert_issue_activities(
             &app,

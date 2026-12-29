@@ -26,6 +26,7 @@ replace() {
 
 # table file                    pure output field                  typed field
 replace tasks.rs                "pub priority: String,"            "pub priority: super::super::tasks::TaskPriority,"
+replace tasks.rs                "pub created_via: Option<String>," "pub created_via: Option<super::super::tasks::TaskCreatedVia>,"
 replace project_statuses.rs     "pub category: String,"            "pub category: super::super::project_statuses::StatusCategory,"
 replace project_custom_fields.rs "pub field_type: String,"         "pub field_type: super::super::project_custom_fields::CustomFieldType,"
 replace sprints.rs              "pub status: String,"              "pub status: super::super::sprints::SprintStatus,"

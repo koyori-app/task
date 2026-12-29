@@ -88,6 +88,7 @@ async fn seed(
             sprint_id: Set(None),
             completed_at: Set(None),
             members_only: Set(false),
+            created_via: Set(None),
         }
     }))
     .exec(&app.state.db)

@@ -55,6 +55,7 @@ async fn setup_task_fixture(app: &TestApp, owner_id: Uuid) -> TaskFixture {
         updated_at: Set(chrono::Utc::now().into()),
         deleted_at: Set(None),
         members_only: Set(false),
+        created_via: Set(None),
     }
     .insert(&app.state.db)
     .await

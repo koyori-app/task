@@ -23,6 +23,7 @@ mod m20261227010000_tenant_invitations_expires_at_index;
 mod m20261227020000_time_logs_minutes_max;
 mod m20261227030000_drive_file_collab_requests;
 mod m20261229010000_issue_link_push_state;
+mod m20261230010000_task_created_via;
 pub mod squash;
 
 pub use squash::adopt_squashed_history;
@@ -56,6 +57,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261227020000_time_logs_minutes_max::Migration),
             Box::new(m20261227030000_drive_file_collab_requests::Migration),
             Box::new(m20261229010000_issue_link_push_state::Migration),
+            Box::new(m20261230010000_task_created_via::Migration),
         ]
     }
 }

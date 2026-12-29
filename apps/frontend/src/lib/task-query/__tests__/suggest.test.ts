@@ -152,6 +152,13 @@ it('keeps members starting with "me" while @me is typed, with @me first', () => 
   expect(values.slice(0, 2)).toEqual(['@me', 'meg']);
 });
 
+describe('created via conditions', () => {
+  it('suggests automated after is: and -is:', () => {
+    const values = valueCandidates('is', 'auto', {}).map((c) => c.value);
+    expect(values).toEqual(['automated']);
+  });
+});
+
 describe('blocked conditions', () => {
   it('suggests blocked and blocking after is: and -is:', () => {
     for (const draft of ['is:', '-is:']) {

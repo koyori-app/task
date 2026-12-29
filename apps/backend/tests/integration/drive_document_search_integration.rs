@@ -380,6 +380,7 @@ async fn first_project_task(app: &TestApp, project_id: Uuid, created_by: Uuid) -
         completed_at: Set(None),
         deleted_at: Set(None),
         members_only: Set(false),
+        created_via: Set(None),
     }
     .insert(&app.state.db)
     .await

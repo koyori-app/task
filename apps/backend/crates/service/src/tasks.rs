@@ -64,6 +64,8 @@ pub struct CreateTaskContext {
     pub tenant_id: Uuid,
     pub project_id: Uuid,
     pub actor_id: Uuid,
+    /// 作成の経路。サーバーが要求の認証の方式から決める（本文からは受け取らない）
+    pub created_via: tasks::TaskCreatedVia,
 }
 
 /// 作成時の締切（Soft / Hard）と開始予定日。リクエストに無い項目は親の値を初期値にする。
@@ -186,6 +188,7 @@ async fn create_task_with<C: ConnectionTrait>(
         planned_start_on: Set(planned_start_on),
         require_all_assignees_done: Set(payload.require_all_assignees_done),
         members_only: Set(payload.members_only),
+        created_via: Set(Some(ctx.created_via)),
         estimated_minutes: Set(payload.estimated_minutes),
         is_archived: Set(false),
         created_by: Set(ctx.actor_id),
@@ -637,6 +640,7 @@ mod tests {
             completed_at: None,
             deleted_at: None,
             members_only: false,
+            created_via: None,
             search_vector: None,
         }
     }
