@@ -275,6 +275,8 @@ const freshDescriptionHtml = computed(() => {
 const descriptionHtmlEl = ref<HTMLElement | null>(null);
 const editingField = ref<EditableField | null>(null);
 const draftValue = ref('');
+/** 進捗の欄を開いたときの task の値。開いている間に完了で 100 へ変わっても、入力の有無を見分ける */
+let progressAtOpen: number | null = null;
 // 説明に貼り付けたファイルはプロジェクトの Drive へ上げ、本文に行として入れる
 const uploadFile = useProjectFileUpload(
   () => props.tenantId,
@@ -490,7 +492,8 @@ async function startEditing(field: EditableField) {
       draftValue.value = props.task.description ?? '';
       break;
     case 'progress_pct':
-      draftValue.value = String(props.task.progress_pct);
+      progressAtOpen = props.task.progress_pct;
+      draftValue.value = String(progressAtOpen);
       break;
     case 'planned_start_on':
       draftValue.value = props.task.planned_start_on ?? '';
@@ -561,7 +564,7 @@ function commitEditing(field: EditableField) {
       const parsed = Number(raw);
       if (!Number.isFinite(parsed)) break;
       const next = clampProgressPct(parsed);
-      if (next !== props.task.progress_pct)
+      if (next !== progressAtOpen && next !== props.task.progress_pct)
         emit('save:progress_pct', keepDraft('progress_pct', next));
       break;
     }

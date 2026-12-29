@@ -4,7 +4,8 @@
 //! 完了ステータスへの直接移動は、未完了の担当者が残るかぎり 409 `assignees-not-done`。
 
 use crate::common::{
-    TestApp, TestUser, create_status, ensure_tenant_member_for_project, json_body,
+    TestApp, TestUser, create_status, ensure_tenant_member_for_project, json_body, progress_of,
+    set_auto_progress,
 };
 use axum::http::StatusCode;
 use entity::{task_activities, task_assignees, tasks};
@@ -699,4 +700,210 @@ async fn deleting_done_status_does_not_deadlock_with_assignee_removal() {
     assert_eq!(res.status(), StatusCode::NO_CONTENT);
     assert_eq!(task_row(&app, task).await.status_id, fx.todo);
     assert_eq!(completed_count(&app, task).await, 0);
+}
+
+// ---- 完了時に進捗を 100% にする設定（TASK-686） ----
+
+/// 更新して、応答の進捗と DB の (進捗, 退避) を返す。退避は応答に出さない
+async fn put_progress(app: &TestApp, fx: &Fx, task: Uuid, body: Value) -> (i16, Option<i16>) {
+    let res = put(app, fx, task, body).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = json_body(res).await;
+    assert!(body.get("progress_before_done").is_none());
+    let row = progress_of(&app.state.db, task).await;
+    assert_eq!(body["progress_pct"], row.0);
+    row
+}
+
+async fn create_with_progress(app: &TestApp, fx: &Fx, status: Uuid, progress: i16) -> Uuid {
+    let task = create_ok(app, fx, &[], false, fx.todo).await;
+    put_progress(app, fx, task, json!({ "progress_pct": progress })).await;
+    if status != fx.todo {
+        put_progress(app, fx, task, json!({ "status_id": status })).await;
+    }
+    task
+}
+
+/// 設定の API で有効にし、完了で 100% になり、再開で元の進捗に戻る
+#[tokio::test]
+async fn done_sets_progress_to_100_and_reopening_restores_it() {
+    let mut app = TestApp::new().await;
+    let fx = setup(&mut app).await;
+    let res = app
+        .put_json_with_session(
+            &format!("/v1/tenants/{}/projects/{}", fx.tenant_id, fx.project_id),
+            json!({ "auto_progress_on_done": true }),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(json_body(res).await["auto_progress_on_done"], true);
+
+    // 0 と 100 も元の値として戻す
+    for before in [37, 0, 100] {
+        let task = create_with_progress(&app, &fx, fx.todo, before).await;
+        for _ in 0..2 {
+            let done = put_progress(&app, &fx, task, json!({ "status_id": fx.done })).await;
+            assert_eq!(done, (100, Some(before)));
+            let reopened = put_progress(&app, &fx, task, json!({ "status_id": fx.todo })).await;
+            assert_eq!(reopened, (before, None));
+        }
+    }
+}
+
+#[tokio::test]
+async fn progress_is_untouched_while_the_setting_is_off() {
+    let mut app = TestApp::new().await;
+    let fx = setup(&mut app).await;
+    let task = create_with_progress(&app, &fx, fx.done, 37).await;
+    assert_eq!(progress_of(&app.state.db, task).await, (37, None));
+
+    // 有効にしても、既に完了のタスクは変えない（同じ完了への再送でも退避しない）
+    set_auto_progress(&app.state.db, fx.project_id, true).await;
+    assert_eq!(progress_of(&app.state.db, task).await, (37, None));
+    let same = put_progress(&app, &fx, task, json!({ "status_id": fx.done })).await;
+    assert_eq!(same, (37, None));
+    let reopened = put_progress(&app, &fx, task, json!({ "status_id": fx.todo })).await;
+    assert_eq!(reopened, (37, None));
+
+    // 自動で 100% にした後に無効へ戻しても、再開では元の値に戻す
+    put_progress(&app, &fx, task, json!({ "status_id": fx.done })).await;
+    set_auto_progress(&app.state.db, fx.project_id, false).await;
+    assert_eq!(progress_of(&app.state.db, task).await, (100, Some(37)));
+    let reopened = put_progress(&app, &fx, task, json!({ "status_id": fx.todo })).await;
+    assert_eq!(reopened, (37, None));
+}
+
+#[tokio::test]
+async fn saved_progress_survives_updates_that_stay_done() {
+    let mut app = TestApp::new().await;
+    let fx = setup(&mut app).await;
+    let tp = crate::common::TestTenantProject {
+        tenant_id: fx.tenant_id,
+        project_id: fx.project_id,
+    };
+    let other_done = create_status(&app, &tp, "Closed", true).await;
+    set_auto_progress(&app.state.db, fx.project_id, true).await;
+    let task = create_with_progress(&app, &fx, fx.done, 37).await;
+
+    for body in [
+        json!({ "status_id": fx.done }),
+        json!({ "status_id": fx.done, "progress_pct": 60 }),
+        json!({ "status_id": other_done, "progress_pct": 60 }),
+        json!({ "title": "renamed" }),
+        json!({ "is_archived": true }),
+        json!({ "progress_pct": 100 }),
+    ] {
+        let after = put_progress(&app, &fx, task, body.clone()).await;
+        assert_eq!(after, (100, Some(37)), "{body}");
+    }
+    let reopened = put_progress(&app, &fx, task, json!({ "status_id": fx.todo })).await;
+    assert_eq!(reopened, (37, None));
+}
+
+#[tokio::test]
+async fn explicit_progress_wins_except_when_entering_done() {
+    let mut app = TestApp::new().await;
+    let fx = setup(&mut app).await;
+    set_auto_progress(&app.state.db, fx.project_id, true).await;
+
+    // 完了への移動では 100% を優先し、退避は移す前の値
+    let task = create_with_progress(&app, &fx, fx.todo, 37).await;
+    let done = json!({ "status_id": fx.done, "progress_pct": 60 });
+    let after = put_progress(&app, &fx, task, done).await;
+    assert_eq!(after, (100, Some(37)));
+
+    // 完了の後の手での修正は、再開しても残る
+    let edited = put_progress(&app, &fx, task, json!({ "progress_pct": 60 })).await;
+    assert_eq!(edited, (60, None));
+    let reopened = put_progress(&app, &fx, task, json!({ "status_id": fx.todo })).await;
+    assert_eq!(reopened, (60, None));
+
+    // 再開と同時の指定は、退避した値より優先する
+    put_progress(&app, &fx, task, json!({ "status_id": fx.done })).await;
+    let reopen = json!({ "status_id": fx.todo, "progress_pct": 5 });
+    assert_eq!(put_progress(&app, &fx, task, reopen).await, (5, None));
+
+    // 範囲外は拒み、行を変えない
+    put_progress(&app, &fx, task, json!({ "status_id": fx.done })).await;
+    for value in [-1, 101] {
+        let body = json!({ "status_id": fx.todo, "progress_pct": value });
+        let res = put(&app, &fx, task, body).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{value}");
+        assert_eq!(progress_of(&app.state.db, task).await, (100, Some(5)));
+    }
+}
+
+#[tokio::test]
+async fn tasks_created_as_done_keep_the_requested_progress_for_reopening() {
+    let mut app = TestApp::new().await;
+    let fx = setup(&mut app).await;
+    let bulk_path = format!("{}/bulk-create", fx.tasks_path());
+    for (enabled, expected) in [
+        (true, [(100, Some(40)), (100, Some(0)), (40, None)]),
+        (false, [(40, None), (0, None), (40, None)]),
+    ] {
+        set_auto_progress(&app.state.db, fx.project_id, enabled).await;
+        let items = [
+            json!({ "title": "a", "status_id": fx.done, "progress_pct": 40 }),
+            json!({ "title": "b", "status_id": fx.done }),
+            json!({ "title": "c", "status_id": fx.todo, "progress_pct": 40 }),
+        ];
+        let mut created = Vec::new();
+        for item in &items {
+            let res = app
+                .post_json_with_session(&fx.tasks_path(), item.clone())
+                .await;
+            assert_eq!(res.status(), StatusCode::CREATED);
+            created.push(json_body(res).await);
+        }
+        let res = app
+            .post_json_with_session(&bulk_path, json!({ "tasks": items }))
+            .await;
+        assert_eq!(res.status(), StatusCode::CREATED);
+        created.extend(
+            json_body(res).await["tasks"]
+                .as_array()
+                .expect("tasks")
+                .clone(),
+        );
+        assert_eq!(created.len(), 6);
+        for (i, body) in created.iter().enumerate() {
+            let id: Uuid = body["id"].as_str().expect("id").parse().expect("uuid");
+            let row = progress_of(&app.state.db, id).await;
+            assert_eq!(row, expected[i % 3], "enabled={enabled} {i}");
+            assert_eq!(body["progress_pct"], row.0);
+        }
+        // 再開で作成時の値に戻る
+        let first: Uuid = created[0]["id"].as_str().unwrap().parse().unwrap();
+        let reopened = put_progress(&app, &fx, first, json!({ "status_id": fx.todo })).await;
+        assert_eq!(reopened, (40, None));
+    }
+}
+
+#[tokio::test]
+async fn progress_changes_only_when_the_last_assignee_finishes() {
+    let mut app = TestApp::new().await;
+    let fx = setup(&mut app).await;
+    set_auto_progress(&app.state.db, fx.project_id, true).await;
+    let task = create_ok(&app, &fx, &[&fx.owner, &fx.b], true, fx.todo).await;
+    put_progress(&app, &fx, task, json!({ "progress_pct": 37 })).await;
+
+    // 未完了の担当者が残る間は、直接の移動が 409 になり、2 つの列とも変わらない
+    let res = put(&app, &fx, task, json!({ "status_id": fx.done })).await;
+    assert_eq!(res.status(), StatusCode::CONFLICT);
+    assert_eq!(message(res).await, "assignees-not-done");
+    assert_eq!(progress_of(&app.state.db, task).await, (37, None));
+
+    let res = complete(&app, &fx, task, fx.owner.id).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(progress_of(&app.state.db, task).await, (37, None));
+
+    login(&mut app, &fx.b).await;
+    // 2 回目は完了済みのまま（退避し直さない）
+    for _ in 0..2 {
+        let res = complete(&app, &fx, task, fx.b.id).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(json_body(res).await["progress_pct"], 100);
+        assert_eq!(progress_of(&app.state.db, task).await, (100, Some(37)));
+    }
 }
