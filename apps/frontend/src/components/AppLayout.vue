@@ -13,7 +13,6 @@ import { PhSidebarSimple } from '@phosphor-icons/vue';
 import { defaultDocument, useEventListener, useMediaQuery } from '@vueuse/core';
 import EmailNotVerified from '@/components/auth/EmailNotVerified.vue';
 import SessionExpiredNotice from '@/components/auth/SessionExpiredNotice.vue';
-import ExternalLinkGuard from '@/components/ExternalLinkGuard.vue';
 import IdCopyMenu from '@/components/IdCopyMenu.vue';
 import { useAuthSession } from '@/composables/useAuthSession';
 import { sessionRedirectHeld, sessionRedirectOnHold } from '@/lib/api-vue-query';
@@ -202,6 +201,5 @@ const AppSidebar = defineAsyncComponent(() => import('@/components/sidebar/AppSi
     </div>
   </div>
   <Toaster />
-  <ExternalLinkGuard />
   <IdCopyMenu @select="drawerOpen = false" />
 </template>

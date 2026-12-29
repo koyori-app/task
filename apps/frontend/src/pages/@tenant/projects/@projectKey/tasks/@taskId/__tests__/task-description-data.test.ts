@@ -180,6 +180,29 @@ describe('task description +data', () => {
     expect(result.mode).toBe('public');
   });
 
+  describe('外部リンクの favicon', () => {
+    // favicon の API は認証を要し、公開の画面では 401 になるので画像を出さない
+    const LINKED = '[例](https://example.com/x)';
+
+    it('未認証の公開（連番キーと UUID の両方の経路）では favicon を出さない', async () => {
+      for (const taskId of ['ENG-42', TASK_UUID]) {
+        stubBackend({ meStatus: 401, description: LINKED });
+        const result = await data(pageContext({ tenant: 'acme', projectKey: 'ENG', taskId }));
+        expect(result.mode).toBe('public');
+        expect(result.descriptionHtml).toContain('href="https://example.com/x"');
+        expect(result.descriptionHtml).not.toContain('kfm-link-favicon');
+        expect(result.descriptionHtml).not.toContain('/api/v1/favicons/');
+      }
+    });
+
+    it('対照: 認証済みの member の描画には favicon を出す', async () => {
+      stubBackend({ description: LINKED });
+      const result = await data(pageContext());
+      expect(result.mode).toBe('member');
+      expect(result.descriptionHtml).toContain('kfm-link-favicon');
+    });
+  });
+
   it('空・ドットセグメント・キー不一致は 404 のエラーにする', async () => {
     stubBackend();
     for (const params of [

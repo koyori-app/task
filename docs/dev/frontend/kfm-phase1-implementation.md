@@ -201,7 +201,8 @@ http / https の絶対 URL を持つリンクの先頭に、リンク先サイ�
 - 付けないもの: 相対 href（KEY-N、メンション、アプリ内のパス）、`#…`（脚注の戻りリンク）、`mailto:` など http / https 以外、`//…` のプロトコル相対、ドットを含まない host（`localhost`）、IPv6 リテラル、中身の無いリンク、画像を含むリンク（バッジ）。自アプリ宛ての絶対 URL は外部と同じ扱いにする
 - host は WHATWG URL の `hostname`（小文字、punycode）で、ポートと認証情報は捨てる。ラベル 63 文字以下、全長 253 文字以下に合わないものは付けない。backend の `service::favicon::parse_host` と同じ規則である
 - 画像は backend の `GET /v1/favicons/{host}` が取得して配信する（[タスクの基本機能](/dev/features/tasks/core)）。ブラウザは外部サイトを直接読まない。取れない時は backend が汎用アイコンを返すので、client に失敗時の処理は無い。backend は全ホップ合わせて 8 秒、64 KiB、利用者ごとに 10 分で 30 host までの取得回数で抑え、超えた分も汎用アイコンを返す（上限の理由はタスクの基本機能の決定事項）
-- options を持たないので、キャッシュキーと `RenderOptions` は変わらない。rehype 層へ足しただけで旧 HTML のキャッシュは失効する
+- `renderDescription` の `linkFavicons: false` を渡した描画には favicon を足さない。公開読み取りのタスクの説明がこれを使う。favicon の API が認証を要し、未認証の閲覧者には 401 になるためである
+- プラグインは options を持たず、出さない指定は vfile の `data.kfm.linkFavicons` で受ける。この値はキャッシュキーにも載るので、同じ本文の favicon の有る HTML と無い HTML を取り違えない。rehype 層へ足しただけで旧 HTML のキャッシュは失効する
 - 見た目は `rehype-kfm-link-favicon/style.css`（`img.kfm-link-favicon`）を呼び出し側が import して当てる
 
 ## コードの抜粋（remark-kfm-permalink）

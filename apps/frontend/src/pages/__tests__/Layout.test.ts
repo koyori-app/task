@@ -4,6 +4,8 @@ import { VueQueryPlugin, QueryClient } from '@tanstack/vue-query';
 import { createPinia } from 'pinia';
 import { h, ref } from 'vue';
 
+import ExternalLinkGuard from '@/components/ExternalLinkGuard.vue';
+import { pendingExternal } from '@/composables/useExternalLinkGuard';
 import { useOperationStates } from '@/composables/useOperationStates';
 import {
   holdSessionRedirect,
@@ -60,9 +62,11 @@ function mountLayout(
   urlPathname: string,
   queryClient = newQueryClient(),
   pageContext: Record<string, unknown> = {},
+  slot: () => unknown = () => h('div', 'ページ本体'),
 ) {
   return mount(Layout, {
-    slots: { default: () => h('div', 'ページ本体') },
+    attachTo: document.body,
+    slots: { default: slot as never },
     global: {
       plugins: [createPinia(), [VueQueryPlugin, { queryClient }]],
       provide: {
@@ -494,6 +498,62 @@ describe('+Layout', () => {
       expect(wrapper.html()).toContain('<p>公開の説明</p>');
       expect(wrapper.find('app-tenant-rail-stub').exists()).toBe(false);
       expect(wrapper.text()).not.toContain('ページ本体');
+    });
+
+    describe('外部リンクの確認', () => {
+      afterEach(() => {
+        pendingExternal.value = null;
+        localStorage.clear();
+      });
+
+      /** ExternalLinkGuard.test.ts の click と同じ送り方で、既定の動作を止めたかを返す */
+      function click(target: Element): boolean {
+        let prevented = false;
+        window.addEventListener(
+          'click',
+          (seen) => {
+            prevented = seen.defaultPrevented;
+            seen.preventDefault();
+          },
+          { once: true },
+        );
+        target.dispatchEvent(
+          new MouseEvent('click', { bubbles: true, cancelable: true, composed: true, button: 0 }),
+        );
+        return prevented;
+      }
+
+      it('公開の画面でも説明の外部リンクを押すと確認を出す', async () => {
+        stubPublicBackend();
+        const wrapper = mountLayout('/acme/projects/ENG/tasks/ENG-42', newQueryClient(), {
+          data: {
+            ...publicTaskData,
+            descriptionHtml: '<p><a href="https://example.com/x">例</a></p>',
+          },
+          routeParams: { tenant: 'acme', projectKey: 'ENG', taskId: 'ENG-42' },
+        });
+        await flushPromises();
+        expect(click(wrapper.get('.kfm-content a').element)).toBe(true);
+        expect(pendingExternal.value).toEqual({
+          url: 'https://example.com/x',
+          host: 'example.com',
+        });
+        expect(wrapper.findAllComponents(ExternalLinkGuard)).toHaveLength(1);
+      });
+
+      it('通常の画面でも本文の外部リンクを押すと確認を出す', async () => {
+        stubSignedIn();
+        const wrapper = mountLayout('/my-tasks', newQueryClient(), {}, () =>
+          h('div', { class: 'kfm-content' }, [h('a', { href: 'https://example.com/x' }, '例')]),
+        );
+        await vi.waitFor(() => expect(wrapper.find('.kfm-content a').exists()).toBe(true));
+        expect(click(wrapper.get('.kfm-content a').element)).toBe(true);
+        expect(pendingExternal.value).toEqual({
+          url: 'https://example.com/x',
+          host: 'example.com',
+        });
+        expect(wrapper.findAllComponents(ExternalLinkGuard)).toHaveLength(1);
+      });
     });
 
     it('拒否・障害の data も公開画面でメッセージと再試行を出す', async () => {
