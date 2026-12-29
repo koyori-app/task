@@ -117,6 +117,7 @@ async fn task(
         status_id: Set(status),
         priority: Set(tasks::TaskPriority::Medium),
         progress_pct: Set(0),
+        progress_before_done: Set(None),
         parent_task_id: Set(None),
         milestone_id: Set(None),
         soft_deadline: Set(soft.map(Into::into)),
@@ -338,6 +339,91 @@ async fn logged_minutes_sums_every_time_log_of_the_task() {
     )
     .await;
     assert_eq!(second["tasks"][0]["logged_minutes"], 0);
+}
+
+/// 合計が int4 を超えても、schedule・unscheduled・サマリーは同じ値で頭打ちにして返す。
+/// 二人に分けて入れ、一人ずつは収まる（`by_user` は実の値）が、足すと超える場合を見る。
+#[tokio::test]
+async fn logged_minutes_saturates_when_the_sum_exceeds_int4() {
+    let mut app = TestApp::new().await;
+    let (owner, tp, todo, _) = setup(&mut app).await;
+    let alice = app.insert_user_default().await;
+    let id = task(&app, tp.project_id, todo, owner.id, Some(d(13)), None, None).await;
+    // 1 件は 1440 分までなので、int4 を超えるには ⌈2147483648 / 1440⌉ = 1,491,309 件要る。
+    // owner に 1,491,308 件（2,147,483,520 分）、alice に 1 件入れると、一人ぶんは収まり、二人の合計だけが超える
+    const OWNER_LOGS: i64 = 1_491_308;
+    for (user, count) in [(owner.id, OWNER_LOGS), (alice.id, 1)] {
+        execute_sql(
+            &app.state.db,
+            "INSERT INTO time_logs (id, task_id, user_id, logged_minutes, logged_at)
+             SELECT gen_random_uuid(), $1, $2, 1440, $3 FROM generate_series(1, $4)",
+            vec![id.into(), user.into(), d(13).into(), count.into()],
+        )
+        .await;
+    }
+
+    let body = get(&app, tp.tenant_id, RANGE).await;
+    assert_eq!(body["tasks"][0]["logged_minutes"], i32::MAX);
+
+    let res = app
+        .get_with_session(&format!(
+            "/v1/tenants/{}/projects/{}/tasks/{id}/time-logs/summary",
+            tp.tenant_id, tp.project_id
+        ))
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let summary: Value = res.json().await.unwrap();
+    assert_eq!(summary["actual_minutes"], i32::MAX);
+    let mut by_user: Vec<(String, i64)> = summary["by_user"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| {
+            (
+                u["user_id"].as_str().unwrap().to_owned(),
+                u["minutes"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    by_user.sort();
+    let mut expected = vec![
+        (owner.id.to_string(), OWNER_LOGS * 1440),
+        (alice.id.to_string(), 1440),
+    ];
+    expected.sort();
+    assert_eq!(by_user, expected);
+    assert_eq!(summary["is_over"], false);
+
+    // 一人の合計が int4 を超えたら、by_user の値も頭打ちにする（alice の 1 件だけを owner へ移す）
+    execute_sql(
+        &app.state.db,
+        "UPDATE time_logs SET user_id = $2 WHERE task_id = $1 AND user_id = $3",
+        vec![id.into(), owner.id.into(), alice.id.into()],
+    )
+    .await;
+    let res = app
+        .get_with_session(&format!(
+            "/v1/tenants/{}/projects/{}/tasks/{id}/time-logs/summary",
+            tp.tenant_id, tp.project_id
+        ))
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let summary: Value = res.json().await.unwrap();
+    let by_user = summary["by_user"].as_array().unwrap();
+    assert_eq!(by_user.len(), 1);
+    assert_eq!(by_user[0]["user_id"], owner.id.to_string());
+    assert_eq!(by_user[0]["minutes"], i32::MAX);
+
+    // 予定日を外すと unscheduled の側に出て、同じ値で頭打ちになる
+    execute_sql(
+        &app.state.db,
+        "UPDATE tasks SET planned_start_on = NULL WHERE id = $1",
+        vec![id.into()],
+    )
+    .await;
+    let unscheduled = get_unscheduled(&app, tp.tenant_id, "").await;
+    assert_eq!(ids(&unscheduled), vec![id.to_string()]);
+    assert_eq!(unscheduled["tasks"][0]["logged_minutes"], i32::MAX);
 }
 
 #[tokio::test]

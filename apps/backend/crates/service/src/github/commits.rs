@@ -7,17 +7,20 @@
 //! 取り直しは 1 回につき 1 ページだけ行う。1 回で全部読もうとすると、極端に大きな push で
 //! ページ上限に当たり続け、ジョブを何度再試行しても同じ場所で失敗して進まない。
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use chrono::{DateTime, Utc};
-use reqwest::{Client, Method};
+use reqwest::{Client, Method, StatusCode, header::HeaderMap};
 use sea_orm::{DatabaseConnection, prelude::Uuid};
 use serde::Deserialize;
 
 use common::settings::GithubAppSettings;
 
-use super::client::api_base;
+use super::client::{api_base, installation_token_for_host_call, is_rate_limited, retry_after};
 use super::sync::installation_token;
 use crate::forge::events::{ForgeCommit, ForgeRepo};
 use crate::forge::pull_request_commits::PullRequestCommitsPage;
+use crate::forge::pull_requests::HostUnavailable;
 
 const USER_AGENT: &str = "task-backend";
 const API_VERSION: &str = "2022-11-28";
@@ -104,19 +107,63 @@ pub(super) fn request(
         .header("User-Agent", USER_AGENT)
 }
 
+/// 失敗の表示の文言（`{context} failed: {status}: ...`）は、`user_installations` が状態コードを読む。
 pub(super) async fn get_json<T: serde::de::DeserializeOwned>(
     http: &Client,
     token: &str,
     url: &str,
     context: &str,
 ) -> Result<T, anyhow::Error> {
-    let res = request(http, Method::GET, url, token).send().await?;
+    let unreachable = |e: reqwest::Error| HostUnavailable {
+        reason: e.to_string(),
+        retry_after: None,
+    };
+    let res = request(http, Method::GET, url, token)
+        .send()
+        .await
+        .map_err(unreachable)?;
     let status = res.status();
     if !status.is_success() {
-        let body = res.text().await.unwrap_or_default();
-        return Err(anyhow::anyhow!("{context} failed: {status}: {body}"));
+        let headers = res.headers().clone();
+        let body = res.text().await;
+        let now_unix = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        return Err(status_failure(
+            context,
+            status,
+            &headers,
+            body.as_deref().ok(),
+            now_unix,
+        ));
     }
-    Ok(res.json().await?)
+    // 途中で切れた本文（通信の失敗）と、型に合わない本文（直らない失敗）を分けるために先に読み切る
+    let body = res.bytes().await.map_err(unreachable)?;
+    Ok(serde_json::from_slice(&body)?)
+}
+
+/// 成功でない応答のエラー。`429`・`5xx`・レート制限の `403` は [`HostUnavailable`] にする。
+///
+/// `body` は読めなかったら `None`。本文を読めなかった `403` は、レート制限かもしれないので
+/// 直らない失敗と決めない。
+fn status_failure(
+    context: &str,
+    status: StatusCode,
+    headers: &HeaderMap,
+    body: Option<&str>,
+    now_unix: u64,
+) -> anyhow::Error {
+    let reason = format!("{context} failed: {status}: {}", body.unwrap_or_default());
+    let temporary = match status.as_u16() {
+        403 => body.is_none_or(|body| is_rate_limited(headers, body)),
+        code => code == 429 || code >= 500,
+    };
+    if !temporary {
+        return anyhow::anyhow!(reason);
+    }
+    HostUnavailable {
+        reason,
+        retry_after: retry_after(status, headers, now_unix),
+    }
+    .into()
 }
 
 /// `before...after` の差分を 1 ページ取る。
@@ -206,6 +253,7 @@ const PULL_REQUEST_COMMITS_MAX: u32 = 250;
 ///
 /// 終端は返った件数が `per_page` 未満のとき。上限（250 件）に達していたら、
 /// 最後まで読めても集合を確定できないので `host_limit_reached` を立てる。
+/// 一時の失敗は [`HostUnavailable`]。
 pub async fn fetch_pull_request_commits_page(
     db: &DatabaseConnection,
     http: &Client,
@@ -218,7 +266,8 @@ pub async fn fetch_pull_request_commits_page(
     let integration = crate::forge::integration::find_github_for_project(db, project_id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("project {project_id} has no github integration"))?;
-    let token = installation_token(http, settings, integration.installation_id).await?;
+    let token =
+        installation_token_for_host_call(http, settings, integration.installation_id).await?;
     let url = format!(
         "{}/repos/{}/{}/pulls/{number}/commits?per_page={PER_PAGE}&page={page}",
         api_base(),
@@ -234,4 +283,62 @@ pub async fn fetch_pull_request_commits_page(
         next_page: (fetched == PER_PAGE && read < PULL_REQUEST_COMMITS_MAX).then_some(page + 1),
         host_limit_reached: read >= PULL_REQUEST_COMMITS_MAX,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: u64 = 1_800_000_000;
+
+    #[test]
+    fn status_failures_mark_only_the_temporary_ones() {
+        let reset = (NOW + 120).to_string();
+        let secondary = r#"{"message":"You have exceeded a secondary rate limit."}"#;
+        for (status, headers, body, expected) in [
+            (500, vec![], Some("oops"), Some(None)),
+            (429, vec![("retry-after", "600")], Some(""), Some(Some(600))),
+            (403, vec![("retry-after", "60")], Some(""), Some(Some(60))),
+            (
+                403,
+                vec![
+                    ("x-ratelimit-remaining", "0"),
+                    ("x-ratelimit-reset", reset.as_str()),
+                ],
+                Some(""),
+                Some(Some(120)),
+            ),
+            (403, vec![], Some(secondary), Some(None)),
+            (403, vec![], None, Some(None)),
+            (403, vec![], Some("forbidden"), None),
+            (401, vec![], Some(""), None),
+            (404, vec![], Some("missing"), None),
+        ] {
+            let map = headers
+                .iter()
+                .map(|(name, value)| {
+                    (
+                        reqwest::header::HeaderName::from_static(name),
+                        value.parse().unwrap(),
+                    )
+                })
+                .collect();
+            let status = StatusCode::from_u16(status).unwrap();
+            let error = status_failure("list commits", status, &map, body, NOW);
+            assert_eq!(
+                error
+                    .downcast_ref::<HostUnavailable>()
+                    .map(|host| host.retry_after.map(|wait| wait.as_secs())),
+                expected,
+                "{status} {headers:?} {body:?}"
+            );
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "list commits failed: {status}: {}",
+                    body.unwrap_or_default()
+                )
+            );
+        }
+    }
 }

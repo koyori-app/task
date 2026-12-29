@@ -64,6 +64,15 @@ impl From<tenant_invitations::Model> for TenantInvitationResponse {
     }
 }
 
+#[derive(Debug, Serialize, ToSchema)]
+pub struct TenantInvitationListResponse {
+    pub invitations: Vec<TenantInvitationResponse>,
+    /// カーソルの位置にかかわらず、テナントの招待の総数（期限切れを含む）。
+    pub total: u64,
+    #[schema(required, nullable)]
+    pub next_cursor: Option<String>,
+}
+
 /// 招待メールのリンクに載ったトークン。URL に残さないよう本文で受ける。
 #[derive(Validate, Debug, Deserialize, ToSchema)]
 pub struct InvitationTokenRequest {

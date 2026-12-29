@@ -423,6 +423,7 @@ async fn anonymous_missing_and_personal_projects_are_not_found() {
         is_public: Set(true),
         public_attachments: Set(true),
         public_reviews: Set(true),
+        auto_progress_on_done: Set(false),
     }
     .insert(&app.state.db)
     .await
