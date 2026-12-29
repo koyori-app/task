@@ -363,6 +363,7 @@ async fn every_enum_column_has_a_check_matching_its_values() {
             values_of::<task_attachments::AttachmentSource>(),
         ),
         ("tasks", "priority", values_of::<tasks::TaskPriority>()),
+        ("tasks", "created_via", values_of::<tasks::TaskCreatedVia>()),
         (
             "tenant_invitations",
             "role",

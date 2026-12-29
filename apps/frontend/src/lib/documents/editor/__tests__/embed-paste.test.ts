@@ -31,9 +31,9 @@ function setup(markdown: string, caret: number) {
         editor.state.doc.slice(0, 0),
       ),
     );
-  const key = (k: string) =>
+  const key = (k: string, init: KeyboardEventInit = {}) =>
     editor.view.someProp('handleKeyDown', (f) =>
-      f(editor.view, new KeyboardEvent('keydown', { key: k })),
+      f(editor.view, new KeyboardEvent('keydown', { key: k, ...init })),
     );
   const menu = () => embedPasteKey.getState(editor.state);
   return { editor, onChange, paste, key, menu };
@@ -62,6 +62,21 @@ describe('EmbedPaste', () => {
     key('Enter');
     expect(menu()).toBeNull();
     expect(docToMarkdown(editor.getJSON())).toBe(`[${URL}](${URL})\n`);
+  });
+
+  it('Shift だけでは閉じず、Shift と一緒に押したキーで閉じてそのまま渡す', () => {
+    const { editor, paste, key, menu } = setup('\n', 1);
+    for (const next of ['Tab', 'Enter', 'ArrowDown']) {
+      paste(URL);
+      const before = editor.getJSON();
+      expect(key('Shift', { shiftKey: true })).toBeFalsy();
+      expect(menu()).not.toBeNull();
+      const plugin = embedPasteKey.get(editor.state)!;
+      const event = new KeyboardEvent('keydown', { key: next, shiftKey: true });
+      expect(plugin.props.handleKeyDown!.call(plugin, editor.view, event)).toBe(false);
+      expect(menu()).toBeNull();
+      expect(editor.getJSON()).toEqual(before);
+    }
   });
 
   it('Esc はリンクのまま閉じ、他のキーは閉じてそのまま入力に渡す', () => {

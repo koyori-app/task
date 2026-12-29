@@ -5,10 +5,10 @@
 use crate::db_handle::DbConn;
 use chrono::Utc;
 use sea_orm::prelude::Uuid;
-use sea_orm::sea_query::{Expr, LockType};
+use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    EntityTrait, QueryFilter, QuerySelect, TransactionTrait,
+    EntityTrait, QueryFilter, TransactionTrait,
 };
 
 use common::cache::redis::RedisConnection;
@@ -28,23 +28,11 @@ use crate::totp::{
     matched_totp_step, normalize_recovery_code, otpauth_uri, qr_code_png_data_uri,
     recovery_code_matches, replace_unverified_totp_secret,
 };
+use crate::user_guard::{lock_user_2fa, lock_user_ref};
 
 async fn load_user<C: ConnectionTrait>(db: &C, user_id: Uuid) -> Result<users::Model, AuthError> {
     users::Entity::find_by_id(user_id)
         .one(db)
-        .await?
-        .ok_or(AuthError::Unauthorized)
-}
-
-/// 2FA の状態を書くトランザクションは users の行を最初に掴む。`disable_totp` と管理者の強制リセットと順序を揃える。
-/// FOR UPDATE にしない（recovery_codes の INSERT の外部キーの検査を待たせないため）。
-async fn lock_user(
-    txn: &sea_orm::DatabaseTransaction,
-    user_id: Uuid,
-) -> Result<users::Model, AuthError> {
-    users::Entity::find_by_id(user_id)
-        .lock(LockType::NoKeyUpdate)
-        .one(txn)
         .await?
         .ok_or(AuthError::Unauthorized)
 }
@@ -155,13 +143,20 @@ pub async fn verify_totp_or_recovery(
 }
 
 /// TOTP の秘密を作って保存し、登録用の URI と QR コードを返す。
-pub async fn start_totp_setup<C: DbConn>(
-    db: &C,
+pub async fn start_totp_setup(
+    db: &impl DbConn<Conn = DatabaseConnection>,
     settings: &Settings,
     user_id: Uuid,
 ) -> Result<TotpSetupResponse, AuthError> {
     let db = db.conn();
-    let user_model = load_user(db, user_id).await?;
+    let txn = db.begin().await?;
+    // 認証の後に停止・強制削除された利用者に、認証情報を足さない
+    let user_model = lock_user_ref(&txn, user_id)
+        .await?
+        .ok_or(AuthError::Unauthorized)?;
+    if user_model.is_suspended {
+        return Err(AuthError::Suspended);
+    }
     if user_model.totp_enabled {
         return Err(AuthError::TwoFactorAlreadyEnabled);
     }
@@ -170,9 +165,10 @@ pub async fn start_totp_setup<C: DbConn>(
     let secret_enc = encrypt_totp_secret(&secret_plain, &settings.totp_encryption_key)?;
 
     // 先の確認の後に verify-setup が検証済みにしていれば、その行を消さずに断る
-    if !replace_unverified_totp_secret(db, user_id, &secret_enc).await? {
+    if !replace_unverified_totp_secret(&txn, user_id, &secret_enc).await? {
         return Err(AuthError::TwoFactorAlreadyEnabled);
     }
+    txn.commit().await?;
 
     let uri = otpauth_uri(&secret_plain, &settings.totp_issuer, &user_model.email)?;
     let qr = qr_code_png_data_uri(&uri)?;
@@ -220,7 +216,13 @@ pub async fn complete_totp_setup(
 
     let codes = generate_recovery_codes();
     let txn = db.begin().await?;
-    lock_user(&txn, user_id).await?;
+    // 2FA の状態を書く経路と管理者の強制リセットを users の行で直列にし、停止中なら有効にしない
+    let user = lock_user_2fa(&txn, user_id)
+        .await?
+        .ok_or(AuthError::Unauthorized)?;
+    if user.is_suspended {
+        return Err(AuthError::Suspended);
+    }
 
     // 検証の間に setup が秘密を入れ替えたか、同時の verify-setup が先に通っていれば有効にしない
     if !mark_totp_verified(&txn, user_id, &cred.secret_enc, step).await? {
@@ -235,7 +237,7 @@ pub async fn complete_totp_setup(
 
     insert_recovery_code_hashes(&txn, user_id, &codes, &settings.recovery_code_secret).await?;
 
-    let mut user_active: users::ActiveModel = user_model.into();
+    let mut user_active: users::ActiveModel = user.into();
     user_active.totp_enabled = Set(true);
     user_active.update(&txn).await?;
 
@@ -267,6 +269,10 @@ pub async fn disable_totp(
     verify_totp_or_recovery(db, redis, settings, user_id, code, recovery_code).await?;
 
     let txn = db.begin().await?;
+    // 2FA の状態を書く他の経路（作り直し・管理者の強制リセット）と users の行で直列にする
+    let user = lock_user_2fa(&txn, user_id)
+        .await?
+        .ok_or(AuthError::Unauthorized)?;
     let mut user_active: users::ActiveModel = user.into();
     user_active.totp_enabled = Set(false);
     user_active.update(&txn).await?;
@@ -298,8 +304,15 @@ pub async fn regenerate_recovery_codes(
 
     let codes = generate_recovery_codes();
     let txn = db.begin().await?;
+    // lock_user_ref（FOR KEY SHARE）では管理者の強制リセットの後ろに並ばないので、lock_user_2fa で取る
+    let user = lock_user_2fa(&txn, user_id)
+        .await?
+        .ok_or(AuthError::Unauthorized)?;
+    if user.is_suspended {
+        return Err(AuthError::Suspended);
+    }
     // コードの検証の後に 2FA が外されていれば、外れた 2FA にコードを残さない
-    if !lock_user(&txn, user_id).await?.totp_enabled {
+    if !user.totp_enabled {
         return Err(AuthError::TwoFactorNotEnabled);
     }
     recovery_codes::Entity::delete_many()

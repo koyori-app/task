@@ -148,6 +148,10 @@ pub fn condition(resolved: &ResolvedTaskQuery, timezone: &str, public: bool) -> 
                      AND o.project_id = tasks.project_id AND o.deleted_at IS NULL \
                      AND o.is_archived = false AND os.category <> 'done'{visible_blocker})"
                 ))),
+                // NULL（経路の記録なし）は false に寄せる。否定（-is:automated）では記録の無いタスクが残る。
+                FilterValue::Automated => {
+                    Condition::all().add(Expr::cust("COALESCE(tasks.created_via <> 'user', false)"))
+                }
                 FilterValue::Names(_) => unreachable!("names are resolved first"),
             },
         };

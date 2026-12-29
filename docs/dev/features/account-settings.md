@@ -2,14 +2,14 @@
 title: アカウント設定
 description: ログイン中の利用者が自分のプロフィール・アクセストークン・認証方法を管理する画面と API、他の利用者のプロフィール
 status: implemented
-updated: 2026-12-10
+updated: 2026-12-24
 sidebar:
   order: 3
 ---
 
 ## 概要
 
-ログイン中の利用者は、自分のプロフィール、パーソナルアクセストークン、認証方法、承認した Koyori Desktop の端末を管理できる。同じテナントに関わる人のプロフィールも見られる。編集対象は `users` の列のうち本人が持ち主である 3 つに限り、メールアドレス・管理者フラグ・凍結フラグ・2FA の有効状態はこの API では変更できない。`users` の内容を変更する API には、ほかに管理者専用の `PATCH /v1/admin/users/{id}` がある。アバターの保存は[ドライブのストレージバックエンド](/dev/features/drive#ストレージバックエンド)に依存する。
+ログイン中の利用者は、自分のプロフィール、パーソナルアクセストークン、認証方法、承認した Koyori Desktop の端末を管理できる。同じテナントに関わる人のプロフィールも見られる。編集対象は `users` の列のうち本人が持ち主であるもの（プロフィールの 3 列、開発者モード、自動の承認・変更要求の 2 列）に限り、メールアドレス・管理者フラグ・凍結フラグ・2FA の有効状態はこの API では変更できない。`users` の内容を変更する API には、ほかに管理者専用の `PATCH /v1/admin/users/{id}` がある。アバターの保存は[ドライブのストレージバックエンド](/dev/features/drive#ストレージバックエンド)に依存する。
 
 ## 振る舞い
 
@@ -31,7 +31,7 @@ sidebar:
 
 ### 省略と消去
 
-送らなかったフィールドは変更しない。フィールドが 1 つも無い `{}` を送った場合も `200 OK` を返し、値は変わらない。指定の有無ではなく現在値との差を見るので、同じ値を送っても `UPDATE` と監査ログは発行しない。差はトランザクションの中で利用者の行を `FOR UPDATE` で読み直して見る。アバターのアップロードと同時に来ても 2 つの要求は直列になり、後の要求は先の要求が書いた値との差を書く。
+送らなかったフィールドは変更しない。フィールドが 1 つも無い `{}` を送った場合も `200 OK` を返し、値は変わらない。指定の有無ではなく現在値との差を見るので、同じ値を送っても `UPDATE` と監査ログは発行しない。差はトランザクションの中で利用者の行を `FOR UPDATE` で読み直して見る。アバターのアップロードと同時に来ても 2 つの要求は直列になり、後の要求は先の要求が書いた値との差を書く。読み直した利用者が停止中（強制削除を含む）なら `403` にし、何も書かない。
 
 `avatar_url` を消すときは `{ "clear_avatar_url": true }` を送る。空文字（`""`）では消せず、入力チェックで弾かれる。`bio` の消去は `{"bio": ""}` で行う。`bio` は空文字がそのまま有効な値で、新規登録時も空文字が入り、`NULL` と `""` をアプリ側で区別していない。
 
@@ -52,7 +52,9 @@ sidebar:
 - 形式はクライアントの content-type を信用せず、先頭バイトで判定する（`service::avatar::detect_image_format`）。それ以外・空は `400`（`unsupported-avatar-format`）、`file` が無ければ `400` を返す
 - ドライブと同じストレージバックエンドに `avatar-{uuid v4}.{拡張子}` のキーで置く。`drive_files` の行は作らず、リサイズ・寸法の検査・EXIF の除去はしない
 - トランザクションの最初に利用者の行を `FOR UPDATE` で読み直し（`service::avatar::lock_user`）、`avatar_url = {APP_BASE_URL}/v1/avatars/{key}`、`avatar_storage_key = key` にし、監査ログ `user.profile.update`（`changed_fields: ["avatar_url"]`、`PATCH /v1/auth/me` と同じ形）を残す
-- DB の更新に失敗したら、置いた画像を消してからエラーを返す
+- 画像の保存に失敗したら、途中まで書かれた画像を消してからエラーを返す
+- トランザクションの中で失敗したら、置いた画像を消してからエラーを返す。読み直した利用者が停止中（強制削除を含む）なら `403` にし、同じく置いた画像を消す
+- コミットの結果が分からない失敗では、新しい画像も古い画像も消さずにエラーを返す
 - 応答は `200 OK` / `UserResponse` である
 
 `avatar_url` の生成に使う `APP_BASE_URL` は OAuth のコールバック URL と同じ設定値で、ブラウザから届くバックエンドの公開 URL にする。
@@ -85,13 +87,13 @@ sidebar:
 | `PATCH /v1/auth/me` で `clear_avatar_url: true`、または `avatar_url` を別の URL に変更 | 直前の `avatar_storage_key`。列は `NULL` に戻す |
 | 管理者による利用者の削除（`DELETE /v1/admin/users/{id}`） | 対象の利用者の `avatar_storage_key` |
 
-アバター以外の項目だけを変える `PATCH` では消さない。
+アバター以外の項目だけを変える `PATCH` では消さない。管理者による利用者の削除だけは、消すのに失敗したら `500` を返し、キーを削除待ちの表（`retired_storage_keys`）に残す（[利用者の強制削除](/dev/features/admin)）。削除した利用者の画像が公開されたまま残らないよう、やり直しで消し直せるようにするため。
 
 ### アクセストークン
 
 PAT 自体の認可設計の定義元は[個人アクセストークンの認可](/dev/design/personal-access-tokens-authz)である。`GET /v1/personal_tokens` は自分（`user_id`）のトークンのうち `revoked = false` で、結び付いたテナントが 1 件以上あるものを、名前の昇順（同名は `id` 順）で `PersonalTokenResponse` の配列として返す。テナントが尽きたトークン（結び付け先のテナントがすべて削除されたもの）は、認証にも通らないので出さない。`GET /v1/personal_tokens/{id}` も同じ条件で、尽きたトークンは 404 を返す。平文トークン・ハッシュは含まず、1 件も持たない場合は空配列を返す。
 
-`POST /v1/personal_tokens` の `tenant_ids` は、重複を含めて 20 件までである。件数の検査は重複をまとめる前に行うので、同じ id を並べて 21 件にすると、まとめれば 20 件以下でも 400 になる。
+`POST /v1/personal_tokens` の `tenant_ids` は、重複を含めて 20 件までである。件数の検査は重複をまとめる前に行うので、同じ id を並べて 21 件にすると、まとめれば 20 件以下でも 400 になる。`project_ids` を渡すときは、同じく重複を含めて 1〜100 件で、外れると 400 になる。
 
 平文トークンは発行直後の応答でしか取得できない。`DELETE /v1/personal_tokens/{id}` は行を消さず `revoked` フラグを立て、冪等である。取り消したトークンは一覧に出なくなる。
 
@@ -140,6 +142,15 @@ Device Token の規則の定義元は [Bearer 認証・認可の「Desktop 認�
 - 無効なとき、またはまだ `GET /v1/auth/me` が返っていないときは、利用者とプロジェクトの右クリックに触れず、ブラウザの標準のメニューを出す
 - 値はアカウント（`users.developer_mode`）に保存し、端末をまたいで引き継ぐ。既定は無効である
 
+### レビューの自動化
+
+本人名義の自動の承認・変更要求を、本人のアカウント設定でそれぞれ ON / OFF できる（TASK-685）。対象は GitHub・Forgejo の全プロジェクトで共通である。GitLab の Bot の動作には効かない。
+
+- 保存先は `users.review_auto_approve` と `users.review_auto_request_changes` で、既定はどちらも有効である。連携を解除しても端末を変えても消えない。利用者を消しても行は墓標として残り、この 2 列の値もそのまま残るが、削除した利用者（墓標）と凍結した利用者は `is_suspended` で判定から外すので本人名義の投稿には使われない。トークンを引いてから PR のロックを待つ間に削除された場合も、ロックの後の読み直しで外れる。読み直しの後、外部へ送るまでの間に凍結や削除をされた場合は、本人名義で投稿することがある
+- 設定を変えてもジョブは作らず、投稿済みの決定も書き換えない。OFF にしても、他人の投稿・指摘の集計・再レビュー待ち・要約コメント・通知は変わらない
+- 承認の OFF は再承認も止める。変更要求の OFF は新規の変更要求と承認の取り消しの両方を止め、既存の承認は残る。残った変更要求は本人がホストで手動で解消する
+- 判定は要約ジョブが投稿のたびに利用者の行から読み、PR ごとのロックを取った後に読み直す。ロックを待つ間に変わった設定は次の判定から効く。外部への送信中の取り消しは保証しない。設定を読めないときは投稿しない（ジョブを再試行する）
+
 ## データ
 
 このページで扱う `users` の列は次のとおりである。
@@ -151,8 +162,10 @@ Device Token の規則の定義元は [Bearer 認証・認可の「Desktop 認�
 | `avatar_url` | アバターの URL |
 | `avatar_storage_key` | アップロードした画像のキー。URL を指定しているときは `NULL`。キーがあるとき `avatar_url` はその配信 URL（`/v1/avatars/{key}` で終わる）であり、CHECK（`users_avatar_storage_key_url_check`）が縛る |
 | `developer_mode` | 開発者モード（`boolean`、既定 `false`） |
+| `review_auto_approve` | 本人名義で自動承認するか（`boolean`、既定 `true`） |
+| `review_auto_request_changes` | 本人名義で自動で変更を要求し、承認を取り消すか（`boolean`、既定 `true`） |
 
-`username` / `bio` / `avatar_url` / `avatar_storage_key` / `developer_mode`、部署・役職・チームの列、Device Token の定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある。
+`username` / `bio` / `avatar_url` / `avatar_storage_key` / `developer_mode`、部署・役職・チームの列、Device Token の定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある。`review_auto_approve` と `review_auto_request_changes` は [m20261225045000_user_review_automation.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261225045000_user_review_automation.rs) で足した。
 
 ## API
 
@@ -180,8 +193,10 @@ Device Token の規則の定義元は [Bearer 認証・認可の「Desktop 認�
 | `avatar_url` | `string?` | 2048 文字以内、`https://` で始まる | 変更しない |
 | `clear_avatar_url` | `bool` | | `false` |
 | `developer_mode` | `bool?` | | 変更しない |
+| `review_auto_approve` | `bool?` | | 変更しない |
+| `review_auto_request_changes` | `bool?` | | 変更しない |
 
-`GET /v1/auth/me`（`UserResponse`）は `has_password: bool` と `developer_mode: bool` を返す。ハッシュそのものは返さない。`developer_mode` は他の利用者のプロフィール（`UserProfileResponse`）には出さない。
+`GET /v1/auth/me`（`UserResponse`）は `has_password: bool`、`developer_mode: bool`、`review_auto_approve: bool`、`review_auto_request_changes: bool` を返す。ハッシュそのものは返さない。`developer_mode` とレビューの 2 値は他の利用者のプロフィール（`UserProfileResponse`）には出さない。レビューの 2 値を返さない旧い応答は、どちらも有効として読む。`null` は省略と同じく変更しない。
 
 ## 認可
 
@@ -234,11 +249,12 @@ Device Token の規則の定義元は [Bearer 認証・認可の「Desktop 認�
 
 環境設定（`/settings/preferences`）と実験的機能の値はブラウザの localStorage に保存する。アカウントには保存しないので、ほかの端末や別のブラウザには引き継がれない。環境設定の項目は「実験的機能を表示する」「絵文字の字」「タスク一覧でサブタスクを最初から展開する」「タスク一覧にブロック関係の印を出す」「タスク作成時に自分を担当者にする」「ガントに稲妻線を出す」「ガントに依存の矢印を出す」「タスクの作成で、日付を選んだら次の行へ進む」の 8 つで、定義は `apps/frontend/src/lib/preferences.ts` の `PREFERENCE_TABLE` に置く。
 
-環境設定のページの下には、localStorage の一覧とは別に「開発者向け」の欄を置き、開発者モードの切り替えを出す（`DeveloperModeSection.vue`）。この値はアカウントに保存し、ほかの端末にも引き継ぐことを欄の説明に書く。
+環境設定のページの下には、localStorage の一覧とは別にアカウントに保存する欄を置く。端末設定の一覧の下、開発者向けの前に「レビュー」の欄（`ReviewSettingsSection.vue`）があり、「変更を自動で要求する」「自動で承認する」の切り替えを並べる。GitHub・Forgejo の全プロジェクトで本人名義の投稿に効くことと、連携する前でも保存できることを欄の説明に書く。その下に「開発者向け」の欄（`DeveloperModeSection.vue`）があり、開発者モードの切り替えを出す。どちらもアカウントに保存し、ほかの端末にも引き継ぐ。
 
-- 表示は `GET /v1/auth/me` の `developer_mode` に従う。取得前は操作できない
-- 切り替えると `PATCH /v1/auth/me` に `developer_mode` だけを送り、成功したら応答の `UserResponse` で `/v1/auth/me` のクエリと認証ストアを更新してから表示を変える。送信中は操作できない
-- 失敗したら表示は元のままで、「保存できませんでした。時間をおいて再度お試しください。」を出す
+- 表示は `GET /v1/auth/me` の値に従う。取得前は操作できない。レビューの欄は 2 値が boolean で返るまで操作できず、旧いサーバーで設定できたように見せない
+- 切り替えると `PATCH /v1/auth/me` に切り替えたキー 1 個だけを送り、成功したら応答の `UserResponse` で `/v1/auth/me` のクエリと認証ストアを更新してから表示を変える。保存前から飛んでいた取得の応答は、保存結果を上書きしない。同じ画面の `PATCH /v1/auth/me` が飛んでいる間は、どちらの欄も操作できない
+- 失敗したら表示は元のままで、「保存できませんでした。時間をおいて再度お試しください。」を操作した欄に出す。結果は `/v1/auth/me` の再取得で確かめる
+- 保存処理は `useProfileToggle.ts` に共通化し、両方の欄が使う
 
 テーマ（`/settings/theme`）は、画面の配色（ライト／ダーク）を `ThemeSwitch` で切り替える。選んだ値は localStorage の `koyori-theme` に残し、アカウントには保存しない。まだ選んでいなければ OS の配色に合わせる。head の `themeScript`（`apps/frontend/src/pages/+Head.vue`）が、描画の前に `html` の `data-theme` を `light` か `dark` に決める。
 
@@ -322,11 +338,12 @@ Device Token の規則の定義元は [Bearer 認証・認可の「Desktop 認�
 
 OAuth 連携は次のとおりである。
 
-- 連携済みは `GET /v1/auth/oauth/connections` で取り、プロバイダー名、`provider_email`、接続日時、self-hosted の `instance_url` を出す
+- 連携済みは `GET /v1/auth/oauth/connections` で取り、プロバイダー名、`provider_email`、接続日時、self-hosted の `instance_url` を出す。プロバイダー名は、一覧に在る instance なら運用者が設定した表示名にする
 - 解除は確認を挟んで `DELETE /v1/auth/oauth/connections/{provider}` を送る。self-hosted は `instance_url` をクエリに添える
-- 追加できる連携は `GET /v1/auth/oauth/providers` のうち未連携のものである。連携済みかどうかは開始用 slug ではなく `connection_provider`（連携一覧が返す識別子）で突き合わせる
-- `requires_instance_url` のプロバイダー（GitLab セルフホスト）は、インスタンスが違えば別の連携として足せるので、1 件連携済みでも候補に残す。連携済みと同じインスタンス URL を入れた場合は開始しない。backend も同じインスタンスの別アカウントの接続を `409` で弾き、同じアカウントの接続し直しはトークンの更新になる
+- 追加できる連携は `GET /v1/auth/oauth/providers` のうち未連携のものである。連携済みかどうかは開始用 slug ではなく `connection_provider`（連携一覧が返す識別子）で突き合わせる。連携一覧を取得できるまでは、取得に失敗したときも含めて候補を出さない
+- self-hosted と Forgejo は、運用者が許した instance ごとに入口がある。連携済みかどうかは `instance_url` まで比べ、未連携の instance だけを表示名で候補に出す。URL は入力させない。backend も同じインスタンスの別アカウントの接続を `409` で弾き、同じアカウントの接続し直しはトークンの更新になる
 - 「連携する」で既存の OAuth 開始 URL へフルページ遷移する。`redirect_after` にはこの画面のパスだけを渡す。プロバイダー側のエラーは backend が `?oauth_error=` を付けて同じ画面に戻す
+- 連携の開始は、ボタンと再認証の後の再開で同じ処理を通す。移る直前に連携一覧をもう一度見て、連携済みか、取得に失敗していれば始めずに知らせる
 - 開始 URL の組み立てとプロバイダー表示名は、サインイン画面の `OAuthButtons` と共通の `lib/oauth-providers.ts` に置く
 
 「連携しました」「パスワードを変更しました」は、URL のクエリではなく `lib/one-time-notice.ts` のマーカー（sessionStorage）を根拠に出す。マーカーは操作を始める側が置き、戻ってきた画面が 1 回だけ消費する。連携についてはさらに、`GET /v1/auth/oauth/connections` にその接続が実際に入っていることまで確かめてから出す。マーカーにはプロバイダー名だけでなく `connection_provider` とインスタンス URL も入れて、開始したその接続が入ったことを確かめる。
@@ -423,3 +440,6 @@ backend は「その連携がログイン用の最後の 1 件 かつ パスワ�
 | 2026-11-28 | 全幅のヘッダーを廃止し、歯車と利用者メニューをサイドバー下端のユーザーパネルへ移す。押しても何も起きなかった「通知」は出さない（TASK-601） | テナントの切り替えを左端のレールに移すと、ヘッダーに残るのはアカウントの導線だけになる。通知の設定ページはまだ無い |
 | 2026-11-30 | タスク一覧の行のブロック関係のチップを出すかは環境設定（localStorage）に置き、既定は有効にする（TASK-610）。切り替えるのはチップとカードだけで、一覧の既定の `-is:blocked` と隠した件数の表示は変えない | 行の情報量の好みなので端末ごとでよい。既定の絞り込みまで切り替えると、同じ URL を開いた人どうしで一覧の中身が変わる |
 | 2026-12-06 | 開発者モードは `users.developer_mode` に持ち、`PATCH /v1/auth/me` で変える。テナントの「表示 ID をコピー」は残し、UUID のコピーを足す（TASK-639） | 端末をまたいで引き継ぐため、localStorage の環境設定には置かない。本人だけが変える値の入口は `PATCH /v1/auth/me` が既にあり、認証と省略の規則をそのまま使える。スラッグは URL に出ているが、UUID は画面から取れない |
+| 2026-12-23 | 自動の承認・変更要求は本人のアカウント設定（`users.review_auto_approve` / `users.review_auto_request_changes`）に持ち、GitHub・Forgejo の全プロジェクトに共通で効かせる。自動の変更要求を OFF にしたら既存の承認の取り消しも止める（TASK-685） | 投稿は本人の名義で、同じ PR に複数プロジェクトが連携するため、プロジェクトごとの設定では同じ人の投稿の可否が場所で変わる。取り消しも同じ `REQUEST_CHANGES` の投稿であり、OFF の本人名義で送らない。承認を OFF にしても既存の承認が残りうることは画面に示す |
+| 2026-12-24 | アバターのコミットの結果が分からないときは、新旧どちらの画像も消さない（TASK-845） | コミットが通っていた場合に新しい画像を消すと、`avatar_url` が無い画像を指す。孤児の画像が残る方がよく、テナントとプロジェクトのアイコンも同じ扱いにしている |
+| 2026-12-27 | 連携の追加から instance の URL の入力欄を外し、許可の一覧の instance を表示名で候補に出す（TASK-926） | 受け付ける instance は運用者が決めているので、利用者が URL を打っても一覧に無いものは始められない |

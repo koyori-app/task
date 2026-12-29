@@ -44,6 +44,7 @@ const sampleProject: ProjectResponse = {
   key: 'ALPHA',
   is_personal: false,
   inherit_tenant_members: true,
+  auto_progress_on_done: false,
   icon_emoji: '🎨',
   icon_url: null,
   personal_owner_id: null,
@@ -341,7 +342,7 @@ describe('ProjectSettingsView', () => {
 
     expect(updateMutateAsync).toHaveBeenCalledWith({
       params: { path: { tenant_id: TENANT_UUID, id: sampleProject.id } },
-      body: { name: 'Renamed', description: 'Shared project' },
+      body: { name: 'Renamed' },
     });
     expect(document.body.textContent).toContain('変更を保存しました');
   });
@@ -376,12 +377,46 @@ describe('ProjectSettingsView', () => {
     expect(description?.value).toBe('Another project');
 
     // 保存先も表示中のプロジェクトになる（A の値を B へ書かない）
+    await input('name').setValue('Renamed');
     await formEl().trigger('submit');
     await flushPromises();
     expect(updateMutateAsync).toHaveBeenCalledWith({
       params: { path: { tenant_id: TENANT_UUID, id: other.id } },
-      body: { name: 'Team Beta', description: 'Another project' },
+      body: { name: 'Renamed' },
     });
+  });
+
+  it.each([
+    { id: 'name', max: 255, message: '名前は 255 文字以内で入力してください' },
+    { id: 'description', max: 10_000, message: '説明は 10,000 文字以内で入力してください' },
+  ])('$id は $max 文字まで送信できる', async ({ id, max, message }) => {
+    mountView();
+    await flushPromises();
+
+    await input(id).setValue('😀'.repeat(max + 1));
+    await formEl().trigger('submit');
+    await flushPromises();
+    expect(updateMutateAsync).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain(message);
+
+    // 送る値（trim 後）で数え、絵文字は 1 字を 1 文字と数える
+    await input(id).setValue(` ${'😀'.repeat(max)} `);
+    await formEl().trigger('submit');
+    await flushPromises();
+    expect(updateMutateAsync.mock.calls[0]![0].body).toEqual({ [id]: '😀'.repeat(max) });
+  });
+
+  it('上限を超えた既存の説明があっても、名前だけの変更を続けて保存できる', async () => {
+    mountView({ project: { ...sampleProject, description: 'あ'.repeat(10_001) } });
+    await flushPromises();
+
+    for (const name of ['Renamed', 'Team Alpha']) {
+      await input('name').setValue(name);
+      await formEl().trigger('submit');
+      await flushPromises();
+      expect(updateMutateAsync.mock.lastCall![0].body).toEqual({ name });
+    }
+    expect(updateMutateAsync).toHaveBeenCalledTimes(2);
   });
 
   it('アイコンを外して保存すると clear_icon_emoji を送る', async () => {
@@ -403,7 +438,7 @@ describe('ProjectSettingsView', () => {
 
     expect(updateMutateAsync).toHaveBeenCalledWith({
       params: { path: { tenant_id: TENANT_UUID, id: sampleProject.id } },
-      body: { name: 'Team Alpha', description: 'Shared project', clear_icon_emoji: true },
+      body: { clear_icon_emoji: true },
     });
   });
 
@@ -433,7 +468,7 @@ describe('ProjectSettingsView', () => {
 
     expect(updateMutateAsync).toHaveBeenCalledWith({
       params: { path: { tenant_id: TENANT_UUID, id: sampleProject.id } },
-      body: { name: 'Team Alpha', description: 'Shared project', icon_emoji: '🚀' },
+      body: { icon_emoji: '🚀' },
     });
   });
 
@@ -558,6 +593,114 @@ describe('ProjectSettingsView', () => {
     expect(document.body.textContent).not.toContain('プロジェクトを更新できませんでした');
   });
 
+  describe('完了時に進捗を100%にする', () => {
+    const on: ProjectResponse = { ...sampleProject, auto_progress_on_done: true };
+    const body = {};
+
+    function toggle() {
+      const el = document.body.querySelector<HTMLElement>('#auto-progress-on-done');
+      if (!el) throw new Error('switch not found');
+      return el;
+    }
+    const checked = () => toggle().getAttribute('aria-checked');
+    async function submit() {
+      await formEl().trigger('submit');
+      await flushPromises();
+    }
+    const sentBody = () => updateMutateAsync.mock.lastCall![0].body;
+
+    it('保存済みの値を出し、変えたときだけ PUT に載せる', async () => {
+      const wrapper = mountView();
+      await flushPromises();
+      expect(checked()).toBe('false');
+
+      // オンにして保存
+      updateMutateAsync.mockResolvedValue(on);
+      toggle().click();
+      await flushPromises();
+      await submit();
+      expect(sentBody()).toEqual({ ...body, auto_progress_on_done: true });
+      // 一覧の取り直しが届く前でも保存した値を出し、もう一度保存しても送らない
+      expect(checked()).toBe('true');
+      await submit();
+      expect(sentBody()).toEqual(body);
+
+      // 解除
+      await wrapper.setProps({ project: on });
+      expect(checked()).toBe('true');
+      updateMutateAsync.mockResolvedValue(sampleProject);
+      toggle().click();
+      await flushPromises();
+      await submit();
+      expect(sentBody()).toEqual({ ...body, auto_progress_on_done: false });
+      expect(checked()).toBe('false');
+    });
+
+    it('保存していない間に外で変わった値へ追従し、名前の保存で巻き戻さない', async () => {
+      updateMutateAsync.mockResolvedValue(sampleProject);
+      const wrapper = mountView();
+      await flushPromises();
+      await submit();
+      await wrapper.setProps({ project: on });
+      expect(checked()).toBe('true');
+      // 名前を変えて保存しても、進捗の設定は載せない（外で変わった値を巻き戻さない）
+      await input('name').setValue('Renamed');
+      await submit();
+      expect(sentBody()).toEqual({ name: 'Renamed' });
+    });
+
+    it('失敗したら入力を残し、もう一度保存できる', async () => {
+      updateMutateAsync.mockRejectedValueOnce(new Error('offline'));
+      mountView();
+      await flushPromises();
+      toggle().click();
+      await flushPromises();
+      await submit();
+      expect(document.body.textContent).toContain('プロジェクトを更新できませんでした');
+      expect(checked()).toBe('true');
+
+      updateMutateAsync.mockResolvedValue(on);
+      await submit();
+      expect(sentBody()).toEqual({ ...body, auto_progress_on_done: true });
+    });
+
+    it('プロジェクトを切り替えると入力を捨て、前の保存の遅い応答も反映しない', async () => {
+      const other: ProjectResponse = {
+        ...sampleProject,
+        id: '00000000-0000-4000-8000-000000000020',
+        name: 'Team Beta',
+      };
+      let finish!: (project: ProjectResponse) => void;
+      updateMutateAsync.mockReturnValue(new Promise((resolve) => (finish = resolve)));
+      const wrapper = mountView();
+      await flushPromises();
+      toggle().click();
+      await flushPromises();
+      await submit();
+
+      await wrapper.setProps({ project: other });
+      await flushPromises();
+      expect(checked()).toBe('false');
+      finish(on);
+      await flushPromises();
+      expect(checked()).toBe('false');
+      expect(document.body.textContent).not.toContain('変更を保存しました');
+    });
+
+    it.each([
+      [on, 'オン'],
+      [sampleProject, 'オフ'],
+    ])('管理できない人には値だけを出す', async (project, text) => {
+      mountView({ canManage: false, project });
+      await flushPromises();
+      expect(document.body.querySelector('#auto-progress-on-done')).toBeNull();
+      const term = [...document.body.querySelectorAll('dt')].find((dt) =>
+        dt.textContent?.includes('完了時に進捗を100%にする'),
+      );
+      expect(term?.nextElementSibling?.textContent).toBe(text);
+    });
+  });
+
   describe('プロジェクトを管理できない人（canManage: false）', () => {
     function navLabels() {
       const nav = document.body.querySelector('nav[aria-label="設定セクション"]')!;
@@ -580,7 +723,7 @@ describe('ProjectSettingsView', () => {
       expect(main).toContain('Shared project');
       expect(main).toContain('ALPHA');
       expect(document.body.querySelector('[role="status"]')?.textContent).toContain(
-        '名前・説明・アイコンを変更できるのは、テナントのオーナーと Admin だけです。',
+        '名前・説明・アイコン・完了時の進捗を変更できるのは、テナントのオーナーと Admin だけです。',
       );
     });
 
@@ -691,7 +834,7 @@ describe('ProjectSettingsView', () => {
 
       expect(updateMutateAsync).toHaveBeenCalledWith({
         params: { path: { tenant_id: TENANT_UUID, id: sampleProject.id } },
-        body: { name: 'Team Alpha', description: 'Shared project' },
+        body: {},
       });
       const [url, request] = upload.mock.calls[0]!;
       expect(url).toMatch(
@@ -713,7 +856,7 @@ describe('ProjectSettingsView', () => {
       await flushPromises();
       expect(updateMutateAsync).toHaveBeenCalledWith({
         params: { path: { tenant_id: TENANT_UUID, id: sampleProject.id } },
-        body: { name: 'Team Alpha', description: 'Shared project', clear_icon_url: true },
+        body: { clear_icon_url: true },
       });
       expect(upload).not.toHaveBeenCalled();
     });
@@ -732,8 +875,6 @@ describe('ProjectSettingsView', () => {
       expect(updateMutateAsync).toHaveBeenCalledWith({
         params: { path: { tenant_id: TENANT_UUID, id: sampleProject.id } },
         body: {
-          name: 'Team Alpha',
-          description: 'Shared project',
           icon_emoji: '🚀',
           clear_icon_url: true,
         },

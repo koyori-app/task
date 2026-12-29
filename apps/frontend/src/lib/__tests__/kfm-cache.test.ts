@@ -88,6 +88,9 @@ describe('buildCacheKey (fingerprint / profile / scope / tenant / config 分離)
     expect(buildCacheKey('fp1', 'github', '', 'acme', '{"a":1}', '本文')).not.toBe(base);
     expect(buildCacheKey('fp1', 'github', '', '', '{"a":2}', '本文')).not.toBe(base);
     expect(buildCacheKey('fp1', 'github', '', '', '{"a":1}', '別本文')).not.toBe(base);
+    // favicon の有無を同一視すると公開の画面へ favicon 付きの HTML を返してしまう
+    expect(buildCacheKey('fp1', 'github', '', '', '{"a":1}', '本文', '', false)).not.toBe(base);
+    expect(buildCacheKey('fp1', 'github', '', '', '{"a":1}', '本文', '', true)).toBe(base);
   });
 
   it('前置部と本文の境界が曖昧にならない (区切りを含む値でも衝突しない)', () => {

@@ -1,14 +1,18 @@
 use crate::common::{TestApp, TestUser, insert_tenant};
 use apalis::prelude::Data;
 use axum::http::StatusCode;
-use chrono::{Duration, Utc};
-use entity::{scopes::Scope, tenant_invitations, tenants, users};
+use chrono::{DateTime, Duration, Utc};
+use entity::{scopes::Scope, tenant_invitations, tenant_members::TenantRole, tenants, users};
 use job::tenant_invitation_email::{TenantInvitationEmailJob, process};
-use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter};
+use job::tenant_invitation_retention::{EXPIRED_GRACE_DAYS, purge_once};
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter, QuerySelect,
+    TransactionTrait,
+};
 use serde_json::{Value, json};
 use service::tenant_invitations::{
-    DAILY_SEND_LIMIT, HOURLY_SEND_LIMIT, release_send_slot, send_slot_key, try_acquire_send_slot,
-    try_consume_send_quota,
+    DAILY_SEND_LIMIT, HOURLY_SEND_LIMIT, TTL_DAYS, invitation_token, release_send_slot,
+    send_slot_key, try_acquire_send_slot, try_consume_send_quota,
 };
 use uuid::Uuid;
 
@@ -364,7 +368,10 @@ async fn recipient_lists_accepts_and_declines_invitations() {
     let list = app
         .get_with_session(&invitations_path(second.tenant_id))
         .await;
-    assert_eq!(list.json::<Value>().await.unwrap(), json!([]));
+    assert_eq!(
+        list.json::<Value>().await.unwrap(),
+        json!({"invitations": [], "total": 0, "next_cursor": null})
+    );
 
     let too_soon = invite(&app, second.tenant_id, &recipient.email, "Member").await;
     assert_eq!(too_soon.status(), StatusCode::TOO_MANY_REQUESTS);
@@ -633,7 +640,10 @@ async fn unregistered_invitee_registers_then_joins_with_invited_role() {
         .json()
         .await
         .expect("list json");
-    assert_eq!(listed, json!([]));
+    assert_eq!(
+        listed,
+        json!({"invitations": [], "total": 0, "next_cursor": null})
+    );
 }
 
 #[tokio::test]
@@ -831,7 +841,7 @@ async fn create_validates_and_reissues_duplicate_invitations() {
         .json()
         .await
         .expect("list json");
-    assert_eq!(listed.as_array().expect("array").len(), 1);
+    assert_eq!(listed["invitations"].as_array().expect("array").len(), 1);
 }
 
 #[tokio::test]
@@ -861,7 +871,10 @@ async fn invitations_are_admin_only_and_scoped_to_the_tenant() {
         .json()
         .await
         .expect("list json");
-    assert_eq!(empty, json!([]));
+    assert_eq!(
+        empty,
+        json!({"invitations": [], "total": 0, "next_cursor": null})
+    );
 
     let other_invitation = invite_ok(&app, other_tp.tenant_id, &unique_email(), "Member").await;
 
@@ -875,7 +888,7 @@ async fn invitations_are_admin_only_and_scoped_to_the_tenant() {
         .json()
         .await
         .expect("list json");
-    let ids: Vec<&str> = listed
+    let ids: Vec<&str> = listed["invitations"]
         .as_array()
         .expect("array")
         .iter()
@@ -1039,7 +1052,11 @@ async fn send_quota_is_counted_per_tenant_and_per_inviter() {
         .json()
         .await
         .expect("list json");
-    assert_eq!(listed, json!([]), "上限で断った招待は作らない");
+    assert_eq!(
+        listed,
+        json!({"invitations": [], "total": 0, "next_cursor": null}),
+        "上限で断った招待は作らない"
+    );
     // 上限で断ったときは宛先ごとの枠を返している（取れれば、まだ誰も持っていない）
     assert!(
         try_acquire_send_slot(&redis, tp.tenant_id, &email)
@@ -1425,4 +1442,364 @@ async fn recipient_accept_does_not_consume_a_reissued_generation() {
     let joined = app.post_json_with_session(&path, json!(null)).await;
     assert_eq!(joined.status(), StatusCode::CREATED);
     assert_eq!(joined.json::<Value>().await.unwrap()["role"], "Member");
+}
+
+/// 期限と作成日時を指定して招待の行を直に入れる。
+async fn insert_invitation(
+    app: &TestApp,
+    tenant_id: Uuid,
+    invited_by: Uuid,
+    email: &str,
+    expires_at: DateTime<Utc>,
+    created_at: DateTime<Utc>,
+) -> Uuid {
+    let id = Uuid::new_v4();
+    tenant_invitations::ActiveModel {
+        id: Set(id),
+        tenant_id: Set(tenant_id),
+        email: Set(email.to_string()),
+        role: Set(TenantRole::Member),
+        generation: Set(0),
+        invited_by: Set(invited_by),
+        expires_at: Set(expires_at.into()),
+        created_at: Set(created_at.into()),
+    }
+    .insert(&app.state.db)
+    .await
+    .expect("insert invitation");
+    id
+}
+
+async fn set_expires_at(app: &TestApp, id: Uuid, expires_at: DateTime<Utc>) {
+    tenant_invitations::ActiveModel {
+        id: Set(id),
+        expires_at: Set(expires_at.into()),
+        ..Default::default()
+    }
+    .update(&app.state.db)
+    .await
+    .expect("update expires_at");
+}
+
+async fn invitation_exists(app: &TestApp, id: Uuid) -> bool {
+    tenant_invitations::Entity::find_by_id(id)
+        .one(&app.state.db)
+        .await
+        .expect("find invitation")
+        .is_some()
+}
+
+async fn add_member(app: &TestApp, tenant_id: Uuid, user_id: Uuid) {
+    let res = app
+        .post_json_with_session(
+            &format!("/v1/tenants/{tenant_id}/members"),
+            json!({ "user_id": user_id, "role": "Member" }),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::CREATED);
+}
+
+async fn resend_ok(app: &TestApp, tenant_id: Uuid, id: Uuid) {
+    let res = app
+        .post_json_with_session(
+            &format!("{}/{id}/resend", invitations_path(tenant_id)),
+            json!({}),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+}
+
+/// 期限切れから 30 日を過ぎた招待だけを消す。猶予の内側と期限内の招待は残る。
+#[tokio::test]
+async fn retention_purges_long_expired_invitations() {
+    let mut app = TestApp::new().await;
+    let owner = app.insert_user(false, false).await;
+    let tenant_id = insert_tenant(&app.state.db, owner.id).await;
+    let now = Utc::now();
+    let grace = i64::from(EXPIRED_GRACE_DAYS);
+    let stale_email = unique_email();
+    let expired = |days| now - Duration::days(days);
+    let stale = insert_invitation(
+        &app,
+        tenant_id,
+        owner.id,
+        &stale_email,
+        expired(grace + 1),
+        now,
+    )
+    .await;
+    let in_grace = insert_invitation(
+        &app,
+        tenant_id,
+        owner.id,
+        &unique_email(),
+        expired(grace - 1),
+        now,
+    )
+    .await;
+    let live = insert_invitation(
+        &app,
+        tenant_id,
+        owner.id,
+        &unique_email(),
+        now + Duration::days(1),
+        now,
+    )
+    .await;
+
+    assert_eq!(purge_once(&app.state.db).await.expect("purge"), 1);
+    assert!(!invitation_exists(&app, stale).await);
+    assert!(invitation_exists(&app, in_grace).await);
+    assert!(invitation_exists(&app, live).await);
+    assert_eq!(purge_once(&app.state.db).await.expect("purge again"), 0);
+
+    // 消えた招待の古いリンクは 404。まだ残る期限切れの招待は 410 のまま
+    for (id, status) in [
+        (stale, StatusCode::NOT_FOUND),
+        (in_grace, StatusCode::GONE),
+        (live, StatusCode::OK),
+    ] {
+        let token =
+            invitation_token(id, 0, &app.state.settings.personal_token_secret).expect("token");
+        let res = app
+            .post_json_with_session("/v1/invitations/preview", json!({ "token": token }))
+            .await;
+        assert_eq!(res.status(), status);
+    }
+
+    // 消えたアドレスへは改めて招待できる
+    login(&mut app, &owner).await;
+    let reissued = invite_ok(&app, tenant_id, &stale_email, "Member").await;
+    assert_ne!(reissued, stale);
+}
+
+/// 宛先がすでにそのテナントのメンバーなら、期限内でも消す。ほかのテナントの招待は残る。
+#[tokio::test]
+async fn retention_purges_invitations_to_members() {
+    let mut app = TestApp::new().await;
+    let owner = app.insert_user(false, false).await;
+    let joined = app.insert_user(false, false).await;
+    let tenant_id = insert_tenant(&app.state.db, owner.id).await;
+    let other_tenant = insert_tenant(&app.state.db, owner.id).await;
+    login(&mut app, &owner).await;
+    add_member(&app, tenant_id, joined.id).await;
+    let now = Utc::now();
+    let live = now + Duration::days(6);
+    let to_member = insert_invitation(&app, tenant_id, owner.id, &joined.email, live, now).await;
+    let elsewhere = insert_invitation(&app, other_tenant, owner.id, &joined.email, live, now).await;
+    let unregistered =
+        insert_invitation(&app, tenant_id, owner.id, &unique_email(), live, now).await;
+
+    assert_eq!(purge_once(&app.state.db).await.expect("purge"), 1);
+    assert!(!invitation_exists(&app, to_member).await);
+    assert!(invitation_exists(&app, elsewhere).await);
+    assert!(invitation_exists(&app, unregistered).await);
+}
+
+#[tokio::test]
+async fn resent_invitation_survives_retention() {
+    let mut app = TestApp::new().await;
+    let owner = app.insert_user(false, false).await;
+    let tenant_id = insert_tenant(&app.state.db, owner.id).await;
+    let now = Utc::now();
+    let id = insert_invitation(
+        &app,
+        tenant_id,
+        owner.id,
+        &unique_email(),
+        now - Duration::days(i64::from(EXPIRED_GRACE_DAYS) + 1),
+        now,
+    )
+    .await;
+    login(&mut app, &owner).await;
+    resend_ok(&app, tenant_id, id).await;
+
+    assert_eq!(purge_once(&app.state.db).await.expect("purge"), 0);
+    assert!(invitation_exists(&app, id).await);
+}
+
+/// 除名の直後に再送された招待を、掃除が古いメンバー行を見て消さないための猶予。
+/// 1 時間以内に再送した招待はメンバー宛てでも残し、過ぎたら消す。
+#[tokio::test]
+async fn retention_keeps_invitation_resent_within_an_hour() {
+    let mut app = TestApp::new().await;
+    let owner = app.insert_user(false, false).await;
+    let invitee = app.insert_user(false, false).await;
+    let tenant_id = insert_tenant(&app.state.db, owner.id).await;
+    let now = Utc::now();
+    let id = insert_invitation(
+        &app,
+        tenant_id,
+        owner.id,
+        &invitee.email,
+        now + Duration::days(3),
+        now,
+    )
+    .await;
+    login(&mut app, &owner).await;
+    resend_ok(&app, tenant_id, id).await;
+    add_member(&app, tenant_id, invitee.id).await;
+
+    assert_eq!(purge_once(&app.state.db).await.expect("purge"), 0);
+    assert!(invitation_exists(&app, id).await);
+
+    set_expires_at(
+        &app,
+        id,
+        Utc::now() + Duration::days(TTL_DAYS) - Duration::hours(2),
+    )
+    .await;
+    assert_eq!(purge_once(&app.state.db).await.expect("purge later"), 1);
+    assert!(!invitation_exists(&app, id).await);
+}
+
+/// ほかの操作がロックしている行は待たずに飛ばし、次の回に消す。
+#[tokio::test]
+async fn retention_skips_locked_rows() {
+    let mut app = TestApp::new().await;
+    let owner = app.insert_user(false, false).await;
+    let tenant_id = insert_tenant(&app.state.db, owner.id).await;
+    login(&mut app, &owner).await;
+    let now = Utc::now();
+    let long_expired = now - Duration::days(i64::from(EXPIRED_GRACE_DAYS) + 1);
+    let mut expired = Vec::new();
+    let mut to_member = Vec::new();
+    for _ in 0..2 {
+        expired.push(
+            insert_invitation(
+                &app,
+                tenant_id,
+                owner.id,
+                &unique_email(),
+                long_expired,
+                now,
+            )
+            .await,
+        );
+        let member = app.insert_user(false, false).await;
+        add_member(&app, tenant_id, member.id).await;
+        to_member.push(
+            insert_invitation(
+                &app,
+                tenant_id,
+                owner.id,
+                &member.email,
+                now + Duration::days(6),
+                now,
+            )
+            .await,
+        );
+    }
+
+    let locked = [expired[0], to_member[0]];
+    let free = [expired[1], to_member[1]];
+    let txn = app.state.db.begin().await.expect("begin");
+    let held = tenant_invitations::Entity::find()
+        .filter(tenant_invitations::Column::Id.is_in(locked))
+        .lock_exclusive()
+        .all(&txn)
+        .await
+        .expect("lock rows");
+    assert_eq!(held.len(), 2);
+    let purged = tokio::time::timeout(std::time::Duration::from_secs(5), purge_once(&app.state.db))
+        .await
+        .expect("ロック中の行を待たない")
+        .expect("purge");
+    assert_eq!(purged, 2);
+    for id in free {
+        assert!(!invitation_exists(&app, id).await);
+    }
+    for id in locked {
+        assert!(invitation_exists(&app, id).await);
+    }
+
+    txn.rollback().await.expect("rollback");
+    assert_eq!(purge_once(&app.state.db).await.expect("purge again"), 2);
+    for id in locked {
+        assert!(!invitation_exists(&app, id).await);
+    }
+}
+
+#[tokio::test]
+async fn tenant_invitation_list_paginates() {
+    let mut app = TestApp::new().await;
+    let owner = app.insert_user(false, false).await;
+    let tenant_id = insert_tenant(&app.state.db, owner.id).await;
+    let other_tenant = insert_tenant(&app.state.db, owner.id).await;
+    let base = Utc::now() - Duration::hours(1);
+    let expires_at = base + Duration::days(7);
+    // 上限の 100 を 1 件越える。作成日時は 2 件ずつ同じにして、ID でも並ぶことを見る
+    let mut rows = Vec::with_capacity(101);
+    for i in 0..101 {
+        let created_at = base + Duration::seconds(i / 2);
+        // 最も新しい 1 件は期限切れにする（一覧には出る）
+        let expires_at = if i == 100 {
+            Utc::now() - Duration::days(1)
+        } else {
+            expires_at
+        };
+        let id = insert_invitation(
+            &app,
+            tenant_id,
+            owner.id,
+            &unique_email(),
+            expires_at,
+            created_at,
+        )
+        .await;
+        rows.push((created_at, id));
+    }
+    rows.sort_unstable_by(|a, b| b.cmp(a));
+    let expected: Vec<String> = rows.iter().map(|(_, id)| id.to_string()).collect();
+    insert_invitation(
+        &app,
+        other_tenant,
+        owner.id,
+        &unique_email(),
+        expires_at,
+        base,
+    )
+    .await;
+
+    login(&mut app, &owner).await;
+    let path = invitations_path(tenant_id);
+    let ids = |page: &Value| -> Vec<String> {
+        page["invitations"]
+            .as_array()
+            .expect("invitations")
+            .iter()
+            .map(|i| i["id"].as_str().expect("id").to_string())
+            .collect()
+    };
+    let get = async |query: &str| -> Value {
+        let res = app.get_with_session(&format!("{path}?{query}")).await;
+        assert_eq!(res.status(), StatusCode::OK, "{query}");
+        res.json().await.expect("list json")
+    };
+
+    let first = get("limit=500").await;
+    assert_eq!(ids(&first), expected[..100]);
+    assert_eq!(first["total"], 101);
+    let cursor = first["next_cursor"].as_str().expect("next cursor");
+    let last = get(&format!("limit=500&cursor={cursor}")).await;
+    assert_eq!(ids(&last), expected[100..]);
+    assert_eq!(last["total"], 101);
+    assert_eq!(last["next_cursor"], Value::Null);
+
+    // 既定は 20 件。先頭が 1 件だけの日時なので、境目は同じ作成日時の 2 件の間に来る
+    let default_page = get("").await;
+    assert_eq!(ids(&default_page), expected[..20]);
+    let cursor = default_page["next_cursor"].as_str().expect("next cursor");
+    let second = get(&format!("cursor={cursor}")).await;
+    assert_eq!(ids(&second), expected[20..40]);
+    assert_eq!(ids(&get("limit=0").await), expected[..1]);
+
+    for query in ["cursor=broken", "cursor=", "limit=invalid"] {
+        let res = app.get_with_session(&format!("{path}?{query}")).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{query}");
+        assert_eq!(
+            res.json::<Value>().await.expect("error json")["message"],
+            "bad-request"
+        );
+    }
 }
