@@ -11,6 +11,7 @@ use sea_orm::{
 
 use crate::access::{explicit_member_project_ids, require_can_manage_role, visible_project_ids};
 use crate::audit::{self, AuditOrigin};
+use crate::user_guard::lock_user_ref;
 use common::db::is_postgres_unique_violation;
 use common::error::AppError;
 use common::ids::TenantId;
@@ -155,10 +156,13 @@ pub async fn add_member(
     let db = db.conn();
     let tenant_id: Uuid = tenant_id.into();
     let txn = db.begin().await?;
-    let user = users::Entity::find_by_id(user_id)
-        .one(&txn)
+    let user = lock_user_ref(&txn, user_id)
         .await?
         .ok_or(AppError::NotFound)?;
+    // 強制削除した利用者は、居ない利用者と同じに扱う。通常の停止中の利用者は足せる
+    if user.is_tombstone() {
+        return Err(AppError::NotFound);
+    }
 
     if user.is_bot() && user.bot_tenant_id != Some(tenant_id) {
         return Err(AppError::Forbidden);

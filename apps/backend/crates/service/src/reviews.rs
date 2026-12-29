@@ -28,7 +28,7 @@ use common::error::AppError;
 use entity::review_findings::{FindingSeverity, FindingState};
 use entity::{
     forge_integrations, forge_pull_requests, forge_repositories, project_statuses, projects,
-    review_findings, reviews, tasks, tenant_members,
+    review_findings, reviews, tasks, tenant_members, users,
 };
 use payload::reviews::{ReviewGate, ReviewedPullRequest};
 
@@ -1029,6 +1029,15 @@ async fn reopen_deferred_task<C: ConnectionTrait>(
     let mut active: tasks::ActiveModel = task.into();
     active.status_id = Set(default_status.id);
     active.completed_at = Set(completed_at);
+    let auto_progress = !current.is_done()
+        && default_status.is_done()
+        && crate::task_progress::enabled(db, project_id).await?;
+    crate::task_progress::apply(
+        &mut active,
+        Some((current.is_done(), default_status.is_done())),
+        auto_progress,
+        None,
+    );
     active.updated_at = Set(chrono::Utc::now().into());
     active.update(db).await?;
     if reopened {
@@ -1099,7 +1108,8 @@ async fn create_deferred_task<C: ConnectionTrait>(
         location
     );
 
-    let task = tasks::ActiveModel {
+    crate::user_guard::ensure_active_actor(db, actor_id).await?;
+    let mut active = tasks::ActiveModel {
         id: Set(Uuid::new_v4()),
         project_id: Set(project_id),
         seq_id: Set(seq_id),
@@ -1108,6 +1118,7 @@ async fn create_deferred_task<C: ConnectionTrait>(
         status_id: Set(status.id),
         priority: Set(tasks::TaskPriority::Low),
         progress_pct: Set(0),
+        progress_before_done: Set(None),
         parent_task_id: Set(None),
         milestone_id: Set(None),
         sprint_id: Set(None),
@@ -1124,9 +1135,15 @@ async fn create_deferred_task<C: ConnectionTrait>(
         updated_at: Set(now.into()),
         completed_at: Set(crate::statuses::completed_at_in(status, None)),
         deleted_at: Set(None),
-    }
-    .insert(db)
-    .await?;
+    };
+    let auto_progress = status.is_done() && crate::task_progress::enabled(db, project_id).await?;
+    crate::task_progress::apply(
+        &mut active,
+        Some((false, status.is_done())),
+        auto_progress,
+        None,
+    );
+    let task = active.insert(db).await?;
 
     // リンクが無いので書き戻しの要求（Updated）は渡さない
     dispatch(
@@ -1195,6 +1212,12 @@ pub async fn close_deferred_task<C: ConnectionTrait>(
         Some(status) => {
             active.status_id = Set(status.id);
             active.completed_at = Set(crate::statuses::completed_at_in(&status, completed_at));
+            let was_done = project_statuses::Entity::find_by_id(from_status_id)
+                .one(db)
+                .await?
+                .is_some_and(|from| from.is_done());
+            let auto_progress = !was_done && crate::task_progress::enabled(db, project_id).await?;
+            crate::task_progress::apply(&mut active, Some((was_done, true)), auto_progress, None);
             (status.id != from_status_id).then_some(status.name)
         }
         None => {
@@ -1809,6 +1832,45 @@ pub async fn reviewer_ids_at_head<C: ConnectionTrait>(
         .into_tuple()
         .all(db)
         .await
+}
+
+/// 本人名義で自動で出すレビューの操作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoReviewAction {
+    /// 承認（取り消された承認の再承認も含む）
+    Approve,
+    /// 新規の変更要求と承認の取り消し
+    RequestChanges,
+}
+
+/// `ids` のうち、`action` を自動で行う設定が有効な人の ID。
+///
+/// 見つからない人（消された利用者など）と凍結された人は含めない。消された利用者の行は
+/// 墓標として残り、設定の列もそのまま残るので、`is_suspended` で外す（ジョブがトークンを
+/// 引いてからロックを待つ間に削除された場合も、ここで外れる）。DB エラーはそのまま返す
+/// （呼び出し側は設定を確かめられない人に投稿しない）。
+pub async fn enabled_reviewers<C: ConnectionTrait>(
+    db: &C,
+    ids: &[Uuid],
+    action: AutoReviewAction,
+) -> Result<HashSet<Uuid>, sea_orm::DbErr> {
+    if ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let column = match action {
+        AutoReviewAction::Approve => users::Column::ReviewAutoApprove,
+        AutoReviewAction::RequestChanges => users::Column::ReviewAutoRequestChanges,
+    };
+    let enabled: Vec<Uuid> = users::Entity::find()
+        .filter(users::Column::Id.is_in(ids.iter().copied()))
+        .filter(users::Column::IsSuspended.eq(false))
+        .filter(column.eq(true))
+        .select_only()
+        .column(users::Column::Id)
+        .into_tuple()
+        .all(db)
+        .await?;
+    Ok(enabled.into_iter().collect())
 }
 
 /// High / Medium の未解決指摘を含むラウンドを出したレビュワー（重複なし、head は問わない）。

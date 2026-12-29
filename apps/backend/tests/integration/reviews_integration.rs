@@ -27,7 +27,7 @@
 // - 直しとマージ可否: 題・本文・位置を直しても、集計の判定（塞いでいる件数・マージ可否）は変わらない
 // - 直しの境界（IDOR）: 別プロジェクト（同じテナント）・別テナントの指摘 id を渡すと 404 で、指摘は変わらず履歴も残らない（対照: 正しいプロジェクトの道なら 200）
 
-use crate::common::TestApp;
+use crate::common::{TestApp, progress_of, set_auto_progress, set_progress};
 use axum::http::StatusCode;
 use entity::scopes::Scope;
 use entity::{
@@ -36,8 +36,8 @@ use entity::{
     tasks, tenant_members, webhook_deliveries,
 };
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
-    prelude::Uuid,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait,
+    QueryFilter, Statement, TransactionTrait, prelude::Uuid,
 };
 
 // レビュー指摘管理（#623 の仕様）の統合テスト。
@@ -620,6 +620,87 @@ async fn invalid_transitions_are_rejected() {
     fx.app.cleanup_user(fx.developer.id).await;
 }
 
+/// 対象が自分の作った繰り延べ先タスクの指摘を戻し、タスクの行を取った後に対象の強制削除を投げる。
+/// 指摘の遷移も操作者の行を指摘・タスクの行より先に取るので、デッドロックしない。
+#[tokio::test]
+async fn creator_closing_own_deferred_task_does_not_deadlock_with_deletion() {
+    let mut fx = setup().await;
+    fx.login(&fx.reviewer.clone()).await;
+    let (_, finding_id) = submit_round(&fx, 733, "nit", "繰り延べの指摘").await;
+    let body = json(transition(&fx, &finding_id, "deferred").await).await;
+    let task_id: Uuid = body["deferred_task_id"]
+        .as_str()
+        .expect("deferred task id")
+        .parse()
+        .expect("uuid");
+    let admin = fx.app.insert_user(true, false).await;
+    // 繰り延べ先タスクの作成者を対象にする
+    let mut active: tasks::ActiveModel = tasks::Entity::find_by_id(task_id)
+        .one(&fx.app.state.db)
+        .await
+        .expect("query task")
+        .expect("task row")
+        .into();
+    active.created_by = Set(fx.developer.id);
+    active.update(&fx.app.state.db).await.expect("set creator");
+
+    // 活動の記録で、タスクの行を取った後の遷移を止める
+    let name = format!("hold_activity_{}", task_id.simple());
+    fx.app
+        .state
+        .db
+        .execute_unprepared(&format!(
+            "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN PERFORM pg_advisory_xact_lock_shared(hashtext('{task_id}')); RETURN NEW; END $$;
+             CREATE TRIGGER {name} BEFORE INSERT ON task_activities FOR EACH ROW
+             WHEN (NEW.task_id = '{task_id}'::uuid) EXECUTE FUNCTION {name}();"
+        ))
+        .await
+        .expect("create trigger");
+    let blocker = fx.app.state.db.begin().await.expect("begin blocker");
+    let row = blocker
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT pg_backend_pid() AS pid FROM (SELECT pg_advisory_xact_lock(hashtext($1::text))) l",
+            [task_id.to_string().into()],
+        ))
+        .await
+        .expect("lock blocker")
+        .expect("blocker row");
+    let pid: i32 = row.try_get("", "pid").expect("pid");
+    let finding: Uuid = finding_id.parse().expect("finding uuid");
+    let db = &fx.app.state.db;
+    let (transitioned, deleted, ()) = tokio::join!(
+        service::review_rounds::transition_finding(
+            db,
+            fx.project_id,
+            finding,
+            fx.developer.id,
+            entity::review_findings::FindingState::Open,
+            None,
+        ),
+        async {
+            crate::task_update_concurrency_integration::wait_blocked(&fx.app, pid, 1).await;
+            service::admin_users::delete_user(db, admin.id, fx.developer.id).await
+        },
+        async {
+            crate::task_update_concurrency_integration::wait_blocked(&fx.app, pid, 2).await;
+            blocker.commit().await.expect("release blocker");
+        },
+    );
+    fx.app
+        .state
+        .db
+        .execute_unprepared(&format!(
+            "DROP TRIGGER {name} ON task_activities; DROP FUNCTION {name}();"
+        ))
+        .await
+        .expect("drop trigger");
+    transitioned.expect("transition finding");
+    deleted.expect("delete user");
+    fx.app.cleanup_user(admin.id).await;
+}
+
 /// 繰り延べで通常タスクが起票されリンクされ、取り消すとそのタスクが完了する。
 #[tokio::test]
 async fn deferring_creates_a_task_and_reverting_closes_it() {
@@ -683,6 +764,39 @@ async fn deferring_creates_a_task_and_reverting_closes_it() {
 
     fx.app.cleanup_user(fx.reviewer.id).await;
     fx.app.cleanup_user(fx.developer.id).await;
+}
+
+/// 認証の後に強制削除された利用者は、繰り延べ先タスクの作成者にならない（`service::user_guard`）。
+#[tokio::test]
+async fn deleted_user_cannot_defer_into_a_new_task() {
+    let mut fx = setup().await;
+    let admin = fx.app.insert_user(true, false).await;
+    fx.login(&fx.reviewer.clone()).await;
+    let (_, finding_id) = submit_round(&fx, 713, "nit", "削除の後の繰り延べ").await;
+    let db = &fx.app.state.db;
+    service::admin_users::delete_user(db, admin.id, fx.developer.id)
+        .await
+        .expect("delete developer");
+
+    let result = service::review_rounds::transition_finding(
+        db,
+        fx.project_id,
+        finding_id.parse().expect("uuid"),
+        fx.developer.id,
+        review_findings::FindingState::Deferred,
+        None,
+    )
+    .await;
+
+    assert!(matches!(result, Err(service::error::AppError::Forbidden)));
+    let finding = finding_row(&fx, &finding_id).await;
+    assert_eq!(finding.state, review_findings::FindingState::Open);
+    let created = tasks::Entity::find()
+        .filter(tasks::Column::CreatedBy.eq(fx.developer.id))
+        .all(db)
+        .await
+        .expect("query tasks");
+    assert!(created.is_empty());
 }
 
 /// 指摘ゼロのラウンドを作っても、他人が出した指摘を取り下げる権利は得られない。
@@ -4390,6 +4504,55 @@ async fn deferred_tasks_take_completed_at_from_the_status_they_move_to() {
     assert_eq!(row.status_id, todo);
     assert!(row.completed_at.is_some());
     assert_eq!(mismatched(&fx).await, 0);
+
+    fx.app.cleanup_user(fx.reviewer.id).await;
+    fx.app.cleanup_user(fx.developer.id).await;
+}
+
+/// 繰り延べ先タスクの起票・取り消し・再度の繰り延べでも、完了に合わせて進捗を 100% にし、元に戻す
+/// （TASK-686）
+#[tokio::test]
+async fn deferred_tasks_follow_the_auto_progress_setting() {
+    let mut fx = setup().await;
+    fx.login(&fx.reviewer.clone()).await;
+    let todo = status_id_of(&fx, "Todo").await;
+    set_auto_progress(&fx.app.state.db, fx.project_id, true).await;
+
+    let (_, finding) = submit_round(&fx, 764, "low", "進捗").await;
+    let task = deferred_task_of(transition(&fx, &finding, "deferred").await).await;
+    assert_eq!(progress_of(&fx.app.state.db, task).await, (0, None));
+    set_progress(&fx.app.state.db, task, 37, None).await;
+
+    // 取り消しで完了へ、再度の繰り延べで既定（未完了）へ戻る
+    assert_eq!(
+        transition(&fx, &finding, "open").await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(progress_of(&fx.app.state.db, task).await, (100, Some(37)));
+    let again = deferred_task_of(transition(&fx, &finding, "deferred").await).await;
+    assert_eq!(again, task);
+    assert_eq!(progress_of(&fx.app.state.db, task).await, (37, None));
+
+    // 既定が完了のとき。居たタスクは分類の変更で 100% になり、取り消しと再度の繰り延べは完了間の移動
+    crate::task_update_concurrency_integration::change_category(
+        &fx.app,
+        fx.project_id,
+        todo,
+        "done",
+    )
+    .await
+    .expect("todo becomes done");
+    assert_eq!(progress_of(&fx.app.state.db, task).await, (100, Some(37)));
+    for state in ["open", "deferred"] {
+        assert_eq!(
+            transition(&fx, &finding, state).await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(progress_of(&fx.app.state.db, task).await, (100, Some(37)));
+    }
+    let (_, fresh) = submit_round(&fx, 765, "low", "新しい繰り延べ").await;
+    let created = deferred_task_of(transition(&fx, &fresh, "deferred").await).await;
+    assert_eq!(progress_of(&fx.app.state.db, created).await, (100, Some(0)));
 
     fx.app.cleanup_user(fx.reviewer.id).await;
     fx.app.cleanup_user(fx.developer.id).await;

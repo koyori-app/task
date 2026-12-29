@@ -10,7 +10,11 @@ use crate::common::{
 };
 use axum::http::StatusCode;
 use entity::{drive_folder_shares, drive_folders, projects, scopes::Scope, tenants, users};
-use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait};
+use sea_orm::{
+    ActiveModelTrait,
+    ActiveValue::{NotSet, Set},
+    EntityTrait,
+};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -419,6 +423,7 @@ async fn anonymous_missing_and_personal_projects_are_not_found() {
         is_public: Set(true),
         public_attachments: Set(true),
         public_reviews: Set(true),
+        auto_progress_on_done: Set(false),
     }
     .insert(&app.state.db)
     .await
@@ -658,6 +663,8 @@ async fn a_bot_token_bound_to_another_tenant_keeps_403_on_public_reads() {
         sessions_revoked_at: Set(None),
         totp_enabled: Set(false),
         developer_mode: Set(false),
+        review_auto_approve: NotSet,
+        review_auto_request_changes: NotSet,
         bio: Set(None),
         avatar_url: Set(None),
         avatar_storage_key: Set(None),

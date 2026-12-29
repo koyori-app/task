@@ -42,7 +42,6 @@ use service::github::pr_comments::{
 use crate::JobState;
 
 pub const QUEUE_NAME: &str = "review_summary";
-pub const MAX_RETRIES: usize = 3;
 
 /// キューを見に行く間隔。「更新待ち」フラグの TTL は、この刻みで待たされる時間より
 /// 十分に長くないと、ジョブが走り出す前にフラグが切れて合流が効かなくなる。
@@ -419,10 +418,10 @@ pub async fn process_with_limits(
     )
     .await?
     else {
-        // 自分の番ではないだけで、失敗ではない。ジョブの再試行に任せると
-        // バックオフが無いぶん数ミリ秒で試行回数を使い切り、「更新待ち」の印だけが
-        // 残って生きたジョブが 1 本も無い状態になる（印の TTL のあいだ、以降の
-        // 遷移は合流で捨てられる）。印を落として積み直し、待つのはキューに任せる
+        // 自分の番ではないだけで、失敗ではない。失敗にして再試行に任せると、
+        // 試行の回数を使い、使い切れば Sentry に出る。待つ間も「更新待ち」の印が
+        // 残るので、以降の遷移は合流で捨てられる。印を落として積み直し、
+        // 待つのはキューに任せる
         tracing::info!(
             project_id = %job.project_id,
             pr = job.pr_number,
@@ -1315,6 +1314,10 @@ async fn change_reviews_in_section(
     };
 
     // 区間の前に、承認や変更要求を出しうる人のトークンを引く
+    let action = match change {
+        ReviewChange::Approve { .. } => service::reviews::AutoReviewAction::Approve,
+        ReviewChange::RequestChanges { .. } => service::reviews::AutoReviewAction::RequestChanges,
+    };
     let mut ids = match service::reviews::reviewer_ids_at_head(
         &state.db,
         job.project_id,
@@ -1332,6 +1335,15 @@ async fn change_reviews_in_section(
     };
     if let ReviewChange::Approve { reviewer_id, .. } = change {
         ids.push(reviewer_id);
+    }
+    // 本人が自動の承認・変更要求を OFF にした人は、トークンを引く前に外す
+    // （OFF の人の期限切れトークンの更新失敗で、他の人を止めない）。
+    // 設定を読めない時は許可扱いにしない（Err でジョブの再試行に任せる）
+    let enabled = service::reviews::enabled_reviewers(&state.db, &ids, action).await?;
+    ids.retain(|id| enabled.contains(id));
+    if ids.is_empty() {
+        tracing::info!(project_id = %job.project_id, pr = job.pr_number, "no reviewer enabled the automatic review action; skipping");
+        return Ok(());
     }
     let tokens = ReviewerTokens::load(
         job,
@@ -1365,22 +1377,9 @@ async fn change_reviews_in_section(
                     tracing::info!(project_id = %job.project_id, pr = job.pr_number, "another project still has unresolved findings at this head; not approving");
                     return Ok(());
                 }
-                approve_as_reviewer(
-                    job,
-                    state,
-                    forge,
-                    &ApproveRequest {
-                        commit_sha,
-                        reviewer_id,
-                        only_after_revoke: false,
-                        pr_author_id,
-                    },
-                    &tokens,
-                )
-                .await?;
                 // 前に取り消した他のレビュワーの承認も戻す。残すと、その人の変更要求が
                 // 保護ブランチでマージを止め続ける。取り消されていない人は承認しない
-                let others = service::reviews::reviewer_ids_at_head(
+                let mut candidates = service::reviews::reviewer_ids_at_head(
                     &txn,
                     job.project_id,
                     repo,
@@ -1388,7 +1387,36 @@ async fn change_reviews_in_section(
                     commit_sha,
                 )
                 .await?;
-                for other in others.into_iter().filter(|id| *id != reviewer_id) {
+                if !candidates.contains(&reviewer_id) {
+                    candidates.push(reviewer_id);
+                }
+                // ロックを取った後に設定を読み直す。ここで初めて対象になった人は
+                // トークンを引いていないので、ReviewerTokens::get が Err で再試行に回す
+                let enabled = service::reviews::enabled_reviewers(
+                    &txn,
+                    &candidates,
+                    service::reviews::AutoReviewAction::Approve,
+                )
+                .await?;
+                if enabled.contains(&reviewer_id) {
+                    approve_as_reviewer(
+                        job,
+                        state,
+                        forge,
+                        &ApproveRequest {
+                            commit_sha,
+                            reviewer_id,
+                            only_after_revoke: false,
+                            pr_author_id,
+                        },
+                        &tokens,
+                    )
+                    .await?;
+                }
+                for other in candidates
+                    .into_iter()
+                    .filter(|id| *id != reviewer_id && enabled.contains(id))
+                {
                     approve_as_reviewer(
                         job,
                         state,
@@ -1768,6 +1796,14 @@ async fn request_changes_as_reviewers<C: ConnectionTrait>(
             return Ok(());
         }
     };
+    // ロックを取った後に設定を読み直す。OFF の人はトークンを引く前に飛ばし、
+    // ここで初めて対象になった人は ReviewerTokens::get が Err で再試行に回す
+    let enabled = service::reviews::enabled_reviewers(
+        db,
+        &reviewers,
+        service::reviews::AutoReviewAction::RequestChanges,
+    )
+    .await?;
     let blocking_owners: std::collections::HashSet<Uuid> =
         match service::reviews::reviewer_ids_with_blocking_findings(
             db,
@@ -1787,6 +1823,10 @@ async fn request_changes_as_reviewers<C: ConnectionTrait>(
     let host = forge.host_name();
 
     for reviewer_id in reviewers {
+        if !enabled.contains(&reviewer_id) {
+            tracing::info!(project_id = %job.project_id, pr = job.pr_number, %reviewer_id, host, "reviewer disabled automatic change requests; skipping");
+            continue;
+        }
         let Some(token) = tokens.get(reviewer_id)? else {
             tracing::info!(project_id = %job.project_id, pr = job.pr_number, %reviewer_id, host, "no usable token for the reviewer; skipping change request");
             continue;

@@ -116,6 +116,8 @@ type MockOptions = {
   rejectMembers?: boolean;
   hangMembers?: boolean;
   rejectWrite?: number;
+  /** 招待の一覧を 1 件ずつのページに分ける */
+  pagedInvitations?: boolean;
 };
 
 let fetchSpy: ReturnType<typeof fn> | null = null;
@@ -141,7 +143,19 @@ function mockFetch(overrides: MockOptions = {}) {
         return jsonResponse({ ...currentUser, avatar_url: null });
       }
       if (pathname.endsWith('/invitations') && method === 'GET') {
-        return jsonResponse(sampleInvitations);
+        if (overrides.pagedInvitations) {
+          const first = !new URL(url, 'http://localhost').searchParams.has('cursor');
+          return jsonResponse({
+            invitations: [sampleInvitations[first ? 0 : 1]],
+            total: sampleInvitations.length,
+            next_cursor: first ? 'next' : null,
+          });
+        }
+        return jsonResponse({
+          invitations: sampleInvitations,
+          total: sampleInvitations.length,
+          next_cursor: null,
+        });
       }
       if (pathname.endsWith('/invitations') && method === 'POST') {
         const body = await (req as Request).json();
@@ -247,6 +261,7 @@ export const Default: Story = {
     await expect(canvas.findByText('rei.tanaka')).resolves.toBeInTheDocument();
 
     // オーナーはロールを変えられず、外せもしない
+    await expect(canvas.findByText('new.hire@example.com')).resolves.toBeInTheDocument();
     await expect(canvas.getByText('オーナー')).toBeInTheDocument();
     await expect(canvas.queryByRole('button', { name: /^shadcnのロール/ })).not.toBeInTheDocument();
     await expect(canvas.queryByLabelText('shadcnを外す')).not.toBeInTheDocument();
@@ -254,6 +269,24 @@ export const Default: Story = {
     // オーナー以外は操作できる
     await expect(canvas.getByRole('button', { name: /^rei\.tanakaのロール/ })).toBeInTheDocument();
     await expect(canvas.getByLabelText('rei.tanakaを外す')).toBeInTheDocument();
+  },
+};
+
+export const MoreInvitations: Story = {
+  name: '保留中の招待の続きを読む',
+  beforeEach: mockFetch({ pagedInvitations: true }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(canvas.findByText('new.hire@example.com')).resolves.toBeInTheDocument();
+    await expect(canvas.queryByText('contractor@example.com')).not.toBeInTheDocument();
+
+    await userEvent.click(canvas.getByRole('button', { name: 'もっと見る' }));
+
+    await expect(canvas.findByText('contractor@example.com')).resolves.toBeInTheDocument();
+    await expect(canvas.getByText('new.hire@example.com')).toBeInTheDocument();
+    await waitFor(() =>
+      expect(canvas.queryByRole('button', { name: 'もっと見る' })).not.toBeInTheDocument(),
+    );
   },
 };
 

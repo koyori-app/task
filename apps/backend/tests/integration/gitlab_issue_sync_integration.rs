@@ -716,6 +716,8 @@ async fn an_event_after_disconnect_writes_nothing() {
             number: 12,
         }),
         backfill_page: None,
+        host_retry: 0,
+        resume_commit_sync: false,
     };
     forge_integrations::Entity::delete_by_id(fx.row.id)
         .exec(&fx.app.state.db)

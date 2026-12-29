@@ -14,6 +14,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::error::{AppError, ServerError};
 use crate::extractors::{AuthUser, has_tenant_access};
+use crate::handlers::forge::token_from_headers;
 use crate::handlers::project_members::{
     ProjectAdminGround, project_admin_ground, require_project_admin,
 };
@@ -23,6 +24,7 @@ use job::github_issue_sync::{self, GithubIssueSyncJob};
 use job::github_webhook::{self, GithubWebhookJob};
 use payload::github::*;
 use service::forge::integration;
+use service::forge::webhook_headers;
 pub(crate) use service::github::connection::{
     integration_already_connected, settings_redirect_url,
 };
@@ -937,14 +939,6 @@ async fn resolve_select_token(
 /// ヘッダーで受け取る。
 const SELECT_TOKEN_HEADER: &str = "X-Github-Select-Token";
 
-fn select_token_from_headers(headers: &HeaderMap) -> Result<&str, AppError> {
-    headers
-        .get(SELECT_TOKEN_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| !value.is_empty())
-        .ok_or(AppError::BadRequest)
-}
-
 #[axum::debug_handler]
 #[utoipa::path(
     get,
@@ -971,7 +965,7 @@ pub async fn list_github_repositories(
     state.settings.require_github_app()?;
     let access = require_integration_manager(&state, &auth, tenant_id, project_id).await?;
 
-    let select_token = select_token_from_headers(&headers)?;
+    let select_token = token_from_headers(&headers, SELECT_TOKEN_HEADER)?;
     // 一覧は何度でも開けるようトークンを消費しない（確定は POST /connect 側）。
     let stored = install_state::peek_select_token(&state.redis_client, select_token)
         .await
@@ -1040,8 +1034,8 @@ pub async fn connect_github_repository(
     // 検証を通った 1 リクエストだけを DB 更新へ通す（再利用防止）。
     // ここまで消さないので、検証で弾かれたユーザーは選び直せる。
     // 同じトークンでの POST が同時に来ても、取れなかった側はここで止まる。
-    let Some((claimed, select_token_ttl)) =
-        install_state::claim_select_token(&state.redis_client, &body.select_token)
+    let Some((claimed, select_token_expires_at)) =
+        install_state::take_select_token(&state.redis_client, &body.select_token)
             .await
             .map_err(AppError::Internal)?
     else {
@@ -1073,7 +1067,7 @@ pub async fn connect_github_repository(
             &state.redis_client,
             &body.select_token,
             &claimed,
-            select_token_ttl,
+            select_token_expires_at,
         )
         .await
         {
@@ -1244,14 +1238,6 @@ pub async fn reuse_github_installation(
 /// （クエリに載せるとアクセスログに残るので、ヘッダーで受け取る）。
 const AUTHORIZE_TOKEN_HEADER: &str = "X-Github-Authorize-Token";
 
-fn authorize_token_from_headers(headers: &HeaderMap) -> Result<&str, AppError> {
-    headers
-        .get(AUTHORIZE_TOKEN_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| !value.is_empty())
-        .ok_or(AppError::BadRequest)
-}
-
 /// 認可トークンを読み、束縛（利用者・テナント・プロジェクト）を確かめる。消さない。
 ///
 /// 割り当ては [`resolve_select_token`] と同じ。利用者が違えば 403、経路（パス）と
@@ -1302,7 +1288,7 @@ pub async fn list_authorized_github_installations(
     state.settings.require_github_app()?;
     require_integration_manager(&state, &auth, tenant_id, project_id).await?;
 
-    let token = authorize_token_from_headers(&headers)?;
+    let token = token_from_headers(&headers, AUTHORIZE_TOKEN_HEADER)?;
     let payload = resolve_authorize_token(&state, &auth, tenant_id, project_id, token).await?;
 
     // installation_id は返さない。候補は callback で振った candidate_id で指させる。
@@ -1477,6 +1463,7 @@ pub async fn select_authorized_github_installation(
     summary = "GitHub Webhook 受信",
     responses(
         (status = 200, description = "受信成功"),
+        (status = 400, description = "配信 ID のヘッダーか本文が不正"),
         (status = 403, description = "署名不一致"),
         (status = 413, description = "本文が大きすぎる"),
         GithubAppDisabled,
@@ -1496,15 +1483,11 @@ pub async fn github_webhook(
         return Err(AppError::Forbidden);
     }
 
-    let event = headers
-        .get("X-GitHub-Event")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("unknown")
-        .to_string();
-    let delivery_id = headers
-        .get("X-GitHub-Delivery")
-        .and_then(|v| v.to_str().ok())
+    let raw_header = |name: &str| headers.get(name).map(|v| v.as_bytes());
+    let delivery_id = webhook_headers::delivery_id(raw_header("X-GitHub-Delivery"))
+        .map_err(|_| AppError::BadRequest)?
         .map(str::to_owned);
+    let event = webhook_headers::event_name(raw_header("X-GitHub-Event")).to_string();
 
     let payload: serde_json::Value =
         serde_json::from_slice(&body).map_err(|_| AppError::BadRequest)?;
@@ -1573,6 +1556,8 @@ pub async fn github_webhook(
                 forge_event: forge_event.clone(),
                 // 取り直しの続きはワーカーが自分で積む
                 backfill_page: None,
+                host_retry: 0,
+                resume_commit_sync: false,
             })
             .collect();
 

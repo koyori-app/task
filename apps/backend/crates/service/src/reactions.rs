@@ -112,6 +112,8 @@ pub async fn add(
 ) -> Result<(), AppError> {
     let db = db.conn();
     let txn = db.begin().await?;
+    // リアクションの外部キーが操作者の行を取るので、強制削除と同じく対象の行より先に取る
+    crate::user_guard::ensure_active_actor(&txn, user_id).await?;
     lock_target(&txn, task_id, target).await?;
 
     let kinds: Vec<String> = reactions::Entity::find()

@@ -27,6 +27,9 @@ pub const EVENT_TASK_CREATED: &str = "task.created";
 pub const EVENT_COMMENT_CREATED: &str = "comment.created";
 pub const EVENT_REVIEW_ROUND_CREATED: &str = "review.round_created";
 pub const EVENT_REVIEW_FINDING_CHANGED: &str = "review.finding_changed";
+/// 同じ PR の未対応の指摘がなくなり、修正済みの確認待ちが残った。`review.finding_changed` とは
+/// 同時に購読できない（通知のタイミングの選択）
+pub const EVENT_REVIEW_READY_FOR_RECHECK: &str = "review.ready_for_recheck";
 
 /// 購読できるイベント。仕様 §3 の残り（task.updated など）は未実装。
 pub const EVENTS: &[&str] = &[
@@ -34,6 +37,7 @@ pub const EVENTS: &[&str] = &[
     EVENT_COMMENT_CREATED,
     EVENT_REVIEW_ROUND_CREATED,
     EVENT_REVIEW_FINDING_CHANGED,
+    EVENT_REVIEW_READY_FOR_RECHECK,
 ];
 
 /// secret の最短長。短い secret は署名を推測されやすい
@@ -133,12 +137,20 @@ pub fn validate_addresses(allow_loopback: bool, addresses: &[SocketAddr]) -> Res
                     || octets[0] >= 240
             }
             IpAddr::V6(ip) => {
+                let s = ip.segments();
                 ip.is_unspecified()
                     || ip.is_unique_local()
                     || ip.is_unicast_link_local()
                     || ip.is_multicast()
-                    || ip.segments()[..6] == [0x64, 0xff9b, 0, 0, 0, 0]
-                    || (ip.segments()[0] & 0xffc0) == 0xfec0
+                    // NAT64（64:ff9b::/96 と、ローカル用の 64:ff9b:1::/48）
+                    || (s[0] == 0x64 && s[1] == 0xff9b && (s[2] == 1 || s[2..6] == [0; 4]))
+                    // 6to4 と Teredo。どちらも内部の IPv4 を埋め込める
+                    || s[0] == 0x2002
+                    || (s[0] == 0x2001 && s[1] == 0)
+                    // IPv4 互換（::/96）と IPv4-translated（::ffff:0:0:0/96）
+                    || s[..6] == [0; 6]
+                    || s[..6] == [0, 0, 0, 0, 0xffff, 0]
+                    || (s[0] & 0xffc0) == 0xfec0
             }
         };
         if restricted {
@@ -160,6 +172,12 @@ pub fn validate_events(events: &[String]) -> Result<(), AppError> {
         return Err(AppError::BadRequestDetail(format!(
             "events に未知の値があります（受け取った値: {unknown}。使える値: {}）",
             EVENTS.join(", ")
+        )));
+    }
+    let has = |event: &str| events.iter().any(|e| e == event);
+    if has(EVENT_REVIEW_FINDING_CHANGED) && has(EVENT_REVIEW_READY_FOR_RECHECK) {
+        return Err(AppError::BadRequestDetail(format!(
+            "{EVENT_REVIEW_FINDING_CHANGED} と {EVENT_REVIEW_READY_FOR_RECHECK} は同時に指定できません"
         )));
     }
     Ok(())
@@ -190,9 +208,21 @@ pub fn decrypt_secret(settings: &Settings, secret_enc: &str) -> Result<String, A
 }
 
 /// `X-Task-Signature` の値（`sha256=<hex(HMAC-SHA256(secret, body))>`）。
+/// 再送を見分けられない旧い署名で、[`sign_delivery`] への移行期間のあいだ残す。
 pub fn sign(secret: &str, body: &[u8]) -> String {
     let mut mac =
         Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
+    mac.update(body);
+    format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
+}
+
+/// `X-Task-Signature-V2` の値
+/// （`sha256=<hex(HMAC-SHA256(secret, "{delivery_id}.{timestamp}.{body}"))>`）。
+/// `delivery_id` と `timestamp` には、ヘッダーで送る値をそのまま渡す。
+pub fn sign_delivery(secret: &str, delivery_id: &str, timestamp: i64, body: &[u8]) -> String {
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
+    mac.update(format!("{delivery_id}.{timestamp}.").as_bytes());
     mac.update(body);
     format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
 }
@@ -232,6 +262,7 @@ fn discord_style(event: &str) -> (&'static str, u32) {
         EVENT_COMMENT_CREATED => ("コメントの追加", 0x3498db),
         EVENT_REVIEW_ROUND_CREATED => ("レビューの投稿", 0x9b59b6),
         EVENT_REVIEW_FINDING_CHANGED => ("レビュー指摘の更新", 0xe67e22),
+        EVENT_REVIEW_READY_FOR_RECHECK => ("再レビュー待ち", 0x1abc9c),
         _ => ("Koyori の通知", 0x95a5a6),
     }
 }
@@ -259,11 +290,12 @@ pub async fn review_discord_mentions<C: ConnectionTrait>(
     payload: &Json,
     actor_id: Option<Uuid>,
 ) -> Result<Vec<String>, AppError> {
-    let include_round_subscribers = match event {
-        EVENT_REVIEW_ROUND_CREATED => true,
-        EVENT_REVIEW_FINDING_CHANGED => false,
-        _ => return Ok(Vec::new()),
-    };
+    if !matches!(
+        event,
+        EVENT_REVIEW_ROUND_CREATED | EVENT_REVIEW_FINDING_CHANGED | EVENT_REVIEW_READY_FOR_RECHECK
+    ) {
+        return Ok(Vec::new());
+    }
     let Some(review_id) = payload
         .get("review_id")
         .and_then(Json::as_str)
@@ -286,8 +318,15 @@ pub async fn review_discord_mentions<C: ConnectionTrait>(
             .and_then(Json::as_str)
             .and_then(|s| Uuid::parse_str(s).ok())
     });
-    crate::notifications::review_discord_mentions(db, &review, actor_id, include_round_subscribers)
-        .await
+    let recipients = if event == EVENT_REVIEW_READY_FOR_RECHECK {
+        crate::notifications::review_round_authors(db, &review, actor_id).await?
+    } else {
+        let include_round_subscribers = event == EVENT_REVIEW_ROUND_CREATED;
+        crate::notifications::review_recipients(db, &review, actor_id, include_round_subscribers)
+            .await?
+            .0
+    };
+    crate::notifications::discord_mentions(db, project_id, recipients).await
 }
 
 /// Discord の Incoming Webhook に送る本文（`content` + `allowed_mentions` + `embeds`）。
@@ -312,6 +351,14 @@ pub fn discord_message_with_mentions(event: &str, payload: &Json, mentions: &[St
                 TYPE_REVIEW_FINDING_CHANGED
             };
             crate::notification_email::subject_and_line(notification_type, &flat, None)
+        }
+        EVENT_REVIEW_READY_FOR_RECHECK => {
+            let number = payload.get("pr_number").cloned().unwrap_or_default();
+            let fixed = payload.get("fixed_count").cloned().unwrap_or_default();
+            (
+                format!("[Koyori] PR #{number} が再レビュー待ちです"),
+                format!("未対応の指摘がなくなりました。修正済みの {fixed} 件を確認してください。"),
+            )
         }
         EVENT_TASK_CREATED => {
             let seq = payload.pointer("/task/seq_id").cloned().unwrap_or_default();
@@ -559,7 +606,14 @@ mod tests {
     fn every_resolved_address_must_be_allowed() {
         let public: SocketAddr = "93.184.216.34:443".parse().unwrap();
         assert!(validate_addresses(false, &[public]).is_ok());
-        for allowed in ["100.63.255.255:443", "100.128.0.0:443"] {
+        for allowed in [
+            "100.63.255.255:443",
+            "100.128.0.0:443",
+            "[64:ff9b:2::1]:443",
+            "[2001:db8::1]:443",
+            "[2001:4860:4860::8888]:443",
+            "[2003::1]:443",
+        ] {
             assert!(validate_addresses(false, &[allowed.parse().unwrap()]).is_ok());
         }
         assert!(validate_addresses(false, &[]).is_err());
@@ -575,6 +629,13 @@ mod tests {
             "[fc00::1]:443",
             "[fe80::1]:443",
             "[64:ff9b::10.0.0.1]:443",
+            "[64:ff9b:1::a9fe:a9fe]:443",
+            "[64:ff9b:1:ffff::1]:443",
+            "[2002:a00:1::]:443",
+            "[2002:a9fe:a9fe::1]:443",
+            "[2001:0:4136:e378:8000:63bf:3fff:fdd2]:443",
+            "[::a9fe:a9fe]:443",
+            "[::ffff:0:a9fe:a9fe]:443",
             "[fec0::1]:443",
             "[::]:443",
         ] {
@@ -595,6 +656,32 @@ mod tests {
     fn backoff_follows_spec() {
         let secs: Vec<u64> = (0..=5).map(|n| backoff(n).as_secs()).collect();
         assert_eq!(secs, vec![0, 30, 300, 1800, 7200, 7200]);
+    }
+
+    /// 期待値は `openssl dgst -sha256 -hmac` で計算した。
+    #[test]
+    fn sign_delivery_covers_id_timestamp_and_body() {
+        const ID: &str = "0190b6c0-0000-7000-8000-000000000001";
+        let (secret, body) = ("secret-key-0123456789", br#"{"event":"task.created"}"#);
+        let signature = sign_delivery(secret, ID, 1_700_000_000, body);
+        assert_eq!(
+            signature,
+            "sha256=bb8ecf5ca67e6713157057412c22aabcfd7ee9850f2b3fc6e9ffc2de79ab9d9e"
+        );
+        let other_id = "0190b6c0-0000-7000-8000-000000000002";
+        for changed in [
+            sign_delivery(secret, other_id, 1_700_000_000, body),
+            sign_delivery(secret, ID, 1_700_000_001, body),
+            sign_delivery(secret, ID, 1_700_000_000, b"{}"),
+            sign(secret, body),
+        ] {
+            assert_ne!(changed, signature);
+        }
+        // 時刻と本文の境は動かない
+        assert_ne!(
+            sign_delivery(secret, ID, 1, b"2.x"),
+            sign_delivery(secret, ID, 12, b"x")
+        );
     }
 
     /// RFC 4231 ではなく広く引かれる既知ベクタ（Wikipedia の HMAC 例）。
@@ -745,5 +832,38 @@ mod tests {
         assert!(validate_events(&[]).is_err());
         assert!(validate_events(&["task.updated".into()]).is_err());
         assert!(validate_events(&["task.created".into(), "review.round_created".into()]).is_ok());
+    }
+
+    #[test]
+    fn finding_events_are_mutually_exclusive() {
+        let events = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        for alone in [EVENT_REVIEW_FINDING_CHANGED, EVENT_REVIEW_READY_FOR_RECHECK] {
+            assert!(validate_events(&events(&[EVENT_TASK_CREATED, alone])).is_ok());
+        }
+        let Err(AppError::BadRequestDetail(message)) = validate_events(&events(&[
+            EVENT_REVIEW_READY_FOR_RECHECK,
+            EVENT_TASK_CREATED,
+            EVENT_REVIEW_FINDING_CHANGED,
+        ])) else {
+            panic!("両方式の同時指定は 400");
+        };
+        assert_eq!(
+            message,
+            "review.finding_changed と review.ready_for_recheck は同時に指定できません"
+        );
+    }
+
+    #[test]
+    fn discord_message_for_ready_for_recheck_names_the_pr_and_the_fixed_count() {
+        let payload = serde_json::json!({"pr_number": 618, "fixed_count": 3});
+        let message = discord_message(EVENT_REVIEW_READY_FOR_RECHECK, &payload);
+        assert_eq!(message["content"], "[Koyori] PR #618 が再レビュー待ちです");
+        let embed = &message["embeds"][0];
+        assert_eq!(embed["title"], "再レビュー待ち");
+        assert_eq!(embed["color"], 0x1abc9c);
+        assert_eq!(
+            embed["description"],
+            "未対応の指摘がなくなりました。修正済みの 3 件を確認してください。"
+        );
     }
 }

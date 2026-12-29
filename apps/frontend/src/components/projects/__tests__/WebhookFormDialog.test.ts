@@ -21,6 +21,7 @@ vi.mock('@/lib/api-vue-query', async (importOriginal) => {
   };
 });
 
+import { Picker } from '@koyori-app/ui-vue';
 import WebhookFormDialog from '../WebhookFormDialog.vue';
 import type { components } from '@/generated/api';
 
@@ -66,6 +67,26 @@ function checkEvent(label: string) {
     ?.querySelector<HTMLInputElement>('input[type="checkbox"]');
   if (!box) throw new Error(`checkbox "${label}" not found`);
   box.click();
+}
+
+const TIMING = '通知のタイミング';
+const EVERY_CHANGE = '状態が変わるたび';
+const READY = 'review.ready_for_recheck';
+
+/** 「通知のタイミング」の Picker。指摘のチェックがオフなら undefined */
+function timingPicker(wrapper: ReturnType<typeof mountDialog>) {
+  return wrapper.findAllComponents(Picker).find((p) => p.props('label') === TIMING);
+}
+
+async function pickTiming(wrapper: ReturnType<typeof mountDialog>, value: string) {
+  (timingPicker(wrapper)!.props('onSelectionChange') as (values: string[]) => void)([value]);
+  await flushPromises();
+}
+
+function isChecked(label: string) {
+  return [...document.body.querySelectorAll('label')]
+    .find((l) => l.textContent?.trim() === label)
+    ?.querySelector<HTMLInputElement>('input[type="checkbox"]')?.checked;
 }
 
 async function submit() {
@@ -229,4 +250,68 @@ describe('WebhookFormDialog', () => {
       expect(wrapper.emitted('close')).toHaveLength(1);
     },
   );
+
+  it('新規は指摘を購読せず、チェックすると「状態が変わるたび」から始まる', async () => {
+    createMutateAsync.mockResolvedValue({ ...existing, secret: 'a'.repeat(16) });
+    const wrapper = mountDialog();
+    await flushPromises();
+    expect(isChecked('レビュー指摘の状態変更')).toBe(false);
+    expect(timingPicker(wrapper)).toBeUndefined();
+    // 2 つの値を別々のチェックとして並べない
+    expect(document.body.querySelectorAll('input[type="checkbox"]')).toHaveLength(4);
+
+    checkEvent('レビュー指摘の状態変更');
+    await flushPromises();
+    expect(timingPicker(wrapper)!.props('selectedValues')).toEqual(['review.finding_changed']);
+    expect(timingPicker(wrapper)!.text()).toContain(EVERY_CHANGE);
+
+    await pickTiming(wrapper, READY);
+    await input('webhook-url').setValue('https://example.com/hook');
+    await input('webhook-secret').setValue('a'.repeat(16));
+    await submit();
+    expect(createMutateAsync.mock.calls[0][0].body.events).toEqual([READY]);
+  });
+
+  it.each([
+    ['review.finding_changed', READY],
+    [READY, 'review.finding_changed'],
+  ])('編集で %s から %s へ切り替えると、ほかの購読を残して入れ替える', async (from, to) => {
+    updateMutateAsync.mockResolvedValue(existing);
+    const wrapper = mountDialog({ ...existing, events: [from, 'task.created'] });
+    await flushPromises();
+    expect(isChecked('レビュー指摘の状態変更')).toBe(true);
+    expect(timingPicker(wrapper)!.props('selectedValues')).toEqual([from]);
+
+    await pickTiming(wrapper, to);
+    await submit();
+    expect(updateMutateAsync.mock.calls[0][0].body).toEqual({ events: ['task.created', to] });
+  });
+
+  it('再レビュー待ちの購読は、変えなければ送らず、チェックを外すと除く', async () => {
+    updateMutateAsync.mockResolvedValue(existing);
+    const webhook = { ...existing, events: [READY, 'task.created'] };
+    const wrapper = mountDialog(webhook);
+    await flushPromises();
+    // 切り替えて戻しても、変えていないのと同じ
+    await pickTiming(wrapper, 'review.finding_changed');
+    await pickTiming(wrapper, READY);
+    await submit();
+    expect(updateMutateAsync.mock.calls[0][0].body).toEqual({});
+
+    checkEvent('レビュー指摘の状態変更');
+    await flushPromises();
+    expect(timingPicker(wrapper)).toBeUndefined();
+    await submit();
+    expect(updateMutateAsync.mock.calls[1][0].body).toEqual({ events: ['task.created'] });
+  });
+
+  it('指摘だけの購読からチェックを外すと、空なので送らない', async () => {
+    mountDialog({ ...existing, events: [READY] });
+    await flushPromises();
+    checkEvent('レビュー指摘の状態変更');
+    await flushPromises();
+    await submit();
+    expect(updateMutateAsync).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain('イベントを 1 つ以上選んでください');
+  });
 });
