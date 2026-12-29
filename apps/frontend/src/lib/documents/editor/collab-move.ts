@@ -444,8 +444,9 @@ function aligned(index: Index, a: Cand, b: Cand): boolean {
 /**
  * 範囲選択の両端の葉の移り先を、組で決める。生きている端と null の端は動かさない。消えた端は
  * 候補のうち、相手の端とそろう最初の組を採る。候補の無い端は null（呼び出し元が今の位置のままに
- * する）。両端に候補があるのに、そろう組が無ければ全体が null。別々の写しにまたがる範囲を作ると、
- * 置き換えたときに間の他の人の字が消えるので、呼び出し元は選択をカーソルへ畳む
+ * する）。両端に候補があるのに、そろう組が無いか、片端の候補を上限で探し切れなければ全体が null。
+ * 別々の写しにまたがる範囲を作ると、置き換えたときに間の他の人の字が消えるので、呼び出し元は
+ * 選択をカーソルへ畳む
  */
 export function followPair(
   doc: Y.Doc,
@@ -471,9 +472,16 @@ export function followPair(
     return [{ id, steps }];
   };
   const [lefts, rights] = [options(from), options(to)];
-  // 組にする相手が無ければ、端 1 つの follow と同じ葉を返す
+  // 候補は幅優先、follow は深さ優先で、同じ上限でも見る葉が違う。follow が葉を返すのに候補が
+  // 空の端は、上限で探し切れていない。相手とそろうか確かめられないので、畳む
+  const cut = (id: Y.ID | null, cands: Cand[] | null) =>
+    id !== null && cands?.length === 0 && follow(doc, id) !== null;
+  if (from && to && (cut(from, lefts) || cut(to, rights))) return null;
+  // 組にする相手が無ければ、端 1 つで決める。候補があれば先頭（上限に当たらなければ follow と同じ葉）
   if (!lefts?.length || !rights?.length) {
-    return { from: from && follow(doc, from), to: to && follow(doc, to) };
+    const one = (id: Y.ID | null, cands: Cand[] | null) =>
+      cands?.[0]?.id ?? (id && follow(doc, id));
+    return { from: one(from, lefts), to: one(to, rights) };
   }
   for (const left of lefts) {
     const right = rights.find((other) => aligned(index, left, other));

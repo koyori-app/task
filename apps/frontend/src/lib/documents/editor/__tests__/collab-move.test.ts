@@ -405,6 +405,39 @@ describe('followPair', () => {
     kill(doc, at);
     gcLeaf(doc, long[1]);
     expect(followPair(doc, left, right)).toEqual({ from: short[0], to: short[1] });
+    // 端が 1 つでも、follow が上限で引けない短い枝の候補を返す
+    expect(follow(doc, left)).toBeNull();
+    expect(followPair(doc, left, null)).toEqual({ from: short[0], to: null });
+  });
+
+  it('片端の候補が上限で探し切れなければ、両端を別々に進めず null', () => {
+    const { doc, left, right } = twoEnds();
+    const [b, c, d] = [0, 1, 2].map(() => copyTo(doc, [left, right])) as [
+      [Y.ID, Y.ID],
+      [Y.ID, Y.ID],
+      [Y.ID, Y.ID],
+    ];
+    // 左端は 3 本の枝とも 12 回写し直され、B の先だけが生きている。幅優先は 1 段に 3 個ずつ使い、届かない
+    const ends = [b, c, d].map(([from], branch) => {
+      let at = from;
+      for (let hop = 0; hop < 12; hop += 1) {
+        const [next] = copyTo(doc, [at], true) as [Y.ID];
+        if (branch === 0 && hop === 0) gcLeaf(doc, at);
+        else kill(doc, at);
+        at = next;
+      }
+      if (branch > 0) kill(doc, at);
+      return at;
+    });
+    // 右端は B の写しが gc 済みで、C の写しだけが生きている
+    gcLeaf(doc, b[1]);
+    kill(doc, d[1]);
+    expect(follow(doc, left)).toEqual(ends[0]);
+    expect(follow(doc, right)).toEqual(c[1]);
+    expect(followPair(doc, left, right)).toBeNull();
+    expect(followPair(doc, right, left)).toBeNull();
+    // 端が 1 つなら、そろえる相手が無いので follow の葉を返す
+    expect(followPair(doc, left, null)).toEqual({ from: ends[0], to: null });
   });
 });
 
