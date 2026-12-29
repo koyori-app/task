@@ -50,7 +50,7 @@ impl From<project_custom_fields::Model> for ProjectCustomFieldResponse {
 #[derive(Debug, Clone, Validate, Serialize, Deserialize, ToSchema)]
 #[serde(try_from = "serde_json::Map<String, Value>")]
 pub struct SelectOption {
-    // utoipa はリテラルしか受けない。SELECT_OPTION_TEXT_MAX と同じ値
+    // utoipa はリテラルしか受けない。schema と validator の文言の 100 は SELECT_OPTION_TEXT_MAX と同じ値
     #[validate(length(
         min = 1,
         max = SELECT_OPTION_TEXT_MAX,
@@ -88,7 +88,7 @@ pub struct CreateCustomFieldRequest {
         nested
     )]
     #[schema(min_items = 1, max_items = 200)]
-    // SELECT_OPTIONS_MAX と同じ値
+    // schema と validator の文言の 200 は SELECT_OPTIONS_MAX と同じ値
     pub options: Option<Vec<SelectOption>>,
     #[serde(default)]
     pub is_required: bool,
@@ -104,7 +104,7 @@ pub struct UpdateCustomFieldRequest {
         nested
     )]
     #[schema(min_items = 1, max_items = 200)]
-    // SELECT_OPTIONS_MAX と同じ値
+    // schema と validator の文言の 200 は SELECT_OPTIONS_MAX と同じ値
     pub options: Option<Vec<SelectOption>>,
     pub is_required: Option<bool>,
     pub position: Option<i16>,
@@ -138,7 +138,7 @@ impl From<&project_custom_fields::Model> for CustomFieldDefinitionSummary {
     }
 }
 
-/// カスタムフィールドの値の上限（文字数）。全型に共通で、`select` 型の選択肢の `value` にも使う
+/// タスクに設定する値の上限（文字数。全ての型に共通）。選択肢の `value` は `SELECT_OPTION_TEXT_MAX` で、この内に収まる
 pub const MAX_CUSTOM_FIELD_VALUE_LEN: u64 = 10_000;
 /// `url` 型の値の上限（文字数）。型は項目の定義を引くまで分からないので service が見る
 pub const MAX_CUSTOM_FIELD_URL_LEN: usize = 2_048;
