@@ -536,16 +536,31 @@ export function blockOf(old: Y.ID[], moved: Map<number, Y.ID>, doc: Y.Doc): Move
   };
 }
 
-/** 記録を 1 件足す。古い記録（MOVE_TTL_MS より前）はここで消す。写しと同じトランザクションで呼ぶ */
+/**
+ * 記録を 1 件足す。自分の書いた古い記録（自分の時計で MOVE_TTL_MS より前）はここで消す。他の人の
+ * 記録は、その人の時計で書かれているので消さない。読み手が捨てる大きさ（MAX_LEAVES を超える）の
+ * 記録は書かない。写しと同じトランザクションで呼ぶ
+ */
 export function pushRecord(doc: Y.Doc, blocks: MoveBlock[]): void {
   if (blocks.length === 0) return;
+  const size = blocks.reduce((sum, block) => sum + block.runs.reduce((n, run) => n + run[3], 0), 0);
+  if (size > MAX_LEAVES) return;
   const moves = doc.getArray<MoveRecord>(MOVES_FIELD);
   const now = new Date().getTime();
-  const values: unknown[] = moves.toArray();
-  for (let i = values.length - 1; i >= 0; i -= 1) {
-    const at = (values[i] as { at?: unknown } | null)?.at;
-    if (typeof at === 'number' && at < now - MOVE_TTL_MS) moves.delete(i, 1);
+  const stale: number[] = [];
+  let i = 0;
+  for (let item = moves._start; item; item = item.right) {
+    if (item.deleted) continue;
+    const values = item.content.getContent() as unknown[];
+    values.forEach((value, k) => {
+      const at = (value as { at?: unknown } | null)?.at;
+      if (item.id.client === doc.clientID && typeof at === 'number' && at < now - MOVE_TTL_MS) {
+        stale.push(i + k);
+      }
+    });
+    i += values.length;
   }
+  for (const at of stale.reverse()) moves.delete(at, 1);
   moves.push([{ at: now, blocks }]);
 }
 
@@ -687,6 +702,9 @@ function sourceBlock(doc: Y.Doc, block: Block): Y.XmlElement | null {
   return null;
 }
 
+/** 手元の操作で消した葉（from）の代わりに、取り消しで戻す写し（to） */
+type Restore = { from: Y.ID[]; to: Y.ID };
+
 /**
  * 消す当て直しで消す葉。足された記録の「元」の系譜（根と、そこからたどれる写し）ごとに決める。
  * 系譜のどれかを手元の操作で消していれば、写しを全部消す（kills だけに入る）。
@@ -696,6 +714,7 @@ function sourceBlock(doc: Y.Doc, block: Block): Y.XmlElement | null {
 function planKills(doc: Y.Doc, index: Index, blocks: Block[]) {
   const kills: Y.ID[] = [];
   const doomed: Y.ID[] = [];
+  const restores: Restore[] = [];
   const roots = new Set<string>();
   /** id より先の写しを全部挙げる。visited は、輪になった壊れた記録で止まるため */
   const below = (id: Y.ID, visited = new Set<string>([key(id)])): Y.ID[] => {
@@ -713,7 +732,11 @@ function planKills(doc: Y.Doc, index: Index, blocks: Block[]) {
       if (roots.has(key(root))) continue;
       roots.add(key(root));
       const copies = below(root);
-      if ([root, ...copies].some((id) => userDeleted(doc, id))) {
+      const deleted = [root, ...copies].filter((id) => userDeleted(doc, id));
+      if (deleted.length > 0) {
+        // 残す写しを消す前に引く
+        const kept = heir(doc, root);
+        if (isLive(doc, kept)) restores.push({ from: deleted, to: kept });
         kills.push(...copies);
         continue;
       }
@@ -736,7 +759,7 @@ function planKills(doc: Y.Doc, index: Index, blocks: Block[]) {
     }
   }
   kills.push(...doomed);
-  return { kills, doomed };
+  return { kills, doomed, restores };
 }
 
 /** 写された範囲。記録の 1 段落ぶんか、整理で消す写しを「消す葉 → 残す葉」の写しと見たもの */
@@ -827,41 +850,45 @@ function planMoves(doc: Y.Doc, index: Index, { span, yBlock }: Span, taken: Set<
 
 /**
  * 控えた字（親の要素ごと消えた自分の字）のうち、この回に届いた記録が同じ段落の葉を写したものを移す。
- * 行き先は planMoves と同じく、並びを前へたどって最初に当たる写された葉の写しの直後。無ければ
- * 後ろへたどって最初に当たる葉の写しの手前。どちらも無ければ控えたままにする。
+ * 記録ごとに、planMoves と同じく写された範囲（head / tail）の中の字だけを移す。行き先は、並びを
+ * 前へたどって最初に当たるその記録の写された葉の写しの直後。無ければ後ろへたどって最初に当たる
+ * 葉の写しの手前。どちらも無ければ控えたままにする。
  * 字そのものが誰かの記録の「元」に入っていれば（相手が見て写した）、移さずに捨てる
  */
 function planLost(doc: Y.Doc, ledger: Ledger, index: Index, blocks: Block[]): Insert[] {
   if (ledger.lost.length === 0) return [];
-  const fresh = new Set(blocks.flatMap((block) => block.pairs.map(([from]) => key(from))));
   const inserts: Insert[] = [];
   ledger.lost = ledger.lost.filter(({ leaves }) => {
-    const copied = leaves.map(({ id }) => fresh.has(key(id)));
-    let run: Insert | null = null;
-    leaves.forEach((leaf, i) => {
-      if (copied[i]) {
-        run = null;
-        return;
-      }
-      if (leaf.char === null) return;
-      if (index.copies.has(key(leaf.id))) {
+    for (const leaf of leaves) if (index.copies.has(key(leaf.id))) leaf.char = null;
+    for (const block of blocks) {
+      const from = new Set(block.pairs.map(([id]) => key(id)));
+      const copied = leaves.map(({ id }) => from.has(key(id)));
+      const first = copied.indexOf(true);
+      const last = copied.lastIndexOf(true);
+      if (first < 0) continue;
+      let run: Insert | null = null;
+      leaves.forEach((leaf, i) => {
+        if (copied[i]) {
+          run = null;
+          return;
+        }
+        if (leaf.char === null) return;
+        if (!((i > first || block.head) && (i < last || block.tail))) return;
+        if (!run) {
+          const prev = copied.lastIndexOf(true, i);
+          const next = copied.indexOf(true, i);
+          const after = prev >= 0 ? follow(doc, leaves[prev]!.id) : null;
+          const before = !after && next >= 0 ? follow(doc, leaves[next]!.id) : null;
+          if (!after && !before) return;
+          run = { ids: [], text: '', after, before };
+          inserts.push(run);
+        }
+        run.ids.push(leaf.id);
+        // ID は UTF-16 の 1 単位ごとに振られる
+        run.text += leaf.char;
         leaf.char = null;
-        return;
-      }
-      if (!run) {
-        const prev = copied.lastIndexOf(true, i);
-        const next = copied.indexOf(true, i);
-        const after = prev >= 0 ? follow(doc, leaves[prev]!.id) : null;
-        const before = !after && next >= 0 ? follow(doc, leaves[next]!.id) : null;
-        if (!after && !before) return;
-        run = { ids: [], text: '', after, before };
-        inserts.push(run);
-      }
-      run.ids.push(leaf.id);
-      // ID は UTF-16 の 1 単位ごとに振られる
-      run.text += leaf.char;
-      leaf.char = null;
-    });
+      });
+    }
     return leaves.some(({ char }) => char !== null);
   });
   return inserts;
@@ -942,19 +969,59 @@ export function joinUndo(undoManager: Y.UndoManager, pairs: [Y.ID, Y.ID][]) {
   }
 }
 
+/** 区間の集まりから ids を抜く */
+function withoutIds(ranges: Ranges, ids: Y.ID[]): Ranges {
+  const drop = new Set(ids.map(key));
+  const kept: Y.ID[] = [];
+  ranges.clients.forEach((items, client) => {
+    for (const { clock, len } of items) {
+      for (let k = clock; k < clock + len; k += 1) {
+        if (!drop.has(`${client}:${k}`)) kept.push(Y.createID(client, k));
+      }
+    }
+  });
+  return rangesOf(kept);
+}
+
+/**
+ * 手元の操作で消した字の写しを当て直しで消したら、その字を消した取り消しの単位で、消した字を
+ * 写しに置き換える。取り消すと写しの段落へ戻る（元の字のままだと分割の前の段落へ戻り、
+ * 両方を残すと二重に戻る）。単位が見つからない字は何もしない
+ */
+export function joinUndoDeletions(undoManager: Y.UndoManager, restores: Restore[]) {
+  for (const { from, to } of restores) {
+    const unit = undoManager.undoStack.findLast((item) =>
+      from.some((id) => Y.isDeleted(item.deletions, id)),
+    );
+    if (!unit) continue;
+    unit.deletions = Y.mergeDeleteSets([withoutIds(unit.deletions, from), rangesOf([to])]);
+  }
+}
+
 /**
  * 当て直しを 1 つのトランザクションで書く。移す方を先に書く（行き先の葉が生きているうちに
  * 位置を解く）。origin は取り消しの追跡の対象でないので、取り消しの単位を作らず、やり直しの
  * 履歴も消さない
  */
-function write(doc: Y.Doc, inserts: Insert[], kills: Y.ID[], undoManager: Y.UndoManager | null) {
+function write(
+  doc: Y.Doc,
+  inserts: Insert[],
+  kills: Y.ID[],
+  undoManager: Y.UndoManager | null,
+  restores: Restore[] = [],
+) {
   if (inserts.length + kills.length === 0) return;
   let moved: [Y.ID, Y.ID][] = [];
+  // 取り消しで作り直せるよう、消す写しの中身を gc させない（UndoManager が追う削除と同じ扱い）
+  if (undoManager) for (const { to } of restores) itemOf(doc, to)!.keep = true;
   doc.transact(() => {
     moved = applyMoves(doc, inserts);
     for (const id of kills) remove(doc, id);
   }, REPAIR_ORIGIN);
-  if (undoManager) joinUndo(undoManager, moved);
+  if (undoManager) {
+    joinUndo(undoManager, moved);
+    joinUndoDeletions(undoManager, restores);
+  }
 }
 
 /**
@@ -973,7 +1040,7 @@ function repair(
   const theirs = blocks.filter((block) => block.by !== doc.clientID);
   // 自分の記録だけの回は何もしない
   if (theirs.length === 0) return [];
-  const { kills, doomed } = planKills(doc, index, blocks);
+  const { kills, doomed, restores } = planKills(doc, index, blocks);
   const spans: Span[] = [];
   for (const span of theirs) {
     const yBlock = sourceBlock(doc, span);
@@ -996,7 +1063,7 @@ function repair(
     insert.after = kept(insert.after);
     insert.before = kept(insert.before);
   }
-  write(doc, inserts, kills, undoManager);
+  write(doc, inserts, kills, undoManager, restores);
   return held;
 }
 

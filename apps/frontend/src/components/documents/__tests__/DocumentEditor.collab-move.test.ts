@@ -375,11 +375,48 @@ describe.each([false, true])(
         ['あい', 'うえ'],
       ]);
     });
+
+    it('エディタで消した字は、写しが消された後に取り消すと写しの段落へ戻る', async () => {
+      const p = await pair('abcd\n', 'none');
+      p.lower().commands.setTextSelection(5);
+      backspace(p.lower());
+      enterAt(p.upper(), 3);
+      await settle(p);
+      expect(both(p)).toEqual([
+        ['ab', 'c'],
+        ['ab', 'c'],
+      ]);
+      p.lower().commands.undo();
+      await settle(p);
+      expect(both(p)).toEqual([
+        ['ab', 'cd'],
+        ['ab', 'cd'],
+      ]);
+      p.lower().commands.redo();
+      await settle(p);
+      expect(both(p)).toEqual([
+        ['ab', 'c'],
+        ['ab', 'c'],
+      ]);
+    });
+
+    it('分けた後に前半の段落を消すと、前半へ打った字は写しへ移らずに一緒に消える', async () => {
+      const p = await pair('abcd\n', 'none');
+      p.lower().commands.insertContentAt(2, 'X');
+      enterAt(p.upper(), 3);
+      p.upper().commands.deleteRange({ from: 0, to: 4 });
+      expect(blocks(p.upper())).toEqual(['cd']);
+      await settle(p);
+      expect(both(p)).toEqual([['cd'], ['cd']]);
+    });
   },
 );
 
-/** 字を、文書の先頭の新しい段落へ写す（後半を残す分割の形）。whole は元のテキストごと消す */
-const copyToFront = (doc: Y.Doc, from: Y.ID, whole: boolean) => {
+/**
+ * 字を、文書の先頭の新しい段落へ写す（後半を残す分割の形）。whole は元のテキストごと消す。
+ * tail は、写した範囲の後ろに元の段落へ残る葉が無いこと（真なら、段落を丸ごと写した形）
+ */
+const copyToFront = (doc: Y.Doc, from: Y.ID, whole: boolean, tail = false) => {
   let to = from;
   doc.transact(() => {
     const item = Y.getItem(doc.store, from) as Y.Item;
@@ -392,7 +429,7 @@ const copyToFront = (doc: Y.Doc, from: Y.ID, whole: boolean) => {
     to = liveLeaves(block)[0]!;
     if (whole) (source.parent as Y.XmlElement).delete(0, 1);
     else source.delete(0, 1);
-    pushRecord(doc, [{ head: true, tail: false, runs: [[from.client, from.clock, to.clock, 1]] }]);
+    pushRecord(doc, [{ head: true, tail, runs: [[from.client, from.clock, to.clock, 1]] }]);
   });
   return to;
 };
@@ -509,7 +546,8 @@ describe('DocumentEditor: 分割の記録', () => {
       Y.applyUpdate(writer, Y.encodeStateAsUpdate(p.docs[0]));
       // テキストごと消す分割では、同時に打った字が親ごと消える。テキストを残す分割では、写した範囲の後ろに残る
       p.upper().commands.insertContentAt(positionOf(p.upper(), 'あ') + 1, 'x');
-      const second = copyToFront(writer, copies[kept]!, whole);
+      // テキストごと消す分割は、段落を丸ごと写した形（後ろに残る葉が無い）
+      const second = copyToFront(writer, copies[kept]!, whole, whole);
       await send(writer);
       // カーソルと範囲選択の端は、消えた葉からこの関数で写した先を引く
       expect(follow(p.docs[0], copies[kept]!)).toEqual(second);
@@ -816,17 +854,51 @@ describe('DocumentEditor: 分割の記録（境界）', () => {
     ]);
   });
 
-  it('長い段落を分けても、記録を書く時間は字数の 2 乗にならない', async () => {
+  it('長い段落を分けても、記録を書くときに写し先の段落の葉を読み直すのは段落ごとに 1 回', async () => {
     const half = 'あ'.repeat(30_000);
     const p = await pair(`${half}${half}\n`, 'none');
-    const started = performance.now();
-    enterAt(p.upper(), half.length + 1);
-    const took = performance.now() - started;
+    // 段落の葉は liveLeaves が要素の toArray から数える。葉ごとに読み直すと 3 万回を越える
+    const reads = vi.spyOn(Y.XmlElement.prototype, 'toArray');
+    try {
+      enterAt(p.upper(), half.length + 1);
+      expect(reads.mock.calls.length).toBeLessThan(100);
+    } finally {
+      reads.mockRestore();
+    }
     expect(p.docs[0].getArray(MOVES_FIELD).length).toBe(1);
     expect(texts(p.upper()).map((text) => text.length)).toEqual([half.length, half.length]);
-    // 葉ごとに写し先の段落を読み直すと、3 万字 × 3 万字で数秒を越える（直した後は 0.1 秒ほど）
-    expect(took).toBeLessThan(2_000);
   }, 120_000);
+
+  it('記録を足すときに消すのは、自分の書いた古い記録だけ。時計の進んだ人は他の人の記録を消さない', () => {
+    const [mine, theirs] = [new Y.Doc(), new Y.Doc()];
+    mine.clientID = 2;
+    theirs.clientID = 1;
+    createdDocs.push(mine, theirs);
+    const block = (clock: number) => [
+      { head: true, tail: true, runs: [[1, clock, 0, 1]] as [number, number, number, number][] },
+    ];
+    pushRecord(mine, block(0));
+    pushRecord(theirs, block(1));
+    Y.applyUpdate(mine, Y.encodeStateAsUpdate(theirs));
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date().getTime() + 11 * 60_000);
+      pushRecord(mine, block(2));
+    } finally {
+      vi.useRealTimers();
+    }
+    const runs = mine.getArray<{ blocks: { runs: number[][] }[] }>(MOVES_FIELD).toArray();
+    expect(runs.map((record) => record.blocks[0]!.runs[0]![1]).sort()).toEqual([1, 2]);
+  });
+
+  it('読み手が捨てる大きさの記録は書かない', () => {
+    const doc = new Y.Doc();
+    createdDocs.push(doc);
+    for (const length of [100_000, 100_001]) {
+      pushRecord(doc, [{ head: true, tail: true, runs: [[1, 0, 0, length]] }]);
+    }
+    expect(doc.getArray(MOVES_FIELD).length).toBe(1);
+  });
 });
 
 /** 文書が出した更新（中継で受けた分を除く） */
