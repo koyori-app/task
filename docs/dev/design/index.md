@@ -1,7 +1,7 @@
 ---
 title: 設計の記録
 description: 認可・認証・検索・Redis・共同編集・外部の forge との連携について、判断の理由と比較した案を残すページ
-updated: 2026-12-27
+updated: 2026-12-29
 sidebar:
   group:
     label: 設計の記録
@@ -18,4 +18,4 @@ sidebar:
 - ドキュメントの同時編集と版は[ドキュメントの共同編集](/dev/design/document-collab)に書く
 - BOT アカウントの認証と管理は[テナント BOT の認証と管理](/dev/design/tenant-bots)に書く
 - GitLab（gitlab.com と self-hosted）との連携は [GitLab 連携の設計](/dev/design/gitlab-integration)に書く
-- 認証と組織の管理をプロダクトから切り出す基盤は [Koyori Hub](/dev/design/koyori-hub)に書く
+- 認証と組織の管理をプロダクトから切り出す基盤の決定と理由は [Koyori Hub](/dev/design/koyori-hub)に書く。Hub とプロダクトの間の契約は [Koyori Hub の仕様](/dev/features/hub)に書く

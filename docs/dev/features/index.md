@@ -1,7 +1,7 @@
 ---
 title: 仕様
 description: 機能ごとの振る舞い、データ、API、認可、画面を書くページの案内
-updated: 2026-11-18
+updated: 2026-12-29
 sidebar:
   group:
     label: 仕様
@@ -16,3 +16,4 @@ sidebar:
 - [レビュー指摘管理](/dev/features/review-findings)と [Drive](/dev/features/drive)は、タスクの外にある機能を書く
 - [テナントの BOT アカウント](/dev/features/tenant-bots)は、テナントが持つ自動化用のアカウントを書く
 - [MCP サーバー](/dev/features/mcp)は、MCP クライアントからタスクを読み書きするエンドポイントを書く
+- [Koyori Hub](/dev/features/hub)は、認証と組織の管理を受け持つ基盤とプロダクトの間の契約を書く（未実装の設計案）
