@@ -621,7 +621,8 @@ describe('TaskGroupedList のサブタスクの初期展開', () => {
   });
 });
 
-describe('TaskGroupedList の暗黙の枝は画面に入った行から mount する', () => {
+// 100 行を mount するので、負荷 80 の下で 1 件 10 秒かかった（TASK-892）。unit の既定の 15 秒では足りない
+describe('TaskGroupedList の暗黙の枝は画面に入った行から mount する', { timeout: 60_000 }, () => {
   const BranchStub = defineComponent({
     name: 'TaskSubtaskBranch',
     props: { parentTask: { type: Object, required: true }, implicit: Boolean },
