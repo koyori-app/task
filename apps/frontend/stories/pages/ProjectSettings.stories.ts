@@ -274,7 +274,7 @@ export const MemberReadOnly: Story = {
     await expect(canvas.findByRole('heading', { name: '一般' })).resolves.toBeInTheDocument();
     await expect(
       canvas.findByText(
-        '名前・説明・アイコンを変更できるのは、テナントのオーナーと Admin だけです。',
+        '名前・説明・アイコン・完了時の進捗を変更できるのは、テナントのオーナーと Admin だけです。',
       ),
     ).resolves.toBeInTheDocument();
     await expect(canvas.queryByRole('button', { name: '変更を保存' })).toBeNull();
@@ -534,6 +534,25 @@ export const NotFound: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await expect(canvas.findByText('プロジェクトが見つかりません')).resolves.toBeInTheDocument();
+  },
+};
+
+/** 上限を超えた名前と説明は、送らずに欄の下へ理由を出す */
+export const TooLong: Story = {
+  name: '名前と説明が上限を超える',
+  beforeEach: mockFetch(),
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement.ownerDocument.body);
+    const user = userEvent.setup();
+    await user.click(await page.findByLabelText('名前'));
+    await user.paste('a'.repeat(256));
+    await user.click(page.getByLabelText('説明'));
+    await user.paste('あ'.repeat(10_001));
+    await user.click(page.getByRole('button', { name: '変更を保存' }));
+    await expect(
+      page.findByText('名前は 255 文字以内で入力してください'),
+    ).resolves.toBeInTheDocument();
+    await expect(page.getByText('説明は 10,000 文字以内で入力してください')).toBeInTheDocument();
   },
 };
 

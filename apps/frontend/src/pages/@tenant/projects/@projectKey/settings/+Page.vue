@@ -3,6 +3,7 @@ import { Loader2 } from '@lucide/vue';
 import { computed } from 'vue';
 import { usePageContext } from 'vike-vue/usePageContext';
 
+import IntegrationCallbackErrors from '@/components/projects/IntegrationCallbackErrors.vue';
 import ProjectSettingsView from '@/components/projects/ProjectSettingsView.vue';
 import { useResolvedProjectId } from '@/composables/useResolvedProjectId';
 import { useResolvedTenantId } from '@/composables/useResolvedTenantId';
@@ -46,6 +47,9 @@ const isNotFound = computed(() => isTenantNotFound.value || isProjectNotFound.va
 
 <template>
   <div class="mx-auto flex w-full max-w-5xl flex-col gap-6 py-6">
+    <!-- プロジェクトを切り替えたら前の理由を消す（下の ProjectSettingsView と同じ事情） -->
+    <IntegrationCallbackErrors :key="`${tenantDisplayId}/${projectKey}`" />
+
     <div v-if="isLoading" class="flex justify-center py-16">
       <Loader2 class="h-8 w-8 animate-spin text-muted-foreground" />
     </div>

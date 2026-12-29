@@ -112,6 +112,7 @@ mod tests {
             is_public: false,
             public_attachments: false,
             public_reviews: false,
+            auto_progress_on_done: false,
         }
     }
 
