@@ -40,6 +40,27 @@ pub fn pinned_client_builder(host: &str, addrs: &[SocketAddr]) -> ClientBuilder 
         .pool_max_idle_per_host(0)
 }
 
+/// 外との通信の失敗を、ログに出せる固定の分類にする。
+///
+/// `reqwest::Error` の表示は応答のステータス行の理由句（相手の自由記述）を含むので、そのまま出さない。
+pub fn failure_kind(error: &anyhow::Error) -> String {
+    let Some(error) = error.downcast_ref::<reqwest::Error>() else {
+        return "error response".into();
+    };
+    if let Some(status) = error.status() {
+        format!("http status {}", status.as_u16())
+    } else if error.is_connect() {
+        // 接続のタイムアウトは is_timeout() も真になるので先に見る
+        "connect".into()
+    } else if error.is_timeout() {
+        "timeout".into()
+    } else if error.is_decode() {
+        "invalid response body".into()
+    } else {
+        "transport".into()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -47,6 +68,11 @@ mod tests {
 
     /// 1 回だけ 200 を返すサーバーを立て、ポートを返す。
     async fn serve_once() -> u16 {
+        serve_response_once(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await
+    }
+
+    async fn serve_response_once(response: &'static [u8]) -> u16 {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -60,9 +86,7 @@ mod tests {
                 }
                 request.extend_from_slice(&chunk[..count]);
             }
-            let _ = stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
-                .await;
+            let _ = stream.write_all(response).await;
         });
         port
     }
@@ -101,5 +125,32 @@ mod tests {
 
         let error = result.expect_err("固定していないホストへは繋がない");
         assert!(error.is_connect(), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn failure_kind_omits_the_reason_phrase() {
+        let port = serve_response_once(
+            b"HTTP/1.1 502 code=secret-code\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let client = pinned_client_builder("pinned.invalid", &loopback(port))
+            .build()
+            .unwrap();
+
+        let error = client
+            .get(format!("http://pinned.invalid:{port}/"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap_err();
+
+        // 前提: reqwest の表示には理由句が入る
+        assert!(error.to_string().contains("secret-code"), "{error}");
+        assert_eq!(failure_kind(&error.into()), "http status 502");
+        assert_eq!(
+            failure_kind(&anyhow::anyhow!("token endpoint: secret-code")),
+            "error response"
+        );
     }
 }

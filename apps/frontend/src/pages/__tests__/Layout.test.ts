@@ -2,9 +2,15 @@ import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
 import { mount, flushPromises, enableAutoUnmount } from '@vue/test-utils';
 import { VueQueryPlugin, QueryClient } from '@tanstack/vue-query';
 import { createPinia } from 'pinia';
-import { h } from 'vue';
+import { h, ref } from 'vue';
 
 import { useOperationStates } from '@/composables/useOperationStates';
+import {
+  holdSessionRedirect,
+  sessionExpired,
+  sessionRedirectOnHold,
+  sessionRestored,
+} from '@/lib/api-vue-query';
 import { useTenantStore } from '@/stores/tenant';
 import Layout from '../+Layout.vue';
 
@@ -291,6 +297,116 @@ describe('+Layout', () => {
     expect(queryClient.getQueryState(['get', '/v1/auth/me'])?.status).toBe('error');
     expect(wrapper.text()).toContain(unverified.email);
     expect(wrapper.find('app-tenant-rail-stub').exists()).toBe(false);
+  });
+
+  // 共同編集が未保存を残して元のアカウントを待つ間に、別のタブでメール未確認のアカウントへ替わった
+  it('移動を止める画面がある間は、/me がメール未確認に替わっても本文を差し替えない', async () => {
+    let user = mockUser;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify(user), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+      ),
+    );
+    const queryClient = newQueryClient();
+    const wrapper = mountLayout('/my-tasks', queryClient);
+    await flushPromises();
+    expect(wrapper.text()).toContain('ページ本体');
+
+    const release = holdSessionRedirect(() => true);
+    user = { ...mockUser, email: 'other@example.com', email_verified: false };
+    await queryClient.refetchQueries({ queryKey: ['get', '/v1/auth/me'] });
+    await flushPromises();
+    expect(wrapper.text()).toContain('ページ本体');
+    expect(wrapper.text()).not.toContain('other@example.com');
+
+    // 止める画面が無くなれば、メール未確認の案内に替える
+    release();
+    await flushPromises();
+    expect(wrapper.text()).not.toContain('ページ本体');
+    expect(wrapper.text()).toContain('other@example.com');
+  });
+
+  // 登録したままの画面の hold が偽に替わる（共同編集が送り直せない終わりの状態に入った）
+  it('移動を止める画面の hold が偽に替われば、登録が残っていてもメール未確認の案内に替える', async () => {
+    const user = { ...mockUser, email: 'other@example.com', email_verified: false };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify(user), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+      ),
+    );
+    const held = ref(true);
+    const release = holdSessionRedirect(() => held.value);
+    const wrapper = mountLayout('/my-tasks');
+    await flushPromises();
+    expect(wrapper.text()).toContain('ページ本体');
+
+    held.value = false;
+    await flushPromises();
+    expect(wrapper.text()).not.toContain('ページ本体');
+    expect(wrapper.text()).toContain('other@example.com');
+    release();
+  });
+
+  it('セッション切れの帯は、移動を止めている間だけサインインを促す文言と新しいタブのリンクになる', async () => {
+    stubSignedIn();
+    const wrapper = mountLayout('/my-tasks');
+    await flushPromises();
+    sessionExpired.value = true;
+    sessionRedirectOnHold.value = true;
+    await flushPromises();
+    expect(wrapper.text()).toContain('別のタブでサインインし直すと、未保存の変更を保存します');
+    expect(wrapper.text()).not.toContain('サインイン画面へ移動します');
+    const link = wrapper.get('a[href="/signin"]');
+    expect(link.attributes('target')).toBe('_blank');
+    expect(link.text()).toBe('サインイン画面を開く');
+
+    sessionRedirectOnHold.value = false;
+    await flushPromises();
+    expect(wrapper.text()).toContain('セッションが切れました。サインイン画面へ移動します。');
+    expect(wrapper.find('a[href="/signin"]').exists()).toBe(false);
+    sessionRestored();
+  });
+
+  // 未保存の共同編集が止めている間は、/me の 401 でも移動しない（下の [401, '/signin'] の対照）
+  it('/me が 401 でも、移動を止める画面がある間は移動せず、止めなくなったら移動する', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
+    let held = true;
+    const release = holdSessionRedirect(() => held);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify({ message: 'rejected' }), {
+            status: 401,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+      ),
+    );
+
+    const wrapper = mountLayout('/my-tasks');
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(assignSpy).not.toHaveBeenCalled();
+    expect(wrapper.text()).toContain('別のタブでサインインし直すと、未保存の変更を保存します');
+
+    held = false;
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(assignSpy).toHaveBeenCalledExactlyOnceWith('/signin');
+
+    release();
+    sessionRestored();
+    vi.useRealTimers();
+    assignSpy.mockRestore();
   });
 
   // 2FA の途中や停止中のセッションは /me が 403 を返す。接続エラーと誤認して留めない

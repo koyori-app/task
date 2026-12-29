@@ -300,7 +300,7 @@ const renderedDescription = useRenderedDescription(
 
 /** 版の原文をそのまま保存する（空の版は clear_description になる） */
 function restoreDescription(body: string) {
-  onSaveDescription(body || null, { preserveWhitespace: true });
+  onSaveDescription(body || null);
 }
 
 const similarQuery = useSimilarTasks({
@@ -437,6 +437,7 @@ function onDeleteDialogCancel(event: Event) {
             :tenant-display-id="tenantDisplayId"
             :project-key="projectKey"
             :task-title="displayTask.title"
+            :task-updated-at="displayTask.updated_at"
           />
         </template>
         <!-- 題の上の行: このタスクを実装する PR（リポジトリ欄には出さない） -->

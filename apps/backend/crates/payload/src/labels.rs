@@ -40,6 +40,8 @@ pub struct CreateLabelRequest {
     #[validate(length(min = 1, max = 100))]
     pub name: String,
     #[serde(default)]
+    #[validate(length(max = 1_000))]
+    #[schema(max_length = 1_000)]
     pub description: String,
     #[validate(regex(path = "common::validation::COLOR_REGEX"))]
     pub color: String,
@@ -52,6 +54,8 @@ pub struct CreateLabelRequest {
 pub struct UpdateLabelRequest {
     #[validate(length(min = 1, max = 100))]
     pub name: Option<String>,
+    #[validate(length(max = 1_000))]
+    #[schema(max_length = 1_000)]
     pub description: Option<String>,
     #[validate(regex(path = "common::validation::COLOR_REGEX"))]
     pub color: Option<String>,
@@ -77,6 +81,8 @@ pub struct LabelExportItem {
     pub name: String,
     #[validate(regex(path = "common::validation::COLOR_REGEX"))]
     pub color: String,
+    #[validate(length(max = 1_000))]
+    #[schema(max_length = 1_000)]
     pub description: String,
     /// 欄が無ければ（絵文字を足す前に書き出したファイル）、`overwrite` でも今の絵文字を残す。
     /// `null` なら絵文字を外す

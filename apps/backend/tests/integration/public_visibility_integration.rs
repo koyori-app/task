@@ -948,6 +948,7 @@ async fn public_task_forge_hides_links_from_private_project_repositories() {
             false,
             None,
             || async { Err(anyhow::anyhow!("取り直さない")) },
+            |_| async { Ok(true) },
         )
         .await
         .expect("apply pull request");

@@ -338,11 +338,11 @@ pub async fn update_status(
     }
     if demoting_done {
         // 完了でなくなったので、このステータスに居るタスクの完了時刻と担当者の完了を消す。
-        tasks::Entity::update_many()
-            .col_expr(
-                tasks::Column::CompletedAt,
-                Expr::value(Option::<chrono::DateTime<chrono::Utc>>::None),
-            )
+        let update = tasks::Entity::update_many().col_expr(
+            tasks::Column::CompletedAt,
+            Expr::value(Option::<chrono::DateTime<chrono::Utc>>::None),
+        );
+        crate::task_progress::apply_many(update, true, false, project.auto_progress_on_done)
             .filter(tasks::Column::StatusId.eq(id))
             .filter(tasks::Column::DeletedAt.is_null())
             .exec(&txn)
@@ -351,14 +351,14 @@ pub async fn update_status(
         crate::task_completion::reset_assignee_completions_in_status(&txn, id).await?;
     }
     if becomes_done && !was_done {
-        tasks::Entity::update_many()
-            .col_expr(
-                tasks::Column::CompletedAt,
-                Expr::expr(Func::coalesce([
-                    Expr::col(tasks::Column::CompletedAt),
-                    Expr::current_timestamp(),
-                ])),
-            )
+        let update = tasks::Entity::update_many().col_expr(
+            tasks::Column::CompletedAt,
+            Expr::expr(Func::coalesce([
+                Expr::col(tasks::Column::CompletedAt),
+                Expr::current_timestamp(),
+            ])),
+        );
+        crate::task_progress::apply_many(update, false, true, project.auto_progress_on_done)
             .filter(tasks::Column::StatusId.eq(id))
             .filter(tasks::Column::DeletedAt.is_null())
             .exec(&txn)
@@ -538,10 +538,15 @@ pub async fn delete_status(
                 Expr::value(Option::<chrono::DateTime<chrono::Utc>>::None),
             )
         };
-        update
-            .filter(tasks::Column::StatusId.eq(id))
-            .exec(&txn)
-            .await?;
+        crate::task_progress::apply_many(
+            update,
+            status.is_done(),
+            target_status.is_done(),
+            project.auto_progress_on_done,
+        )
+        .filter(tasks::Column::StatusId.eq(id))
+        .exec(&txn)
+        .await?;
     }
     project_statuses::Entity::delete_by_id(id)
         .exec(&txn)
