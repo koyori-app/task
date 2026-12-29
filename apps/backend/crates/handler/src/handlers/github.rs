@@ -23,6 +23,7 @@ use job::github_issue_sync::{self, GithubIssueSyncJob};
 use job::github_webhook::{self, GithubWebhookJob};
 use payload::github::*;
 use service::forge::integration;
+use service::forge::webhook_headers;
 pub(crate) use service::github::connection::{
     integration_already_connected, settings_redirect_url,
 };
@@ -1477,6 +1478,7 @@ pub async fn select_authorized_github_installation(
     summary = "GitHub Webhook 受信",
     responses(
         (status = 200, description = "受信成功"),
+        (status = 400, description = "配信 ID のヘッダーか本文が不正"),
         (status = 403, description = "署名不一致"),
         (status = 413, description = "本文が大きすぎる"),
         GithubAppDisabled,
@@ -1496,15 +1498,11 @@ pub async fn github_webhook(
         return Err(AppError::Forbidden);
     }
 
-    let event = headers
-        .get("X-GitHub-Event")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("unknown")
-        .to_string();
-    let delivery_id = headers
-        .get("X-GitHub-Delivery")
-        .and_then(|v| v.to_str().ok())
+    let raw_header = |name: &str| headers.get(name).map(|v| v.as_bytes());
+    let delivery_id = webhook_headers::delivery_id(raw_header("X-GitHub-Delivery"))
+        .map_err(|_| AppError::BadRequest)?
         .map(str::to_owned);
+    let event = webhook_headers::event_name(raw_header("X-GitHub-Event")).to_string();
 
     let payload: serde_json::Value =
         serde_json::from_slice(&body).map_err(|_| AppError::BadRequest)?;

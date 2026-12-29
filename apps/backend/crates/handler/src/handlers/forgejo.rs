@@ -32,6 +32,7 @@ use forge_core::Repository;
 use job::github_webhook::{self, GithubWebhookJob};
 use payload::forgejo::*;
 use service::forge::integration::{self, FORGEJO_HOST, Integration};
+use service::forge::webhook_headers;
 use service::forgejo::client::{
     ForgejoError, HookEvent, NewHook, bot_client, delete_webhook_best_effort, saved_user_token,
     user_client,
@@ -680,7 +681,7 @@ async fn current_repository_names(
     description = "`X-Forgejo-Signature` が一致した連携だけにジョブを積む。処理しない event・action は 200 で捨てる",
     responses(
         (status = 200, description = "受信成功"),
-        (status = 400, description = "本文が読めない"),
+        (status = 400, description = "配信 ID のヘッダーか本文が不正"),
         (status = 403, description = "署名不一致・該当する連携なし"),
         (status = 413, description = "本文が大きすぎる"),
     )
@@ -710,7 +711,11 @@ pub async fn forgejo_webhook(
         return Err(AppError::Forbidden);
     }
 
-    let event = header(EVENT_HEADER).unwrap_or("unknown").to_string();
+    let raw_header = |name: &str| headers.get(name).map(|v| v.as_bytes());
+    let delivery_id = webhook_headers::delivery_id(raw_header(DELIVERY_HEADER))
+        .map_err(|_| AppError::BadRequest)?
+        .map(str::to_owned);
+    let event = webhook_headers::event_name(raw_header(EVENT_HEADER)).to_string();
     let Some(forge_event) =
         webhook_events::normalize(host_url, &event, &body).map_err(|_| AppError::BadRequest)?
     else {
@@ -734,7 +739,6 @@ pub async fn forgejo_webhook(
         }
     }
 
-    let delivery_id = header(DELIVERY_HEADER).map(str::to_owned);
     for row in matched {
         let job = GithubWebhookJob {
             integration_id: row.id,

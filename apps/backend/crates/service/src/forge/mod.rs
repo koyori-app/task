@@ -15,5 +15,6 @@ pub mod pull_requests;
 pub mod repository;
 pub mod task_forge;
 pub mod task_refs;
+pub mod webhook_headers;
 
 pub mod review_effects;

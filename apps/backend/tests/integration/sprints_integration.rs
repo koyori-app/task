@@ -686,6 +686,36 @@ async fn sprint_operations_keep_their_results() {
     assert_eq!(r.status(), StatusCode::CONFLICT);
 }
 
+/// 1 回の割り当ては 100 件まで。101 件は 400 で、どのタスクも割り当てない
+#[tokio::test]
+async fn assign_accepts_at_most_100_tasks() {
+    let mut app = TestApp::new().await;
+    let (_, tp) = setup_project(&mut app).await;
+    let todo = create_status(&app, &tp, "Todo", false).await;
+    let sprint = create_sprint(&app, &tp, "Limit").await;
+    let path = format!("{}/{sprint}/tasks", sprints_base(&tp));
+    let mut ids = Vec::new();
+    for i in 0..101 {
+        ids.push(create_task(&app, &tp, todo, &format!("task {i}")).await);
+    }
+
+    let rejected = app
+        .post_json_with_session(&path, serde_json::json!({ "task_ids": ids }))
+        .await;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    let rejected: serde_json::Value = rejected.json().await.expect("error json");
+    assert_eq!(rejected["message"], "task_ids: 1〜100 件で指定してください");
+    assert_eq!(sprint_of(&app, ids[0]).await, None);
+    assert_eq!(sprint_of(&app, ids[100]).await, None);
+
+    let assigned = app
+        .post_json_with_session(&path, serde_json::json!({ "task_ids": ids[..100] }))
+        .await;
+    assert_eq!(assigned.status(), StatusCode::OK);
+    let assigned: serde_json::Value = assigned.json().await.expect("tasks json");
+    assert_eq!(assigned.as_array().expect("tasks").len(), 100);
+}
+
 /// 期間は 92 日まで。上限より長い既存のスプリントは、バーンダウンを直近の 93 点だけ返す
 #[tokio::test]
 async fn sprint_period_is_capped() {
