@@ -34,7 +34,7 @@ import {
   Trash2,
 } from '@lucide/vue';
 import { Button } from '@koyori-app/ui-vue';
-import { type Editor, Extension, type Range } from '@tiptap/core';
+import { type Editor, Extension, getMarkRange, type Range } from '@tiptap/core';
 import { Collaboration } from '@tiptap/extension-collaboration';
 import { CollaborationCaret } from '@tiptap/extension-collaboration-caret';
 import DragHandle from '@tiptap/extension-drag-handle-vue-3';
@@ -44,6 +44,7 @@ import { BubbleMenu } from '@tiptap/vue-3/menus';
 import { PluginKey, type EditorState } from '@tiptap/pm/state';
 import {
   type Component,
+  computed,
   h,
   onBeforeUnmount,
   type Ref,
@@ -86,6 +87,7 @@ import {
   applyEmbedChoice,
   EMBED_CHOICES,
   EmbedPaste,
+  embedPasteKey,
   type EmbedChoice,
   type EmbedPasteState,
 } from '@/lib/documents/editor/embed-paste';
@@ -122,6 +124,22 @@ type MenuState<T> = {
   clientRect: (() => DOMRect | null) | null;
 };
 
+/** 選択を動かすキーなら移動の向き（1 = 次、-1 = 前）、違えば 0 */
+function menuStep(event: KeyboardEvent): 1 | -1 | 0 {
+  if (event.key === 'ArrowDown') return 1;
+  if (event.key === 'ArrowUp') return -1;
+  // 変換中の Tab は IME が変換候補の移動に使う。修飾キー付きの Tab はブラウザーや OS の操作
+  if (
+    event.key === 'Tab' &&
+    !event.isComposing &&
+    !event.ctrlKey &&
+    !event.metaKey &&
+    !event.altKey
+  )
+    return event.shiftKey ? -1 : 1;
+  return 0;
+}
+
 function suggestionMenu<T>(state: ShallowRef<MenuState<T> | null>, selected: Ref<number>) {
   return () => {
     let query: string | null = null;
@@ -156,9 +174,10 @@ function suggestionMenu<T>(state: ShallowRef<MenuState<T> | null>, selected: Ref
         const current = state.value;
         if (!current) return false;
         const count = current.items.length;
-        if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-          if (count === 0) return true;
-          const step = event.key === 'ArrowDown' ? 1 : -1;
+        const step = menuStep(event);
+        if (step !== 0) {
+          // 選ぶ候補が無い間の Tab は、表のセルの移動やリストの字下げに渡す
+          if (count === 0) return event.key !== 'Tab';
           selected.value = (selected.value + step + count) % count;
           return true;
         }
@@ -174,7 +193,27 @@ function suggestionMenu<T>(state: ShallowRef<MenuState<T> | null>, selected: Ref
   };
 }
 
-// 変換中の日本語入力と、コードの中では開かない
+/** `pos` の字が、リンクの文字のうち URL そのものの部分（貼った URL など）にあるか */
+function insideBareUrl(state: EditorState, pos: number) {
+  const type = state.schema.marks.link;
+  if (!type) return false;
+  const $pos = state.doc.resolve(pos);
+  const mark = $pos.parent.childAfter($pos.parentOffset).node?.marks.find((m) => m.type === type);
+  const href = mark?.attrs.href as string | undefined;
+  if (!mark || !href) return false;
+  const range = getMarkRange($pos, type, mark.attrs);
+  if (!range) return false;
+  // 同じ URL の隣り合うリンクは 1 つにまとまるので（`[資料](url)` の直後に url を貼るなど）、文字の中を探す
+  const text = state.doc.textBetween(range.from, range.to);
+  const offset = pos - range.from;
+  for (let at = text.indexOf(href); at >= 0; at = text.indexOf(href, at + 1)) {
+    if (at <= offset && offset < at + href.length) return true;
+  }
+  return false;
+}
+
+// 変換中の日本語入力と、コードの中では開かない。URL を貼ったときのメニューが出ている間も開かない。
+// 文字が URL そのもののリンクの中の `@` や `/` は URL の一部なので、メニューを閉じた後も開かない
 const allowSuggestion = ({
   editor: target,
   state,
@@ -183,7 +222,11 @@ const allowSuggestion = ({
   editor: Editor;
   state: EditorState;
   range: Range;
-}) => !target.view.composing && !state.doc.resolve(range.from).parent.type.spec.code;
+}) =>
+  !target.view.composing &&
+  !state.doc.resolve(range.from).parent.type.spec.code &&
+  !embedPasteKey.getState(state) &&
+  !insideBareUrl(state, range.from);
 
 const slash = shallowRef<MenuState<SlashItem> | null>(null);
 const slashSelected = ref(0);
@@ -251,6 +294,16 @@ const MentionSuggestion = Extension.create({
       }),
     ];
   },
+});
+
+// 読み上げる文字。同名の候補へ移っても変わるように、位置を添える
+const menuSelection = computed(() => {
+  // `/(@` のように両方が開いているときは、候補がある側を読む
+  const [menu, index] = slash.value?.items.length
+    ? [slash.value, slashSelected.value]
+    : [mention.value, mentionSelected.value];
+  const item = menu?.items[index];
+  return menu && item ? `${item.label}（${index + 1} / ${menu.items.length}）` : '';
 });
 
 // ---- 埋め込める URL を貼ったときのメニュー ----
@@ -736,6 +789,11 @@ defineExpose({ getMarkdown, focus, selectionText, scrollTo, setMarkdown });
     <DragHandle v-if="editor && !disabled" :editor="editor" class="doc-editor__drag-handle">
       <GripVertical class="size-4" aria-hidden="true" />
     </DragHandle>
+
+    <!-- フォーカスは本文に残るので、選んでいる候補を読み上げに伝える -->
+    <p class="sr-only" aria-live="polite" data-menu-selection>
+      {{ menuSelection }}
+    </p>
 
     <DocumentSlashMenu
       v-if="slash"
