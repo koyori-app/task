@@ -6415,7 +6415,7 @@
             "description": "受信成功"
           },
           "400": {
-            "description": "本文が読めない",
+            "description": "配信 ID のヘッダーか本文が不正",
             "content": {
               "application/json": {
                 "schema": {
@@ -6729,7 +6729,7 @@
             "description": "受信成功"
           },
           "400": {
-            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "description": "配信 ID のヘッダーか本文が不正",
             "content": {
               "application/json": {
                 "schema": {
@@ -11578,6 +11578,16 @@
               "type": "string",
               "format": "uuid"
             }
+          },
+          {
+            "name": "X-Collab-User",
+            "in": "header",
+            "description": "この要求を出した共同編集のセッションの利用者。認証した利用者と違えば 403",
+            "required": false,
+            "schema": {
+              "type": ["string", "null"],
+              "format": "uuid"
+            }
           }
         ],
         "responses": {
@@ -11620,19 +11630,11 @@
             }
           },
           "403": {
-            "description": "この操作は許可されていません",
+            "description": "この操作は許可されていません。`X-Collab-User` が認証した利用者と違う（`collab-user-mismatch`）",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "description": "API 共通のエラー応答ボディ。",
-                  "required": ["message"],
-                  "properties": {
-                    "message": {
-                      "type": "string",
-                      "example": "internal-error"
-                    }
-                  }
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -11710,6 +11712,16 @@
               "type": "string",
               "format": "uuid"
             }
+          },
+          {
+            "name": "X-Collab-User",
+            "in": "header",
+            "description": "この要求を出した共同編集のセッションの利用者。認証した利用者と違えば 403",
+            "required": false,
+            "schema": {
+              "type": ["string", "null"],
+              "format": "uuid"
+            }
           }
         ],
         "requestBody": {
@@ -11762,19 +11774,11 @@
             }
           },
           "403": {
-            "description": "この操作は許可されていません",
+            "description": "この操作は許可されていません。`X-Collab-User` が認証した利用者と違う（`collab-user-mismatch`）",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "description": "API 共通のエラー応答ボディ。",
-                  "required": ["message"],
-                  "properties": {
-                    "message": {
-                      "type": "string",
-                      "example": "internal-error"
-                    }
-                  }
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -11863,6 +11867,16 @@
               "type": "string",
               "format": "uuid"
             }
+          },
+          {
+            "name": "X-Collab-User",
+            "in": "header",
+            "description": "この要求を出した共同編集のセッションの利用者。認証した利用者と違えば 403",
+            "required": false,
+            "schema": {
+              "type": ["string", "null"],
+              "format": "uuid"
+            }
           }
         ],
         "requestBody": {
@@ -11908,19 +11922,11 @@
             }
           },
           "403": {
-            "description": "この操作は許可されていません",
+            "description": "この操作は許可されていません。`X-Collab-User` が認証した利用者と違う（`collab-user-mismatch`）",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "description": "API 共通のエラー応答ボディ。",
-                  "required": ["message"],
-                  "properties": {
-                    "message": {
-                      "type": "string",
-                      "example": "internal-error"
-                    }
-                  }
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -12144,6 +12150,16 @@
               "type": "string",
               "format": "uuid"
             }
+          },
+          {
+            "name": "X-Collab-User",
+            "in": "header",
+            "description": "この要求を出した共同編集のセッションの利用者。認証した利用者と違えば 403",
+            "required": false,
+            "schema": {
+              "type": ["string", "null"],
+              "format": "uuid"
+            }
           }
         ],
         "requestBody": {
@@ -12196,19 +12212,11 @@
             }
           },
           "403": {
-            "description": "この操作は許可されていません",
+            "description": "この操作は許可されていません。`X-Collab-User` が認証した利用者と違う（`collab-user-mismatch`）",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "description": "API 共通のエラー応答ボディ。",
-                  "required": ["message"],
-                  "properties": {
-                    "message": {
-                      "type": "string",
-                      "example": "internal-error"
-                    }
-                  }
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -12242,7 +12250,7 @@
             }
           },
           "413": {
-            "description": "本文が大きすぎる、またはクォータを超えます",
+            "description": "Markdown が 1 MiB を超える（`document-too-large`）、またはクォータか要求の大きさの上限を超えます（`content-too-large`）",
             "content": {
               "application/json": {
                 "schema": {
@@ -12297,6 +12305,16 @@
               "type": "string",
               "format": "uuid"
             }
+          },
+          {
+            "name": "X-Collab-User",
+            "in": "header",
+            "description": "この要求を出した共同編集のセッションの利用者。認証した利用者と違えば 403",
+            "required": false,
+            "schema": {
+              "type": ["string", "null"],
+              "format": "uuid"
+            }
           }
         ],
         "requestBody": {
@@ -12311,7 +12329,7 @@
         },
         "responses": {
           "200": {
-            "description": "振った番号",
+            "description": "振った番号（同じ `request_id` の再送には、最初に振った番号）",
             "content": {
               "application/json": {
                 "schema": {
@@ -12349,19 +12367,11 @@
             }
           },
           "403": {
-            "description": "この操作は許可されていません",
+            "description": "この操作は許可されていません。`X-Collab-User` が認証した利用者と違う（`collab-user-mismatch`）",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "description": "API 共通のエラー応答ボディ。",
-                  "required": ["message"],
-                  "properties": {
-                    "message": {
-                      "type": "string",
-                      "example": "internal-error"
-                    }
-                  }
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -14477,9 +14487,28 @@
       "get": {
         "tags": ["Tenant Invitations"],
         "summary": "保留中の招待一覧",
-        "description": "期限切れの招待も返す（再送で期限を延ばせるため）。新しい順。",
+        "description": "期限切れの招待も返す（再送で期限を延ばせるため。最新の期限から 30 日を過ぎると掃除で消える）。作成日時と ID の降順。",
         "operationId": "list_invitations",
         "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "1 回で返す件数。既定は 20、範囲は 1〜100。",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
           {
             "name": "tenant_id",
             "in": "path",
@@ -14493,20 +14522,17 @@
         ],
         "responses": {
           "200": {
-            "description": "保留中の招待",
+            "description": "保留中の招待（既定 20 件・最大 100 件）",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/TenantInvitationResponse"
-                  }
+                  "$ref": "#/components/schemas/TenantInvitationListResponse"
                 }
               }
             }
           },
           "400": {
-            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "description": "`cursor` か `limit` が正しくありません",
             "content": {
               "application/json": {
                 "schema": {
@@ -29244,14 +29270,17 @@
           {
             "name": "q",
             "in": "query",
+            "description": "検索語。trim 後に空、255 文字を超える、NUL を含む、空白で分けた語が 30 を超える、\n`@名` の語が 10 を超える、のどれかで 400",
             "required": true,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "maxLength": 255
             }
           },
           {
             "name": "limit",
             "in": "query",
+            "description": "最大件数。100 を超える値は 100 に丸める",
             "required": false,
             "schema": {
               "type": "integer",
@@ -29262,6 +29291,7 @@
           {
             "name": "offset",
             "in": "query",
+            "description": "読み飛ばす件数",
             "required": false,
             "schema": {
               "type": "integer",
@@ -29420,7 +29450,7 @@
           {
             "name": "title",
             "in": "query",
-            "description": "比較するタイトル。trim 後に空、または 255 文字を超えると 400",
+            "description": "比較するタイトル。trim 後に空、255 文字を超える、NUL を含む、のどれかで 400",
             "required": true,
             "schema": {
               "type": "string"
@@ -33628,6 +33658,142 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/forge/issue/push": {
+      "post": {
+        "tags": ["Tasks"],
+        "summary": "取り込み元 Issue への反映をもう一度要求",
+        "description": "直らない失敗でやめた書き戻し（`issue.push_failed_at`）を、タスクを変えずにもう一度要求する。結果は `GET .../forge` の `issue` に出る",
+        "operationId": "retry_task_issue_push",
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "path",
+            "description": "テナントID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "プロジェクトID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "タスクID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "書き戻しを要求しました"
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "ログインまたはセッションが必要です",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "この操作は許可されていません",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "リソースが見つかりません",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "反映待ち（issue-push-pending）、または反映に失敗していない（issue-push-not-failed）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -40889,7 +41055,9 @@
             "items": {
               "type": "string",
               "format": "uuid"
-            }
+            },
+            "maxItems": 100,
+            "minItems": 1
           }
         }
       },
@@ -41484,9 +41652,19 @@
         "type": "object",
         "required": ["epoch", "schema", "update"],
         "properties": {
+          "client_id": {
+            "type": ["string", "null"],
+            "format": "uuid",
+            "description": "送り手のセッションの ID。サーバーはこの単位で新しい 16 個の要求の記録を残す"
+          },
           "epoch": {
             "type": "string",
             "format": "uuid"
+          },
+          "request_id": {
+            "type": ["string", "null"],
+            "format": "uuid",
+            "description": "この更新の要求 ID。同じ ID の再送には、預からずに最初に振った `seq` を返す"
           },
           "schema": {
             "type": "integer",
@@ -41720,7 +41898,9 @@
             "items": {
               "type": "string",
               "format": "uuid"
-            }
+            },
+            "maxItems": 100,
+            "minItems": 1
           },
           "scopes": {
             "type": "array",
@@ -41735,7 +41915,10 @@
         "required": ["body"],
         "properties": {
           "body": {
-            "type": "string"
+            "type": "string",
+            "description": "本文。空白だけの本文は 400 になる",
+            "maxLength": 65536,
+            "minLength": 1
           },
           "members_only": {
             "type": "boolean",
@@ -41810,7 +41993,8 @@
             "type": "string"
           },
           "description": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 1000
           },
           "icon_emoji": {
             "type": ["string", "null"]
@@ -41828,7 +42012,8 @@
         "required": ["name", "due_date"],
         "properties": {
           "description": {
-            "type": ["string", "null"]
+            "type": ["string", "null"],
+            "maxLength": 10000
           },
           "due_date": {
             "type": "string",
@@ -41855,7 +42040,9 @@
             "items": {
               "type": "string",
               "format": "uuid"
-            }
+            },
+            "maxItems": 100,
+            "minItems": 1
           },
           "scopes": {
             "type": "array",
@@ -41946,7 +42133,8 @@
         "required": ["name"],
         "properties": {
           "description": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 10000
           },
           "icon_emoji": {
             "type": ["string", "null"]
@@ -41958,7 +42146,8 @@
             "type": ["string", "null"]
           },
           "name": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 255
           }
         }
       },
@@ -42020,7 +42209,8 @@
             "example": "2026-06-14"
           },
           "goal": {
-            "type": ["string", "null"]
+            "type": ["string", "null"],
+            "maxLength": 10000
           },
           "name": {
             "type": "string"
@@ -42195,7 +42385,8 @@
         "required": ["display_id", "name"],
         "properties": {
           "description": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 10000
           },
           "display_id": {
             "type": "string"
@@ -42204,7 +42395,8 @@
             "type": "string"
           },
           "name": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 255
           }
         }
       },
@@ -42218,10 +42410,13 @@
           },
           "logged_minutes": {
             "type": "integer",
-            "format": "int32"
+            "format": "int32",
+            "maximum": 1440,
+            "minimum": 1
           },
           "note": {
-            "type": ["string", "null"]
+            "type": ["string", "null"],
+            "maxLength": 2000
           }
         }
       },
@@ -42366,7 +42561,9 @@
             "format": "uuid"
           },
           "value": {
-            "type": ["string", "null"]
+            "type": ["string", "null"],
+            "description": "値。`url` 型のフィールドでは 2,048 文字までで、超えると 400 になる",
+            "maxLength": 10000
           }
         }
       },
@@ -43773,7 +43970,8 @@
             "type": "string"
           },
           "description": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 1000
           },
           "icon_emoji": {
             "type": ["string", "null"],
@@ -45012,9 +45210,14 @@
           "tenant_id",
           "key",
           "is_personal",
-          "inherit_tenant_members"
+          "inherit_tenant_members",
+          "auto_progress_on_done"
         ],
         "properties": {
+          "auto_progress_on_done": {
+            "type": "boolean",
+            "description": "タスクが完了へ入ったときに進捗を 100% にし、再開したときに元へ戻すか。\nこの欄を返さない旧いサーバーの応答は「しない」として読む"
+          },
           "description": {
             "type": "string"
           },
@@ -47045,6 +47248,16 @@
             "type": "boolean",
             "description": "タスク側の変更が GitHub へまだ反映されていない"
           },
+          "push_failed_at": {
+            "type": ["string", "null"],
+            "format": "date-time",
+            "description": "タスク側の変更をホストが受け付けず、書き戻しをやめた時刻。書き戻しの成功か Issue の内容の取り込みで null に戻る"
+          },
+          "push_failure_status": {
+            "type": ["integer", "null"],
+            "format": "int32",
+            "description": "書き戻しをやめたときのホストの HTTP 状態コード。GitLab で同期の対象でなくなった Issue（機密など）は null"
+          },
           "repo_name": {
             "type": "string"
           },
@@ -47693,6 +47906,27 @@
           }
         ]
       },
+      "TenantInvitationListResponse": {
+        "type": "object",
+        "required": ["invitations", "total", "next_cursor"],
+        "properties": {
+          "invitations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TenantInvitationResponse"
+            }
+          },
+          "next_cursor": {
+            "type": ["string", "null"]
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "カーソルの位置にかかわらず、テナントの招待の総数（期限切れを含む）。",
+            "minimum": 0
+          }
+        }
+      },
       "TenantInvitationResponse": {
         "type": "object",
         "description": "保留中の招待。トークン（とそのハッシュ）は含めない。",
@@ -48037,7 +48271,10 @@
         "required": ["body"],
         "properties": {
           "body": {
-            "type": "string"
+            "type": "string",
+            "description": "本文。空白だけの本文は 400 になる",
+            "maxLength": 65536,
+            "minLength": 1
           }
         }
       },
@@ -48150,7 +48387,8 @@
             "type": ["string", "null"]
           },
           "description": {
-            "type": ["string", "null"]
+            "type": ["string", "null"],
+            "maxLength": 1000
           },
           "icon_emoji": {
             "type": ["string", "null"]
@@ -48179,7 +48417,8 @@
             "type": "boolean"
           },
           "description": {
-            "type": ["string", "null"]
+            "type": ["string", "null"],
+            "maxLength": 10000
           },
           "due_date": {
             "type": ["string", "null"],
@@ -48246,6 +48485,10 @@
       "UpdateProjectRequest": {
         "type": "object",
         "properties": {
+          "auto_progress_on_done": {
+            "type": ["boolean", "null"],
+            "description": "タスクが完了へ入ったときに進捗を 100% にし、再開したときに元へ戻すか。\n切り替えても、今あるタスクの進捗は変えない。省略か `null` なら変えない"
+          },
           "clear_icon_emoji": {
             "type": "boolean"
           },
@@ -48253,7 +48496,8 @@
             "type": "boolean"
           },
           "description": {
-            "type": ["string", "null"]
+            "type": ["string", "null"],
+            "maxLength": 10000
           },
           "icon_emoji": {
             "type": ["string", "null"]
@@ -48266,7 +48510,8 @@
             "description": "テナントのメンバーを継承するか。変えられるのはプロジェクトのメンバーを変えられる人\n（テナントのオーナー、プロジェクトの Admin、プロジェクトに入れるテナントの Admin）だけ"
           },
           "name": {
-            "type": ["string", "null"]
+            "type": ["string", "null"],
+            "maxLength": 255
           }
         }
       },
@@ -48290,7 +48535,8 @@
             "example": "2026-06-14"
           },
           "goal": {
-            "type": ["string", "null"]
+            "type": ["string", "null"],
+            "maxLength": 10000
           },
           "name": {
             "type": ["string", "null"]
@@ -48550,7 +48796,8 @@
             "description": "絵文字を外して未設定に戻す。`icon_emoji` より優先する"
           },
           "description": {
-            "type": ["string", "null"]
+            "type": ["string", "null"],
+            "maxLength": 10000
           },
           "icon_emoji": {
             "type": ["string", "null"],
@@ -48561,7 +48808,8 @@
             "description": "data URL を受け付ける場合も DB 行と一覧レスポンスを膨らませない上限を設ける。"
           },
           "name": {
-            "type": ["string", "null"]
+            "type": ["string", "null"],
+            "maxLength": 255
           }
         }
       },
@@ -48577,10 +48825,13 @@
           },
           "logged_minutes": {
             "type": ["integer", "null"],
-            "format": "int32"
+            "format": "int32",
+            "maximum": 1440,
+            "minimum": 1
           },
           "note": {
-            "type": ["string", "null"]
+            "type": ["string", "null"],
+            "maxLength": 2000
           }
         }
       },

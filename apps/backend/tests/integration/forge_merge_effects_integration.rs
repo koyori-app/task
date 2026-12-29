@@ -12,7 +12,7 @@
 // - `Closed` のリンクと副作用: マージ時点のイベント本文に `Closes KEY-N` が残っていれば完了する。`manual` はマージ時刻以前に作られた `closes = true` の行だけが完了判定に加わる
 // - 複数参照元: マージ時のイベントでは現在行ではなくイベント固有の集合を参照元ごとに集計する（現在行にだけある参照は完了しない）
 
-use crate::common::TestApp;
+use crate::common::{TestApp, progress_of, set_auto_progress, set_progress};
 use crate::forge_commit_links_integration::{
     Fixture, REPO_NAME, REPO_OWNER, insert_project, insert_status, insert_task, setup,
 };
@@ -1022,9 +1022,16 @@ async fn merge_across_projects_moves_each_task_to_its_own_default_done() {
     let (b_done, _) = insert_done_statuses(&app, b_project).await;
     let b_task = insert_task(&app, b_project, b_status, fx.owner_id, 1).await;
     let body = format!("Closes {}-1\nCloses {b_key}-1", fx.key);
+    // 進捗を 100% にするのは、設定が有効なプロジェクトのタスクだけ（TASK-686）
+    set_auto_progress(&app.state.db, fx.tp.project_id, true).await;
+    for task in [a_task, b_task] {
+        set_progress(&app.state.db, task, 37, None).await;
+    }
     deliver_opened(&app, &fx, 83, &body).await;
     assert!(deliver_merge(&app, &fx, 83, &body).await);
 
+    assert_eq!(progress_of(&app.state.db, a_task).await, (100, Some(37)));
+    assert_eq!(progress_of(&app.state.db, b_task).await, (37, None));
     for (task, status) in [(a_task, done), (b_task, b_done)] {
         let row = task_row(&app, task).await;
         assert_eq!(row.status_id, status);
@@ -1082,6 +1089,49 @@ async fn merge_holding_task_rows_does_not_block_foreign_key_checks() {
         let row = task_row(&app, task).await;
         assert_eq!(row.status_id, done);
         assert!(row.completed_at.is_some());
+    }
+
+    forget_github_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
+
+/// マージ時の完了にもリンクと同じ上限がかかり、51 件目の参照は完了しない（TASK-875）。
+// serial: GITHUB_API_BASE_URL を差し替えるため、他の GitHub テストと並列に走らせない。
+#[serial_test::serial]
+#[tokio::test]
+async fn merge_completion_stops_at_the_reference_limit() {
+    let _mock_server = github_mock().await;
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let (done, _) = insert_done_statuses(&app, fx.tp.project_id).await;
+    let mut tasks = Vec::new();
+    for seq in 1..=51 {
+        tasks.push(insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, seq).await);
+    }
+    let body: String = (1..=51)
+        .map(|seq| format!("Closes {}-{seq}\n", fx.key))
+        .collect();
+    let closed = merged(
+        pr_payload(
+            fx.installation_id,
+            "closed",
+            875,
+            "feat",
+            Some(&body),
+            "2026-10-01T00:10:00Z",
+        ),
+        "2026-10-01T00:10:00Z",
+    );
+    deliver(&app, &fx, &closed).await.expect("closed merged");
+
+    for (index, task) in tasks.iter().enumerate() {
+        let expected = if index < 50 { done } else { fx.status_id };
+        assert_eq!(
+            task_row(&app, *task).await.status_id,
+            expected,
+            "{} 件目",
+            index + 1
+        );
     }
 
     forget_github_mock();

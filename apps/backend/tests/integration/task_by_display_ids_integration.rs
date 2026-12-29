@@ -305,6 +305,7 @@ async fn insert_project(app: &TestApp, tenant_id: Uuid, id: Uuid, key: &str) {
         is_public: Set(false),
         public_attachments: Set(false),
         public_reviews: Set(false),
+        auto_progress_on_done: Set(false),
     }
     .insert(&app.state.db)
     .await

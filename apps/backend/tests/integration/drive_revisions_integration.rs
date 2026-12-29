@@ -127,6 +127,107 @@ async fn revision_editors_are_the_senders_of_updates() {
     fx.cleanup(&[&user_b]).await;
 }
 
+/// 受理済みの最新より古い seq を flush しても、その seq より先の更新を送った人は版に載らない。
+/// 先の人は、その更新を含む次の flush の版に載る（上書きの窓をまたいでも）。
+#[tokio::test]
+#[serial_test::serial(drive)]
+async fn revision_editors_stop_at_the_flushed_seq() {
+    let app = TestApp::new_with_drive_config(|config| {
+        config.revision_roll_window = Duration::from_secs(2);
+    })
+    .await;
+    let fx = Fixture::with_app(app, "before\n").await;
+    let a = fx.owner().await;
+    let (user_b, b) = fx.member().await;
+    let base = full_state(&base_doc());
+    let epoch = a.open(&base).await;
+    let s10 = a.update_ok(&epoch, &paragraph_update(&base, 2, "A")).await;
+    a.flush_ok(&epoch, s10, "ten\n").await;
+    let first = a.revisions().await;
+
+    let s11 = a.update_ok(&epoch, &paragraph_update(&base, 3, "A")).await;
+    let s12 = b.update_ok(&epoch, &paragraph_update(&base, 4, "B")).await;
+    a.flush_ok(&epoch, s11, "eleven\n").await;
+    let second = a.revisions().await;
+    assert_eq!(second[0]["id"], first[0]["id"], "窓の中なので同じ版");
+    assert_eq!(revision_body(&a, &second[0]["id"]).await, "eleven\n");
+    assert_eq!(
+        editor_ids(&second[0]),
+        vec![fx.owner.id.to_string()],
+        "seq=12 を送った B は、seq=11 の本文の版に載らない"
+    );
+
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    a.flush_ok(&epoch, s12, "twelve\n").await;
+    let third = a.revisions().await;
+    assert_eq!(third.len(), second.len() + 1);
+    assert_eq!(revision_body(&a, &third[0]["id"]).await, "twelve\n");
+    assert_eq!(
+        editor_ids(&third[0]),
+        vec![user_b.id.to_string()],
+        "seq=12 の本文の版は、flush した A ではなく B のもの"
+    );
+    assert_eq!(editor_ids(&third[1]), vec![fx.owner.id.to_string()]);
+
+    fx.cleanup(&[&user_b]).await;
+}
+
+/// 途中の seq の flush の前後の両方に更新を持つ人は、両方の版に載る。
+#[tokio::test]
+#[serial_test::serial(drive)]
+async fn editor_on_both_sides_of_a_partial_flush_is_in_both_revisions() {
+    let app = TestApp::new_with_drive_config(|config| {
+        config.revision_roll_window = Duration::ZERO;
+    })
+    .await;
+    let fx = Fixture::with_app(app, "before\n").await;
+    let a = fx.owner().await;
+    let (user_b, b) = fx.member().await;
+    let base = full_state(&base_doc());
+    let epoch = a.open(&base).await;
+    a.update_ok(&epoch, &paragraph_update(&base, 2, "A")).await;
+    let s2 = b.update_ok(&epoch, &paragraph_update(&base, 3, "B")).await;
+    let s3 = b.update_ok(&epoch, &paragraph_update(&base, 4, "B")).await;
+    a.flush_ok(&epoch, s2, "two\n").await;
+    let mut both = vec![fx.owner.id.to_string(), user_b.id.to_string()];
+    both.sort();
+    assert_eq!(editor_ids(&a.revisions().await[0]), both);
+
+    a.flush_ok(&epoch, s3, "three\n").await;
+    let revisions = a.revisions().await;
+    assert_eq!(revision_body(&a, &revisions[0]["id"]).await, "three\n");
+    assert_eq!(editor_ids(&revisions[0]), vec![user_b.id.to_string()]);
+    assert_eq!(editor_ids(&revisions[1]), both);
+
+    fx.cleanup(&[&user_b]).await;
+}
+
+/// 本文が変わらず版を作らない flush は、編集者を次の版へ残す。
+#[tokio::test]
+#[serial_test::serial(drive)]
+async fn unchanged_flush_keeps_editors_for_the_next_revision() {
+    let app = TestApp::new_with_drive_config(|config| {
+        config.revision_roll_window = Duration::ZERO;
+    })
+    .await;
+    let fx = Fixture::with_app(app, "same\n").await;
+    let a = fx.owner().await;
+    let (user_b, b) = fx.member().await;
+    let base = full_state(&base_doc());
+    let epoch = a.open(&base).await;
+    let seq = b.update_ok(&epoch, &paragraph_update(&base, 2, "B")).await;
+    b.flush_ok(&epoch, seq, "same\n").await;
+    assert!(a.revisions().await.is_empty());
+
+    let seq = a.update_ok(&epoch, &paragraph_update(&base, 3, "A")).await;
+    a.flush_ok(&epoch, seq, "changed\n").await;
+    let mut both = vec![fx.owner.id.to_string(), user_b.id.to_string()];
+    both.sort();
+    assert_eq!(editor_ids(&a.revisions().await[0]), both);
+
+    fx.cleanup(&[&user_b]).await;
+}
+
 /// 外部の `PUT /content` は毎回新しい版を作り、その後の flush は別の版になる。
 #[tokio::test]
 #[serial_test::serial(drive)]
