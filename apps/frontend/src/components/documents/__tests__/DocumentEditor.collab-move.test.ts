@@ -3,11 +3,14 @@ import { Fragment, Slice } from '@tiptap/pm/model';
 import { TextSelection } from '@tiptap/pm/state';
 import { flushPromises } from '@vue/test-utils';
 import { describe, expect, it, vi } from 'vitest';
+import { yUndoPluginKey } from '@tiptap/y-tiptap';
 import * as Y from 'yjs';
 
 import { COLLAB_FIELD } from '@/lib/documents/editor/codec';
 import {
   MOVES_FIELD,
+  MOVE_TTL_MS,
+  OTHERS_GRACE_MS,
   follow,
   followPair,
   liveLeaves,
@@ -398,6 +401,31 @@ describe.each([false, true])(
         ['ab', 'c'],
         ['ab', 'c'],
       ]);
+    });
+
+    it('範囲を消した後に分割が届いても、取り消しの単位の削除を組み直すのは単位ごとに 1 回', async () => {
+      const p = await pair(`${'あ'.repeat(2_000)}\n`, 'none');
+      p.lower().commands.deleteRange({ from: 1_001, to: 2_001 });
+      // 字ごとに組み直すと、消した字数（1,000）の回数だけ書き換わり、全体で字数の 2 乗になる
+      const unit = yUndoPluginKey.getState(p.lower().state)!.undoManager.undoStack.at(-1)!;
+      let deletions = unit.deletions;
+      let writes = 0;
+      Object.defineProperty(unit, 'deletions', {
+        get: () => deletions,
+        set: (value: typeof deletions) => {
+          writes += 1;
+          deletions = value;
+        },
+      });
+      enterAt(p.upper(), 501);
+      await settle(p);
+      const cut = ['あ'.repeat(500), 'あ'.repeat(500)];
+      expect(both(p)).toEqual([cut, cut]);
+      expect(writes).toBe(1);
+      p.lower().commands.undo();
+      await settle(p);
+      const whole = ['あ'.repeat(500), 'あ'.repeat(1_500)];
+      expect(both(p)).toEqual([whole, whole]);
     });
 
     it('分けた後に前半の段落を消すと、前半へ打った字は写しへ移らずに一緒に消える', async () => {
@@ -869,7 +897,7 @@ describe('DocumentEditor: 分割の記録（境界）', () => {
     expect(texts(p.upper()).map((text) => text.length)).toEqual([half.length, half.length]);
   }, 120_000);
 
-  it('記録を足すときに消すのは、自分の書いた古い記録だけ。時計の進んだ人は他の人の記録を消さない', () => {
+  it('記録を足すときに、自分の古い記録は 10 分で、他の人の記録は 1 日の余裕を足してから消す', () => {
     const [mine, theirs] = [new Y.Doc(), new Y.Doc()];
     mine.clientID = 2;
     theirs.clientID = 1;
@@ -880,15 +908,26 @@ describe('DocumentEditor: 分割の記録（境界）', () => {
     pushRecord(mine, block(0));
     pushRecord(theirs, block(1));
     Y.applyUpdate(mine, Y.encodeStateAsUpdate(theirs));
+    const clocks = () =>
+      mine
+        .getArray<{ blocks: { runs: number[][] }[] }>(MOVES_FIELD)
+        .toArray()
+        .map((record) => record.blocks[0]!.runs[0]![1])
+        .sort();
+    const start = new Date().getTime();
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
-      vi.setSystemTime(new Date().getTime() + 11 * 60_000);
+      // 時計の進んだ人でも、書かれて間もない他の人の記録は消さない
+      vi.setSystemTime(start + 11 * 60_000);
       pushRecord(mine, block(2));
+      expect(clocks()).toEqual([1, 2]);
+      // 閉じた接続の記録も、1 日と 10 分を過ぎれば消える
+      vi.setSystemTime(start + MOVE_TTL_MS + OTHERS_GRACE_MS + 60_000);
+      pushRecord(mine, block(3));
+      expect(clocks()).toEqual([3]);
     } finally {
       vi.useRealTimers();
     }
-    const runs = mine.getArray<{ blocks: { runs: number[][] }[] }>(MOVES_FIELD).toArray();
-    expect(runs.map((record) => record.blocks[0]!.runs[0]![1]).sort()).toEqual([1, 2]);
   });
 
   it('読み手が捨てる大きさの記録は書かない', () => {

@@ -24,6 +24,8 @@ import * as Y from 'yjs';
 
 export const MOVES_FIELD = 'collabMoves';
 export const MOVE_TTL_MS = 600_000;
+/** 他の人の記録を消すまでに足す余裕。その人の時計がこれより遅れていなければ、書かれて間もない記録を消さない */
+export const OTHERS_GRACE_MS = 86_400_000;
 /** 当て直しの origin。取り消しの単位を作らず、手元の削除の一覧にも入れない */
 export const REPAIR_ORIGIN = 'collab-move-repair';
 /** 写しをたどる回数の上限 */
@@ -538,7 +540,8 @@ export function blockOf(old: Y.ID[], moved: Map<number, Y.ID>, doc: Y.Doc): Move
 
 /**
  * 記録を 1 件足す。自分の書いた古い記録（自分の時計で MOVE_TTL_MS より前）はここで消す。他の人の
- * 記録は、その人の時計で書かれているので消さない。読み手が捨てる大きさ（MAX_LEAVES を超える）の
+ * 記録は、その人の時計で書かれているので、OTHERS_GRACE_MS の余裕を足してから消す（閉じた接続の
+ * 記録も、これで誰かが消す）。読み手が捨てる大きさ（MAX_LEAVES を超える）の
  * 記録は書かない。写しと同じトランザクションで呼ぶ
  */
 export function pushRecord(doc: Y.Doc, blocks: MoveBlock[]): void {
@@ -554,7 +557,8 @@ export function pushRecord(doc: Y.Doc, blocks: MoveBlock[]): void {
     const values = item.content.getContent() as unknown[];
     values.forEach((value, k) => {
       const at = (value as { at?: unknown } | null)?.at;
-      if (item.id.client === doc.clientID && typeof at === 'number' && at < now - MOVE_TTL_MS) {
+      const grace = item.id.client === doc.clientID ? 0 : OTHERS_GRACE_MS;
+      if (typeof at === 'number' && at < now - MOVE_TTL_MS - grace) {
         stale.push(i + k);
       }
     });
@@ -986,15 +990,24 @@ function withoutIds(ranges: Ranges, ids: Y.ID[]): Ranges {
 /**
  * 手元の操作で消した字の写しを当て直しで消したら、その字を消した取り消しの単位で、消した字を
  * 写しに置き換える。取り消すと写しの段落へ戻る（元の字のままだと分割の前の段落へ戻り、
- * 両方を残すと二重に戻る）。単位が見つからない字は何もしない
+ * 両方を残すと二重に戻る）。単位が見つからない字は何もしない。
+ * 単位ごとにまとめて 1 回で組み直す（字ごとに組み直すと、消した字数の 2 乗になる）
  */
-export function joinUndoDeletions(undoManager: Y.UndoManager, restores: Restore[]) {
+function joinUndoDeletions(undoManager: Y.UndoManager, restores: Restore[]) {
+  type Unit = Y.UndoManager['undoStack'][number];
+  const found = new Map<Unit, { from: Y.ID[]; to: Y.ID[] }>();
   for (const { from, to } of restores) {
     const unit = undoManager.undoStack.findLast((item) =>
       from.some((id) => Y.isDeleted(item.deletions, id)),
     );
     if (!unit) continue;
-    unit.deletions = Y.mergeDeleteSets([withoutIds(unit.deletions, from), rangesOf([to])]);
+    const ids = found.get(unit) ?? { from: [], to: [] };
+    found.set(unit, ids);
+    ids.from.push(...from);
+    ids.to.push(to);
+  }
+  for (const [unit, { from, to }] of found) {
+    unit.deletions = Y.mergeDeleteSets([withoutIds(unit.deletions, from), rangesOf(to)]);
   }
 }
 
