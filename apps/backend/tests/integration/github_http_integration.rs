@@ -532,6 +532,7 @@ async fn insert_project_in_tenant(app: &TestApp, tenant_id: Uuid) -> TestTenantP
         is_public: Set(false),
         public_attachments: Set(false),
         public_reviews: Set(false),
+        auto_progress_on_done: Set(false),
     }
     .insert(&app.state.db)
     .await
@@ -1997,6 +1998,7 @@ async fn github_http_integration_suite() {
             is_public: Set(false),
             public_attachments: Set(false),
             public_reviews: Set(false),
+            auto_progress_on_done: sea_orm::ActiveValue::Set(false),
         }
         .insert(&app.state.db)
         .await
@@ -3159,6 +3161,7 @@ async fn insert_personal_project(
         is_public: Set(false),
         public_attachments: Set(false),
         public_reviews: Set(false),
+        auto_progress_on_done: Set(false),
     }
     .insert(&app.state.db)
     .await
