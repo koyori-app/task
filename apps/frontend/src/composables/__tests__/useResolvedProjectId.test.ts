@@ -80,6 +80,14 @@ describe('useResolvedProjectId', () => {
     expect(getMock).not.toHaveBeenCalled();
   });
 
+  it('一覧でない応答では、落ちずに未解決のままにする', async () => {
+    getMock.mockResolvedValue({ data: { tasks: [], total: 0 }, error: undefined } as never);
+    const { get, flush } = mountComposable(TENANT_UUID, 'ENG');
+    await flush();
+    expect(get().projectId.value).toBeNull();
+    expect(get().isError.value).toBe(false);
+  });
+
   it('プロジェクト一覧取得失敗時は isError を立てる', async () => {
     getMock.mockImplementation(async () => {
       throw new Error('server error');

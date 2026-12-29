@@ -18,7 +18,8 @@ export function useResolvedProjectId(
 
   const projectId = computed<ProjectUuid | null>(() => {
     const projects = projectsQuery.data.value;
-    if (!projects || !resolvedProjectKey.value) return null;
+    // 一覧でない応答（取り違えた偽の応答など）では解決しない。find が無く描画ごと落ちるのを防ぐ
+    if (!Array.isArray(projects) || !resolvedProjectKey.value) return null;
     const id = projects.find(
       (project: ProjectResponse) => project.key === resolvedProjectKey.value,
     )?.id;

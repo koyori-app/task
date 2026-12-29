@@ -34,6 +34,40 @@ const isListTenantsUrl = (url: string) => {
   }
 };
 
+/** テナント配下のプロジェクト一覧（`GET /v1/tenants/{tenant_id}/projects`）。詳細のオーバーレイが project key を UUID に解決する */
+const isListProjectsUrl = (url: string) =>
+  /\/v1\/tenants\/[^/]+\/projects\/?$/.test(new URL(url, 'http://localhost').pathname);
+
+const isMyTasksUrl = (url: string) =>
+  new URL(url, 'http://localhost').pathname.endsWith('/users/me/tasks');
+
+const sampleProjects = [
+  {
+    id: 'proj-1',
+    key: 'FE',
+    name: 'フロントエンド',
+    description: '',
+    tenant_id: TENANT_UUID,
+    is_personal: false,
+  },
+  {
+    id: 'proj-2',
+    key: 'BE',
+    name: 'バックエンド',
+    description: '',
+    tenant_id: TENANT_UUID,
+    is_personal: false,
+  },
+  {
+    id: 'proj-personal',
+    key: 'P',
+    name: '個人 Inbox',
+    description: '',
+    tenant_id: TENANT_UUID,
+    is_personal: true,
+  },
+];
+
 const jsonResponse = (data: unknown, status = 200) =>
   new Response(JSON.stringify(data), {
     status,
@@ -98,6 +132,10 @@ function createMockFetch(overrides: MockOptions = {}) {
     }
     if (overrides.rejectTasks) throw new TypeError('Failed to fetch');
     if (overrides.hang) return new Promise<Response>(() => {});
+    if (isListProjectsUrl(url)) return jsonResponse(sampleProjects);
+    // タスクの一覧の形は、その口にだけ返す。他の口（詳細のオーバーレイが引くタスクの詳細など）に
+    // 返すと、一覧を待つ部品が配列でない値を受けて描画ごと落ちる
+    if (!isMyTasksUrl(url)) return jsonResponse({ message: 'not found' }, 404);
     const tasks = overrides.tasks ?? sampleTasks;
     const requestUrl = new URL(url, 'http://localhost');
     const limit = Number(requestUrl.searchParams.get('limit') ?? 50);
