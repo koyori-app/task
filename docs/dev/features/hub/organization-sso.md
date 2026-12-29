@@ -57,9 +57,9 @@ sidebar:
 
 Hub が、利用者の入力したパスワードを LDAP で組織の Active Directory に確かめる形である。Samba の Active Directory も相手にできる。パスワードを確かめるのは組織の Active Directory で、Hub はパスワードもそのハッシュも保存しない。
 
-この形では、組織の Active Directory に任せるのはパスワードの確認だけである。2FA と再認証は、Hub の中の要素のうち TOTP とパスキーで行う。再認証は、Active Directory のパスワードの打ち直しでも通せる。
+この形では、組織の Active Directory に任せるのはパスワードの確認だけである。2FA と再認証は、Hub の中の要素のうち TOTP とパスキーで行う。再認証は、Active Directory のパスワードの打ち直しでも通せる。この形の人は再認証に使える手段を持つので、[再認証なしで最初の TOTP を登録できる例外](/dev/features/hub/sessions#再認証に数える資格情報)に当たらず、設定の画面から最初の TOTP を足すときも、Active Directory のパスワードで再認証してから登録する。
 
-この形の人が Hub に持つ TOTP とパスキーには、個人のアカウントと同じ規則が掛かる。[2FA の判定](/dev/features/hub/sessions#2fa-の判定)、[再認証に数える資格情報](/dev/features/hub/sessions#再認証に数える資格情報)、[資格情報の登録と削除](/dev/features/hub/sessions#資格情報の登録と削除)、[パスキーとホスト名](/dev/features/hub/sessions#パスキーとホスト名)の各節である。個人のアカウントと違うのはパスワードだけで、Hub のパスワードの代わりに、Active Directory のパスワードをログインと再認証に使う。
+この形の人が Hub に持つ TOTP とパスキーには、個人のアカウントと同じ規則が掛かる。[2FA の判定](/dev/features/hub/sessions#2fa-の判定)、[再認証に数える資格情報](/dev/features/hub/sessions#再認証に数える資格情報)、[2FA の要素の確認](/dev/features/hub/sessions#2fa-の要素の確認)、[資格情報の登録と削除](/dev/features/hub/sessions#資格情報の登録と削除)、[パスキーとホスト名](/dev/features/hub/sessions#パスキーとホスト名)の各節である。個人のアカウントと違うのはパスワードだけで、Hub のパスワードの代わりに、Active Directory のパスワードをログインと再認証に使う。
 
 ### つなぎ方の比較
 
