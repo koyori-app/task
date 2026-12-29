@@ -352,13 +352,13 @@ fn provider_email_verified(provider_slug: &str, provider_info: &ProviderUserInfo
     }
 }
 
-/// provider へ送る HTTP クライアント。Forgejo はリダイレクトを追わない（許可の一覧の instance が
+/// provider へ送る HTTP クライアント。self-hosted の GitLab と Forgejo はリダイレクトを追わない（許可の一覧の instance が
 /// 一覧の外や内部のアドレスへ転送しても、そこへ client secret やトークンを送らない）。
 pub fn provider_http<'a>(default: &'a reqwest::Client, provider_slug: &str) -> &'a reqwest::Client {
-    if provider_slug == FORGEJO_PROVIDER {
-        crate::forgejo::client::http()
-    } else {
-        default
+    match provider_slug {
+        "gitlab_selfhosted" => crate::gitlab::client::http(),
+        FORGEJO_PROVIDER => crate::forgejo::client::http(),
+        _ => default,
     }
 }
 

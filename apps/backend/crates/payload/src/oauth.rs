@@ -55,15 +55,20 @@ pub struct OAuthConnectionsResponse {
     pub connections: Vec<OAuthConnectionItem>,
 }
 
+/// 開始できる入口 1 つ。self-hosted のプロバイダーは、許した instance ごとに 1 件になる。
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct OAuthProviderItem {
-    /// プロバイダー slug（github | gitlab | gitlab_selfhosted | google | oidc | github_app | discord）
+    /// プロバイダー slug（github | gitlab | gitlab_selfhosted | forgejo | google | oidc | github_app | discord）
     pub provider: String,
     /// 連携一覧（`/oauth/connections`）でこのプロバイダーを指す識別子。
     /// 汎用 OIDC は現在設定中の issuer を含む `oidc:{issuer}` で、開始用 slug と一致しない
     pub connection_provider: String,
-    /// ログイン開始時に self-hosted インスタンス URL の入力が必要か（gitlab_selfhosted のみ true）
-    pub requires_instance_url: bool,
+    /// 運用者が許した self-hosted の instance の URL。開始の `instance_url` にそのまま渡す。
+    /// self-hosted（gitlab_selfhosted・forgejo）以外は `null`
+    pub instance_url: Option<String>,
+    /// 運用者が設定した instance の表示名（未設定なら URL から scheme を除いたもの）。
+    /// self-hosted 以外は `null`
+    pub display_name: Option<String>,
     /// サインインに使えるか。`false`（github_app・discord）はログイン中の利用者への連携専用で、
     /// サインイン画面には出さない
     pub sign_in: bool,

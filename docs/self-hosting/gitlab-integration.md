@@ -1,7 +1,7 @@
 ---
 title: GitLab との連携の設定
 description: GitLab のプロジェクトを Koyori のプロジェクトに連携するための、OAuth アプリ、bot、環境変数、Webhook の設定手順
-updated: 2026-12-14
+updated: 2026-12-27
 sidebar:
   order: 10
 ---
@@ -41,7 +41,7 @@ GitLab（gitlab.com または self-hosted）のプロジェクトを Koyori の�
 | `OAUTH_GITLAB_SELFHOSTED_INSTANCE_URLS` | `https://gitlab.example.com` | ログインを受ける self-hosted の instance。カンマ区切りです。空なら無効です |
 | `OAUTH_GITLAB_SELFHOSTED_CLIENT_ID`・`OAUTH_GITLAB_SELFHOSTED_CLIENT_SECRET` | `（Application ID）`・`（Secret）` | 一覧の全ての instance に使うアプリ |
 
-instance ごとにアプリを分けるときは、`OAUTH_GITLAB_SELFHOSTED_INSTANCE_CREDENTIALS` に `{"https://gitlab.example.org":{"client_id":"...","client_secret":"..."}}` の形で渡します。ログインの仕様は[OAuth ログイン](/dev/features/auth/oauth)に書いてあります。
+instance ごとにアプリを分けるときは、`OAUTH_GITLAB_SELFHOSTED_INSTANCE_CREDENTIALS` に `{"https://gitlab.example.org":{"client_id":"...","client_secret":"..."}}` の形で渡します。ログイン画面には instance ごとのボタンが出ます。ボタンの名前は、`OAUTH_GITLAB_SELFHOSTED_INSTANCE_NAMES` に `{"https://gitlab.example.com":"社内 GitLab"}` の形で渡します。渡さなければ、URL から `https://` を除いたものが名前になります。ログインの仕様は[OAuth ログイン](/dev/features/auth/oauth)に書いてあります。
 
 ### 連携用の OAuth アプリを作る
 
@@ -211,6 +211,49 @@ bot の変更要求は、付けても外しても失敗にはならず、backend
 | `too many reviewers to find the bot's review state; leaving it alone` | MR の reviewer が多く、bot の状態を読み切れない | 付けも外しもしません |
 
 変更要求は、最新のラウンドがレビューした commit が MR の今の head と同じときだけ付きます。ラウンドの後に commit を push したときは、新しい head にラウンドを出すまで付きません。
+
+### instance の URL を変えたらログインできない
+
+Koyori は、self-hosted の GitLab でのログインの連携を、instance の URL ごとに覚えています。GitLab を新しい URL へ移し、`OAUTH_GITLAB_SELFHOSTED_INSTANCE_URLS` を新しい URL に直すと、旧い URL で結んだ連携は見つからなくなります。その GitLab でしかログインできない利用者は入れなくなり、同じ email が返る場合は、既にあるアカウントとの衝突として断られます。Koyori は GitLab のリダイレクトを追わないので、旧い URL を一覧に残して新しい URL へ転送させる方法では解けません。
+
+旧い URL と新しい URL が同じ instance だと運用者が確かめたうえで、連携の URL を DB で書き換えます。backend を止めてから行います。Koyori は一覧の URL の host を小文字にし、既定の port（https の `:443`、http の `:80`）と末尾の `/` を除いてから DB に保存します。旧い値は `SELECT DISTINCT instance_url FROM oauth_connections WHERE provider = 'gitlab_selfhosted';` で DB に入っている値を確かめて使い、新しい値は同じ形（例: `https://GitLab.Example.com:443/` なら `https://gitlab.example.com`）にします。
+
+1. 書き換えると重なる連携が無いことを確かめます。次の問い合わせが 0 行なら進めます。行が出たら、`reason` ごとに片付けてから、もう一度問い合わせます
+   - `same_gitlab_user`: 同じ GitLab の利用者が、新しい URL でも既に結ばれています。どちらの連携を残すかを利用者（両側の `user_id` が違えば双方）と決め、残さない方を消します
+   - `same_koyori_user`: 同じ Koyori の利用者が、旧い URL と新しい URL で別の GitLab のアカウントを結んでいます。1 人が持てる連携は instance ごとに 1 件なので、どちらを残すかを利用者と決め、残さない方を消します
+   - `same_login_only`: ログイン名だけが一致しています。改名で名前を引き継いだ別の GitLab の利用者のことがあるので、連携は消さずに、両側の `provider_login` を空にします（`UPDATE oauth_connections SET provider_login = NULL WHERE id IN ('<old_id>', '<new_id>');`。次のログインで入れ直されます）。どちらの名前が今の持ち主のものかは DB からは分からず、片側だけ空にすると、残った古い名前で MR の作者や通知先を別の人に解決することがあるためです
+
+```sql
+SELECT old.id AS old_id, new.id AS new_id,
+       old.user_id AS old_user_id, new.user_id AS new_user_id,
+       old.provider_user_id AS old_provider_user_id, new.provider_user_id AS new_provider_user_id,
+       old.provider_login AS old_login, new.provider_login AS new_login,
+       CASE
+         WHEN new.provider_user_id = old.provider_user_id THEN 'same_gitlab_user'
+         WHEN new.user_id = old.user_id THEN 'same_koyori_user'
+         ELSE 'same_login_only'
+       END AS reason
+FROM oauth_connections old
+JOIN oauth_connections new
+  ON new.provider = old.provider
+ AND new.instance_url = 'https://gitlab-new.example.com'
+ AND (new.provider_user_id = old.provider_user_id
+      OR new.user_id = old.user_id
+      OR new.provider_login = old.provider_login)
+WHERE old.provider = 'gitlab_selfhosted'
+  AND old.instance_url = 'https://gitlab-old.example.com';
+```
+
+2. 連携の URL を書き換えます
+
+```sql
+UPDATE oauth_connections
+SET instance_url = 'https://gitlab-new.example.com'
+WHERE provider = 'gitlab_selfhosted'
+  AND instance_url = 'https://gitlab-old.example.com';
+```
+
+3. `OAUTH_GITLAB_SELFHOSTED_INSTANCE_URLS` を新しい URL に直し、instance ごとの設定（`OAUTH_GITLAB_SELFHOSTED_INSTANCE_CREDENTIALS`・`OAUTH_GITLAB_SELFHOSTED_INSTANCE_NAMES`）があれば、その鍵も新しい URL に直してから、backend を起動します
 
 ### 解除したのに Webhook が残る
 

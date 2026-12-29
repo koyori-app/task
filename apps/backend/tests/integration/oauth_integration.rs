@@ -438,16 +438,18 @@ async fn oauth_providers_lists_only_configured() {
         "unconfigured providers must not be listed: {slugs:?}"
     );
 
-    // self-hosted は instance_url 入力が必要というメタが付く。
+    // self-hosted は、許した instance ごとに URL と表示名（未設定なら scheme を除いた URL）が付く。
     let selfhosted = providers
         .iter()
         .find(|p| p["provider"] == "gitlab_selfhosted")
         .expect("gitlab_selfhosted present");
+    let instance_url = app.mock.base_url.as_str();
+    assert_eq!(selfhosted["instance_url"].as_str(), Some(instance_url));
     assert_eq!(
-        selfhosted["requires_instance_url"].as_bool(),
-        Some(true),
-        "gitlab_selfhosted must require instance_url"
+        selfhosted["display_name"].as_str(),
+        instance_url.strip_prefix("http://")
     );
+    assert!(selfhosted.get("requires_instance_url").is_none());
 
     // 連携一覧（/oauth/connections）で同じ連携を指す識別子。OIDC だけ `oidc:{issuer}` になり
     // 開始用 slug と一致しないため、画面はこの値で突き合わせる。
@@ -464,6 +466,8 @@ async fn oauth_providers_lists_only_configured() {
         .find(|p| p["provider"] == "github_app")
         .expect("github_app present");
     assert_eq!(github_app["sign_in"].as_bool(), Some(false));
+    assert!(github_app["instance_url"].is_null());
+    assert!(github_app["display_name"].is_null());
 }
 
 /// PR 承認用の GitHub 連携は、ログイン中の利用者にしか結べない（これで利用者を作らない）。

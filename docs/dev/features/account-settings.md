@@ -338,11 +338,12 @@ Device Token の規則の定義元は [Bearer 認証・認可の「Desktop 認�
 
 OAuth 連携は次のとおりである。
 
-- 連携済みは `GET /v1/auth/oauth/connections` で取り、プロバイダー名、`provider_email`、接続日時、self-hosted の `instance_url` を出す
+- 連携済みは `GET /v1/auth/oauth/connections` で取り、プロバイダー名、`provider_email`、接続日時、self-hosted の `instance_url` を出す。プロバイダー名は、一覧に在る instance なら運用者が設定した表示名にする
 - 解除は確認を挟んで `DELETE /v1/auth/oauth/connections/{provider}` を送る。self-hosted は `instance_url` をクエリに添える
-- 追加できる連携は `GET /v1/auth/oauth/providers` のうち未連携のものである。連携済みかどうかは開始用 slug ではなく `connection_provider`（連携一覧が返す識別子）で突き合わせる
-- `requires_instance_url` のプロバイダー（GitLab セルフホスト）は、インスタンスが違えば別の連携として足せるので、1 件連携済みでも候補に残す。連携済みと同じインスタンス URL を入れた場合は開始しない。backend も同じインスタンスの別アカウントの接続を `409` で弾き、同じアカウントの接続し直しはトークンの更新になる
+- 追加できる連携は `GET /v1/auth/oauth/providers` のうち未連携のものである。連携済みかどうかは開始用 slug ではなく `connection_provider`（連携一覧が返す識別子）で突き合わせる。連携一覧を取得できるまでは、取得に失敗したときも含めて候補を出さない
+- self-hosted と Forgejo は、運用者が許した instance ごとに入口がある。連携済みかどうかは `instance_url` まで比べ、未連携の instance だけを表示名で候補に出す。URL は入力させない。backend も同じインスタンスの別アカウントの接続を `409` で弾き、同じアカウントの接続し直しはトークンの更新になる
 - 「連携する」で既存の OAuth 開始 URL へフルページ遷移する。`redirect_after` にはこの画面のパスだけを渡す。プロバイダー側のエラーは backend が `?oauth_error=` を付けて同じ画面に戻す
+- 連携の開始は、ボタンと再認証の後の再開で同じ処理を通す。移る直前に連携一覧をもう一度見て、連携済みか、取得に失敗していれば始めずに知らせる
 - 開始 URL の組み立てとプロバイダー表示名は、サインイン画面の `OAuthButtons` と共通の `lib/oauth-providers.ts` に置く
 
 「連携しました」「パスワードを変更しました」は、URL のクエリではなく `lib/one-time-notice.ts` のマーカー（sessionStorage）を根拠に出す。マーカーは操作を始める側が置き、戻ってきた画面が 1 回だけ消費する。連携についてはさらに、`GET /v1/auth/oauth/connections` にその接続が実際に入っていることまで確かめてから出す。マーカーにはプロバイダー名だけでなく `connection_provider` とインスタンス URL も入れて、開始したその接続が入ったことを確かめる。
@@ -441,3 +442,4 @@ backend は「その連携がログイン用の最後の 1 件 かつ パスワ�
 | 2026-12-06 | 開発者モードは `users.developer_mode` に持ち、`PATCH /v1/auth/me` で変える。テナントの「表示 ID をコピー」は残し、UUID のコピーを足す（TASK-639） | 端末をまたいで引き継ぐため、localStorage の環境設定には置かない。本人だけが変える値の入口は `PATCH /v1/auth/me` が既にあり、認証と省略の規則をそのまま使える。スラッグは URL に出ているが、UUID は画面から取れない |
 | 2026-12-23 | 自動の承認・変更要求は本人のアカウント設定（`users.review_auto_approve` / `users.review_auto_request_changes`）に持ち、GitHub・Forgejo の全プロジェクトに共通で効かせる。自動の変更要求を OFF にしたら既存の承認の取り消しも止める（TASK-685） | 投稿は本人の名義で、同じ PR に複数プロジェクトが連携するため、プロジェクトごとの設定では同じ人の投稿の可否が場所で変わる。取り消しも同じ `REQUEST_CHANGES` の投稿であり、OFF の本人名義で送らない。承認を OFF にしても既存の承認が残りうることは画面に示す |
 | 2026-12-24 | アバターのコミットの結果が分からないときは、新旧どちらの画像も消さない（TASK-845） | コミットが通っていた場合に新しい画像を消すと、`avatar_url` が無い画像を指す。孤児の画像が残る方がよく、テナントとプロジェクトのアイコンも同じ扱いにしている |
+| 2026-12-27 | 連携の追加から instance の URL の入力欄を外し、許可の一覧の instance を表示名で候補に出す（TASK-926） | 受け付ける instance は運用者が決めているので、利用者が URL を打っても一覧に無いものは始められない |
