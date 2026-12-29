@@ -706,7 +706,10 @@ function sourceBlock(doc: Y.Doc, block: Block): Y.XmlElement | null {
   return null;
 }
 
-/** 手元の操作で消した葉（from）の代わりに、取り消しで戻す写し（to） */
+/**
+ * 取り消しで戻す写し（to）と、その字の系譜（from）。前の当て直しで単位の削除が系譜の写しに
+ * 置き換わっていることがあるので、手元で消した葉だけでなく系譜全体で単位を探す
+ */
 type Restore = { from: Y.ID[]; to: Y.ID };
 
 /**
@@ -740,7 +743,7 @@ function planKills(doc: Y.Doc, index: Index, blocks: Block[]) {
       if (deleted.length > 0) {
         // 残す写しを消す前に引く
         const kept = heir(doc, root);
-        if (isLive(doc, kept)) restores.push({ from: deleted, to: kept });
+        if (isLive(doc, kept)) restores.push({ from: [root, ...copies], to: kept });
         kills.push(...copies);
         continue;
       }

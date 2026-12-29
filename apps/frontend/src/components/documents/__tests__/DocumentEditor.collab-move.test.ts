@@ -403,6 +403,24 @@ describe.each([false, true])(
       ]);
     });
 
+    it('エディタで消した字は、分割が続けて届いても、取り消すと最後の写しの段落へ戻る', async () => {
+      const p = await pair('abcde\n', 'none');
+      p.lower().commands.setTextSelection(6);
+      backspace(p.lower());
+      enterAt(p.upper(), 3);
+      enterAt(p.upper(), 6);
+      await settle(p);
+      const cut = ['ab', 'c', 'd'];
+      expect(both(p)).toEqual([cut, cut]);
+      p.lower().commands.undo();
+      await settle(p);
+      const whole = ['ab', 'c', 'de'];
+      expect(both(p)).toEqual([whole, whole]);
+      p.lower().commands.redo();
+      await settle(p);
+      expect(both(p)).toEqual([cut, cut]);
+    });
+
     it('範囲を消した後に分割が届いても、取り消しの単位の削除を組み直すのは単位ごとに 1 回', async () => {
       const p = await pair(`${'あ'.repeat(2_000)}\n`, 'none');
       p.lower().commands.deleteRange({ from: 1_001, to: 2_001 });
