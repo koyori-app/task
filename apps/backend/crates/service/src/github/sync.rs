@@ -539,16 +539,19 @@ pub async fn push_task(
     else {
         return Ok(());
     };
+    // 要求は積む全ての経路で同じトランザクションで立つ。下りていれば、先のジョブが書いたか、
+    // 直らない失敗でやめた後である（同じ内容を送り直すとまた拒まれる）
+    if !link.pending_push {
+        return Ok(());
+    }
     let Some(task) = tasks::Entity::find_by_id(task_id)
         .filter(tasks::Column::DeletedAt.is_null())
         .one(&txn)
         .await?
     else {
         // 削除したタスクは戻らない。要求を残すと、スイープが 5 分ごとに積み直し続ける
-        if link.pending_push {
-            clear_pending_push(&txn, &link).await?;
-            txn.commit().await?;
-        }
+        clear_pending_push(&txn, &link).await?;
+        txn.commit().await?;
         return Ok(());
     };
 
@@ -562,10 +565,8 @@ pub async fn push_task(
         .filter(|row| row.id() == link.integration_id)
     else {
         // リンクの連携とプロジェクトの連携が違う。どちらの列も後から変わらないので解けない
-        if link.pending_push {
-            clear_pending_push(&txn, &link).await?;
-            txn.commit().await?;
-        }
+        clear_pending_push(&txn, &link).await?;
+        txn.commit().await?;
         return Ok(());
     };
 
@@ -589,10 +590,8 @@ pub async fn push_task(
     let hash = content.hash();
     // 相手から読んだままのタスク（改行が CRLF など）は、整える前の字で一致する
     if link.synced_hash == hash || link.synced_hash == task_content.hash() {
-        if link.pending_push {
-            clear_pending_push(&txn, &link).await?;
-            txn.commit().await?;
-        }
+        clear_pending_push(&txn, &link).await?;
+        txn.commit().await?;
         return Ok(());
     }
 
@@ -603,7 +602,7 @@ pub async fn push_task(
                 return Ok(());
             };
             let token = installation_token(http, github, row.installation_id).await?;
-            issues::update_issue(
+            match issues::update_issue(
                 http,
                 &token,
                 &row.repo_owner,
@@ -612,6 +611,22 @@ pub async fn push_task(
                 &content,
             )
             .await?
+            {
+                issues::Pushed::At(updated_at) => updated_at,
+                issues::Pushed::Rejected(status) => {
+                    // Issue が消えた・リポジトリが読み取り専用・本文が長すぎるなど。
+                    // 再試行しても直らないので要求を下ろす
+                    tracing::warn!(
+                        project_id = %link.project_id,
+                        %task_id,
+                        status,
+                        "github rejected the issue push; dropping the pending push"
+                    );
+                    clear_pending_push(&txn, &link).await?;
+                    txn.commit().await?;
+                    return Ok(());
+                }
+            }
         }
         Integration::Forgejo(row) => {
             let Some(forgejo) = settings.forgejo.as_ref() else {
