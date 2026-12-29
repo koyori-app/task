@@ -19,7 +19,9 @@ use super::{
     status_for_new_task,
 };
 
+// 上の段の members_only を捨てると全件が公開で作られるので、要素と同じく知らないキーは断る
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct BulkCreateTasksArgs {
     /// Project key or UUID
     project: String,
@@ -321,6 +323,22 @@ impl TaskMcp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 上の段に置いた members_only を捨てて全件を公開で作らないよう、外側でも知らないキーを断る
+    #[test]
+    fn bulk_create_rejects_unknown_top_level_keys() {
+        let err = serde_json::from_value::<BulkCreateTasksArgs>(
+            json!({ "project": "K", "members_only": true, "tasks": [{ "title": "a" }] }),
+        )
+        .err()
+        .expect("members_only on the top level");
+        assert!(err.to_string().contains("members_only"), "{err}");
+
+        serde_json::from_value::<BulkCreateTasksArgs>(
+            json!({ "project": "K", "status": "Todo", "tenant": "t", "tasks": [{ "title": "a", "members_only": true }] }),
+        )
+        .expect("known keys");
+    }
 
     /// CLI の試験（`crates/cli/src/commands/tasks.rs` の `linked_pull_request`）と同じ形の PR
     fn linked_pull_request(id: u128, repo: &str, number: i32) -> Value {

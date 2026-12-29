@@ -356,10 +356,10 @@ MCP のツールが呼ぶコメント一覧とレビューラウンド一覧は�
 | `list_tasks` | `project`、`q`、`is_archived`、`sort`、`limit`、`offset` | `GET …/projects/{project}/tasks` |
 | `search_tasks` | `project`、`q`、`limit`、`offset` | `GET …/tasks/search` |
 | `get_task` | `task`、`project` | `GET …/tasks/{task}` |
-| `create_task` | `project`、`title`、`description`、`status`、`priority`、`parent_task_id`、`labels`、`assignees`、`task_type`、`milestone`、`sprint`、`soft_deadline`、`hard_deadline`、`planned_start_on`、`estimated_minutes`、`members_only` | `POST …/projects/{project}/tasks` |
+| `create_task` | `project`、`title`、`description`、`status`、`priority`、`parent_task_id`、`labels`、`assignees`、`task_type`、`milestone`、`sprint`、`soft_deadline`、`hard_deadline`、`planned_start_on`、`estimated_minutes`、`members_only`。知らない引数は断る | `POST …/projects/{project}/tasks` |
 | `update_task` | `task`、`project`、`title`、`description`、`clear_description`、`status`、`priority`、`progress_pct`、`add_labels`、`remove_labels`、`add_assignees`、`remove_assignees`、`is_archived`、`parent_task_id`、`clear_parent_task_id` | `parent_task_id` が `KEY-N` なら `GET …/tasks/{parent}`、`PUT …/tasks/{task}` |
 | `list_task_comments` | `task`、`project` | `GET …/tasks/{task}/comments` |
-| `add_task_comment` | `task`、`project`、`body`、`parent_comment_id`、`members_only` | `POST …/tasks/{task}/comments` |
+| `add_task_comment` | `task`、`project`、`body`、`parent_comment_id`、`members_only`。知らない引数は断る | `POST …/tasks/{task}/comments` |
 | `set_task_visibility` | `task`、`project`、`members_only`。知らない引数（`comment_id` を含む）は断る | `PUT …/tasks/{task}/visibility` |
 | `set_comment_visibility` | `task`、`project`、`comment_id`（必須）、`members_only` | `PUT …/tasks/{task}/comments/{comment_id}/visibility` |
 | `list_task_pull_requests` | `task`、`project` | `GET …/tasks/{task}/forge` |
@@ -372,7 +372,7 @@ MCP のツールが呼ぶコメント一覧とレビューラウンド一覧は�
 | `update_review_finding` | `project`、`finding_id`、`state`、`note` | `PATCH …/review-findings/{finding_id}` |
 | `carry_over_review` | `project`、`from_pr`、`to_pr`、`from_repo` | `POST …/reviews/carry-over` |
 | `list_tenants` | なし | `GET /v1/tenants` |
-| `bulk_create_tasks` | `project`、`tasks`（`create_task` と同じ項目の配列）、`status` | `POST …/projects/{project}/tasks/bulk-create` |
+| `bulk_create_tasks` | `project`、`tasks`（`create_task` と同じ項目の配列）、`status`。知らない引数は上の段でも要素でも断る | `POST …/projects/{project}/tasks/bulk-create` |
 | `delete_task` | `task`、`project` | `DELETE …/tasks/{task}` |
 | `unlink_pull_request` | `task`、`project`、`number` | `GET …/tasks/{task}/forge`、`DELETE …/tasks/{task}/forge/pull-requests/{id}` |
 | `list_task_relations` | `task`、`project` | `GET …/tasks/{task}/relations` |
