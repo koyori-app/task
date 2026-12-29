@@ -19,6 +19,7 @@
 //!
 //! 署名の検めを通らない理由は呼び側に細かく返さない（どれも `401`）。
 
+use crate::forge::webhook_headers::{MAX_DELIVERY_ID_BYTES, MAX_EVENT_BYTES, event_name};
 use auth_core::crypto::decrypt_token;
 use forge_gitlab::webhook::{
     DEFAULT_TOLERANCE_SECS, SignatureError, SigningToken, verify_signature,
@@ -33,11 +34,11 @@ pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// `webhook-signature` の上限（バイト）。
 pub const MAX_SIGNATURE_HEADER_BYTES: usize = 512;
 /// `webhook-id` の上限（バイト）。
-pub const MAX_ID_HEADER_BYTES: usize = 128;
+pub const MAX_ID_HEADER_BYTES: usize = MAX_DELIVERY_ID_BYTES;
 /// `webhook-timestamp` の上限（バイト）。
 pub const MAX_TIMESTAMP_HEADER_BYTES: usize = 20;
 /// `X-Gitlab-Event` の上限（バイト）。
-pub const MAX_EVENT_HEADER_BYTES: usize = 64;
+pub const MAX_EVENT_HEADER_BYTES: usize = MAX_EVENT_BYTES;
 /// `webhook-timestamp` の過去と未来に許す幅（秒）。
 pub const TIMESTAMP_TOLERANCE_SECS: u64 = DEFAULT_TOLERANCE_SECS;
 
@@ -111,13 +112,7 @@ pub fn verify_delivery(
 /// 積むジョブの `event`。GitHub の event 名と混ざらぬよう `gitlab:` を前に付ける。
 /// 長すぎる・読めない字は `gitlab:unknown` にする。
 pub fn job_event(event_header: Option<&str>) -> String {
-    let name = event_header
-        .filter(|value| {
-            !value.is_empty()
-                && value.len() <= MAX_EVENT_HEADER_BYTES
-                && value.chars().all(|c| c.is_ascii_graphic() || c == ' ')
-        })
-        .unwrap_or("unknown");
+    let name = event_name(event_header.map(str::as_bytes));
     format!("{JOB_EVENT_PREFIX}{name}")
 }
 

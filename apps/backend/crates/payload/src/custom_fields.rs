@@ -87,11 +87,22 @@ impl From<&project_custom_fields::Model> for CustomFieldDefinitionSummary {
     }
 }
 
-#[derive(Deserialize, ToSchema, serde::Serialize)]
+/// カスタムフィールドの値の上限（文字数）。全型に共通で、`select` 型の選択肢の `value` にも使う
+pub const MAX_CUSTOM_FIELD_VALUE_LEN: u64 = 10_000;
+/// `url` 型の値の上限（文字数）。型は項目の定義を引くまで分からないので service が見る
+pub const MAX_CUSTOM_FIELD_URL_LEN: usize = 2_048;
+
+#[derive(Validate, Deserialize, ToSchema, serde::Serialize)]
 pub struct CustomFieldValueInput {
     #[schema(value_type = String, format = "uuid")]
     pub field_id: Uuid,
-    #[schema(nullable)]
+    /// 値。`url` 型のフィールドでは 2,048 文字までで、超えると 400 になる
+    #[validate(length(
+        max = MAX_CUSTOM_FIELD_VALUE_LEN,
+        message = "10,000 文字以内で指定してください"
+    ))]
+    #[schema(nullable, max_length = 10_000)]
+    // utoipa はリテラルしか受けない。MAX_CUSTOM_FIELD_VALUE_LEN と同じ値
     pub value: Option<String>,
 }
 

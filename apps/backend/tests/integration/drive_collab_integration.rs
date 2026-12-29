@@ -81,8 +81,13 @@ pub(crate) fn xml_of(updates: &[&[u8]]) -> String {
 
 /// ちょうど `target` バイトになる更新（`pad` という Text へ字を入れる）
 pub(crate) fn update_of_size(target: usize) -> Vec<u8> {
+    update_of_size_by(7, target)
+}
+
+/// `update_of_size` を Yjs のクライアント `client` で作る（別のクライアントの分は畳んでも消えない）
+pub(crate) fn update_of_size_by(client: u64, target: usize) -> Vec<u8> {
     let make = |n: usize| {
-        let doc = Doc::with_client_id(7);
+        let doc = Doc::with_client_id(client);
         let text = doc.get_or_insert_text("pad");
         text.insert(&mut doc.transact_mut(), 0, &"a".repeat(n));
         full_state(&doc)
@@ -110,6 +115,8 @@ pub(crate) struct Client {
     pub base: String,
     pub token: Option<String>,
     pub file: String,
+    /// `X-Collab-User` に付ける値（フロントエンドの共同編集のセッションを作った利用者）
+    pub collab_user: Option<String>,
 }
 
 impl Client {
@@ -117,9 +124,24 @@ impl Client {
         let req = self
             .http
             .request(method, format!("{}{}{path}", self.base, self.file));
+        let req = match &self.collab_user {
+            Some(user) => req.header("X-Collab-User", user),
+            None => req,
+        };
         match &self.token {
             Some(token) => req.bearer_auth(token),
             None => req,
+        }
+    }
+
+    /// 同じ認証のまま、`X-Collab-User` を付けて呼ぶ
+    pub fn claiming(&self, user: impl ToString) -> Client {
+        Client {
+            http: self.http.clone(),
+            base: self.base.clone(),
+            token: self.token.clone(),
+            file: self.file.clone(),
+            collab_user: Some(user.to_string()),
         }
     }
 
@@ -191,6 +213,39 @@ impl Client {
             json!({ "epoch": epoch, "schema": schema, "update": b64(update) }),
         )
         .await
+    }
+
+    /// 要求 ID とセッションの ID を付けて更新を送る
+    pub async fn update_with(
+        &self,
+        epoch: &str,
+        update: &[u8],
+        request_id: Uuid,
+        client_id: Uuid,
+    ) -> Response {
+        self.post(
+            "/collab/updates",
+            json!({
+                "epoch": epoch,
+                "schema": 1,
+                "update": b64(update),
+                "request_id": request_id,
+                "client_id": client_id,
+            }),
+        )
+        .await
+    }
+
+    pub async fn update_with_ok(
+        &self,
+        epoch: &str,
+        update: &[u8],
+        request_id: Uuid,
+        client_id: Uuid,
+    ) -> i64 {
+        let res = self.update_with(epoch, update, request_id, client_id).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        res.json::<Value>().await.unwrap()["seq"].as_i64().unwrap()
     }
 
     pub async fn update_ok(&self, epoch: &str, update: &[u8]) -> i64 {
@@ -288,6 +343,7 @@ impl Fixture {
             base: self.app.base_url().to_string(),
             token,
             file: format!("/v1/tenants/{tenant_id}/drive/files/{file_id}"),
+            collab_user: None,
         }
     }
 
@@ -844,6 +900,116 @@ async fn collab_requires_write_access() {
     fx.cleanup(&[&member_user, &outsider_user]).await;
 }
 
+/// 共同編集の 5 つの入口を呼び、状態と `message` を返す
+async fn collab_calls(client: &Client, epoch: &str, base: &[u8]) -> Vec<(StatusCode, String)> {
+    let update = paragraph_update(base, 9, "from another account");
+    let responses = [
+        client.get("/collab").await,
+        client.init(base, 1, "\"x\"").await,
+        client.update(epoch, 1, &update).await,
+        client
+            .post("/collab/awareness", json!({ "update": b64(b"x") }))
+            .await,
+        client.flush(epoch, 1, 1, "another account\n").await,
+    ];
+    let mut out = Vec::new();
+    for res in responses {
+        let status = res.status();
+        let body: Value = res.json().await.unwrap_or(Value::Null);
+        out.push((status, body["message"].as_str().unwrap_or("").to_string()));
+    }
+    out
+}
+
+fn mismatch() -> (StatusCode, String) {
+    (StatusCode::FORBIDDEN, "collab-user-mismatch".to_string())
+}
+
+/// サインインし直して利用者が替わった後に、前の利用者のセッションの要求が届いても受けない。
+/// どちらも書ける文書でも、更新・flush・最初の状態・awareness が別人の編集として入らない。
+#[tokio::test]
+#[serial_test::serial(drive)]
+async fn collab_request_as_another_user_is_rejected() {
+    let fx = Fixture::new("base\n").await;
+    let base = full_state(&base_doc());
+    let a = fx.owner().await;
+    let (user_b, b) = fx.member().await;
+    let epoch = a.open(&base).await;
+    assert_eq!(
+        a.update_ok(&epoch, &paragraph_update(&base, 2, "A")).await,
+        1
+    );
+
+    // A のセッションの要求が B の認証で届く
+    let stale = b.claiming(fx.owner.id);
+    assert_eq!(
+        collab_calls(&stale, &epoch, &base).await,
+        vec![mismatch(); 5]
+    );
+    // UUID として読めない値も通さない
+    assert_eq!(
+        collab_calls(&b.claiming("me"), &epoch, &base).await,
+        vec![mismatch(); 5]
+    );
+    let collab = a.collab().await["collab"].clone();
+    assert_eq!(collab["seq"], 1);
+    assert_eq!(collab["flushed_seq"], 0);
+    assert_eq!(a.content().await, "base\n");
+    let editors = serde_json::to_string(&a.revisions().await).unwrap();
+    assert!(!editors.contains(&user_b.id.to_string()), "{editors}");
+
+    // 対照: 自分の ID を付けた要求と、ヘッダーの無い要求（トークン・古いフロントエンド）は通る
+    let own = b.claiming(user_b.id);
+    assert_eq!(own.get("/collab").await.status(), StatusCode::OK);
+    assert_eq!(
+        own.update_ok(&epoch, &paragraph_update(&base, 3, "B"))
+            .await,
+        2
+    );
+    assert_eq!(
+        own.post("/collab/awareness", json!({ "update": b64(b"x") }))
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        own.flush_ok(&epoch, 2, "base\n\nA\n\nB\n").await["flushed_seq"],
+        2
+    );
+    assert_eq!(
+        b.update_ok(&epoch, &paragraph_update(&base, 4, "B2")).await,
+        3
+    );
+
+    fx.cleanup(&[&user_b]).await;
+}
+
+/// 利用者の照合はファイルの認可より先。替わった先の利用者がその文書を書けなくても、
+/// 権限の喪失（`forbidden`）と同じ応答にしない（フロントエンドが送信待ちを捨てないため）。
+#[tokio::test]
+#[serial_test::serial(drive)]
+async fn collab_user_mismatch_precedes_file_authorization() {
+    let fx = Fixture::new("base\n").await;
+    let base = full_state(&base_doc());
+    let epoch = fx.owner().await.open(&base).await;
+
+    // プロジェクトを閉じ、テナントのメンバーなだけの人にする
+    let (outsider_user, outsider) = fx.member().await;
+    crate::common::stop_inheriting(&fx.app.state.db, fx.project_id).await;
+
+    assert_eq!(
+        collab_calls(&outsider.claiming(fx.owner.id), &epoch, &base).await,
+        vec![mismatch(); 5]
+    );
+    // 対照: ヘッダーが無ければ、今までどおり認可で断る
+    assert_eq!(
+        collab_calls(&outsider, &epoch, &base).await,
+        vec![(StatusCode::FORBIDDEN, "forbidden".to_string()); 5]
+    );
+
+    fx.cleanup(&[&outsider_user]).await;
+}
+
 /// 更新の保存を待っているあいだにファイルが入れないプロジェクトへ移ったら、更新は拒む。
 /// 入口の認可だけだと、古い認可のまま状態（本文の定義元）へ入り、移動先の人の flush で本文に出る。
 #[tokio::test]
@@ -884,6 +1050,7 @@ async fn update_re_authorizes_after_waiting_for_the_file_row() {
         base: member.base.clone(),
         token: member.token.clone(),
         file: member.file.clone(),
+        collab_user: None,
     };
     let update = paragraph_update(&base, 3, "B");
     let pending = tokio::spawn({
@@ -973,11 +1140,15 @@ async fn limits_reject_oversized_payloads() {
     // 1 回の更新（512 KiB）
     let res = a.update(&epoch, 1, &update_of_size(512 * KIB + 1)).await;
     assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["message"], "content-too-large");
     let seq = a.update_ok(&epoch, &update_of_size(512 * KIB)).await;
 
-    // flush の Markdown（1 MiB）
+    // flush の Markdown（1 MiB）。クォータの超過と分けられる message を返す
     let res = a.flush(&epoch, 1, seq, &"a".repeat(MIB + 1)).await;
     assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["message"], "document-too-large");
     a.flush_ok(&epoch, seq, &"a".repeat(MIB)).await;
 
     // awareness（16 KiB）
@@ -1074,6 +1245,8 @@ async fn flush_over_quota_is_rejected_then_recovers() {
 
     let res = a.flush(&epoch, 1, seq, &"x".repeat(1000)).await;
     assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["message"], "content-too-large");
     assert_eq!(a.content().await, "base\n");
     a.flush_ok(&epoch, seq, "base\n\nA\n").await;
     assert_eq!(a.content().await, "base\n\nA\n");
@@ -1238,6 +1411,177 @@ async fn updates_piled_up_before_the_limit_are_compacted_on_read() {
     // 畳んだ後も、同じ世代のまま続けて更新できる
     let next = paragraph_update(&state, 9000, "after");
     assert_eq!(a.update_ok(&epoch, &next).await, 601);
+
+    fx.cleanup(&[]).await;
+}
+
+// ---- 要求 ID による冪等（TASK-886） ----
+
+/// 受理済みの更新を同じ要求 ID で送り直すと、状態の上限に近くても、預からずに最初の seq を返す。
+/// 別の要求 ID の同じ大きさの更新は、上限に触れて 413 になる。
+#[tokio::test]
+#[serial_test::serial(drive)]
+async fn resent_request_returns_the_first_seq_near_the_state_limit() {
+    const KIB: usize = 1024;
+    const MIB: usize = 1024 * 1024;
+    let fx = Fixture::new("base\n").await;
+    let a = fx.owner().await;
+    let epoch = a.open(&update_of_size(8 * MIB - 300 * KIB)).await;
+    let (request, client) = (Uuid::new_v4(), Uuid::new_v4());
+    let ua = update_of_size_by(8, 200 * KIB);
+
+    assert_eq!(a.update_with_ok(&epoch, &ua, request, client).await, 1);
+    let res = a.update_with(&epoch, &ua, request, client).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.json::<Value>().await.unwrap()["seq"], 1);
+    assert_eq!(update_rows(&fx.app, fx.file_id).await, 1);
+    assert_eq!(a.collab().await["collab"]["seq"], 1);
+
+    let other = update_of_size_by(9, 200 * KIB);
+    let res = a.update_with(&epoch, &other, Uuid::new_v4(), client).await;
+    assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(a.collab().await["collab"]["seq"], 1);
+
+    fx.cleanup(&[]).await;
+}
+
+/// 畳んで更新の行が消えた後も、再送には最初の seq を返す。
+#[tokio::test]
+#[serial_test::serial(drive)]
+async fn resent_request_survives_compaction() {
+    let fx = Fixture::new("base\n").await;
+    let a = fx.owner().await;
+    let base = full_state(&base_doc());
+    let epoch = a.open(&base).await;
+    let (request, client) = (Uuid::new_v4(), Uuid::new_v4());
+    let ua = paragraph_update(&base, 2, "A");
+
+    let seq = a.update_with_ok(&epoch, &ua, request, client).await;
+    a.flush_ok(&epoch, seq, "base\n\nA\n").await;
+    assert_eq!(update_rows(&fx.app, fx.file_id).await, 0);
+
+    assert_eq!(a.update_with_ok(&epoch, &ua, request, client).await, seq);
+    assert_eq!(update_rows(&fx.app, fx.file_id).await, 0);
+    assert_eq!(a.collab().await["collab"]["seq"], seq);
+
+    fx.cleanup(&[]).await;
+}
+
+/// 記録に当たった再送も、同じ seq と本文で中継する。最初の受理がコミットの後・中継の前に
+/// 打ち切られていても、受け手に届く。受け手は見た seq を当て直さないので、重なっても害は無い。
+#[tokio::test]
+#[serial_test::serial(drive)]
+async fn resent_request_is_relayed_again() {
+    let fx = Fixture::new("base\n").await;
+    let a = fx.owner().await;
+    let (user_b, b) = fx.member().await;
+    let base = full_state(&base_doc());
+    let epoch = a.open(&base).await;
+    let (request, client) = (Uuid::new_v4(), Uuid::new_v4());
+    let ua = paragraph_update(&base, 2, "A");
+    let ub = paragraph_update(&base, 3, "B");
+
+    let mut stream = connect(&b).await;
+    let mut buf = String::new();
+    assert_eq!(a.update_with_ok(&epoch, &ua, request, client).await, 1);
+    assert_eq!(a.update_with_ok(&epoch, &ua, request, client).await, 1);
+    assert_eq!(a.update_ok(&epoch, &ub).await, 2);
+
+    for _ in 0..2 {
+        let event = next_event(&mut stream, &mut buf, "update").await;
+        assert_eq!(event["seq"], 1);
+        assert_eq!(event["data"], b64(&ua));
+    }
+    let event = next_event(&mut stream, &mut buf, "update").await;
+    assert_eq!(event["seq"], 2);
+    assert_eq!(event["data"], b64(&ub));
+
+    fx.cleanup(&[&user_b]).await;
+}
+
+/// 記録はクライアントごとに新しい 16 個を残す。17 個目で最初の記録だけが消え、別のクライアントの記録は残る。
+#[tokio::test]
+#[serial_test::serial(drive)]
+async fn request_records_keep_the_newest_sixteen_per_client() {
+    let fx = Fixture::new("base\n").await;
+    let a = fx.owner().await;
+    let base = full_state(&base_doc());
+    let epoch = a.open(&base).await;
+    let ua = paragraph_update(&base, 2, "A");
+
+    let (other_request, other_client) = (Uuid::new_v4(), Uuid::new_v4());
+    let other_seq = a
+        .update_with_ok(&epoch, &ua, other_request, other_client)
+        .await;
+
+    let client = Uuid::new_v4();
+    let mut sent = Vec::new();
+    for _ in 0..17 {
+        let request = Uuid::new_v4();
+        sent.push((
+            request,
+            a.update_with_ok(&epoch, &ua, request, client).await,
+        ));
+    }
+    for (request, seq) in &sent[1..] {
+        assert_eq!(a.update_with_ok(&epoch, &ua, *request, client).await, *seq);
+    }
+    let (first, first_seq) = sent[0];
+    let again = a.update_with_ok(&epoch, &ua, first, client).await;
+    assert_eq!(again, sent[16].1 + 1, "最初の記録は消えていて、預かり直す");
+    assert_ne!(again, first_seq);
+    assert_eq!(
+        a.update_with_ok(&epoch, &ua, other_request, other_client)
+            .await,
+        other_seq
+    );
+
+    fx.cleanup(&[]).await;
+}
+
+/// 後から封をした要求が先に受理されても、応答を待っている要求の記録は消えない。
+/// クライアントの送信待ちは 8 個までで、`leave()` は並べて送る。最後の B が先に届き（seq 1）、
+/// 先に並ぶ 7 個が受理され、その応答の後に溜まった 7 個も受理されると、B より新しい記録は 14 個になる。
+#[tokio::test]
+#[serial_test::serial(drive)]
+async fn request_record_survives_reordered_arrival() {
+    let fx = Fixture::new("base\n").await;
+    let a = fx.owner().await;
+    let base = full_state(&base_doc());
+    let epoch = a.open(&base).await;
+    let ua = paragraph_update(&base, 2, "A");
+    let client = Uuid::new_v4();
+
+    let waiting = Uuid::new_v4();
+    assert_eq!(a.update_with_ok(&epoch, &ua, waiting, client).await, 1);
+    for _ in 0..14 {
+        a.update_with_ok(&epoch, &ua, Uuid::new_v4(), client).await;
+    }
+    assert_eq!(a.update_with_ok(&epoch, &ua, waiting, client).await, 1);
+    assert_eq!(update_rows(&fx.app, fx.file_id).await, 15);
+
+    fx.cleanup(&[]).await;
+}
+
+/// 記録は epoch と寿命を共にする。古い epoch の再送は 409、新しい epoch では同じ要求 ID も預かる。
+#[tokio::test]
+#[serial_test::serial(drive)]
+async fn request_records_die_with_the_epoch() {
+    let fx = Fixture::new("base\n").await;
+    let a = fx.owner().await;
+    let base = full_state(&base_doc());
+    let epoch = a.open(&base).await;
+    let (request, client) = (Uuid::new_v4(), Uuid::new_v4());
+    let ua = paragraph_update(&base, 2, "A");
+    assert_eq!(a.update_with_ok(&epoch, &ua, request, client).await, 1);
+
+    assert_eq!(a.put_content("base\n").await.status(), StatusCode::OK);
+    let res = a.update_with(&epoch, &ua, request, client).await;
+    assert_eq!(res.status(), StatusCode::CONFLICT);
+
+    let epoch = a.open(&base).await;
+    assert_eq!(a.update_with_ok(&epoch, &ua, request, client).await, 1);
+    assert_eq!(update_rows(&fx.app, fx.file_id).await, 1);
 
     fx.cleanup(&[]).await;
 }

@@ -2,7 +2,7 @@
 title: テナントの BOT アカウント
 description: テナントの Admin が作る PAT 専用の自動化アカウント
 status: implemented
-updated: 2026-12-11
+updated: 2026-12-24
 sidebar:
   order: 99
 ---
@@ -95,6 +95,7 @@ BOT の管理のエンドポイントは次のとおりである。
 
 `GET /v1/personal_tokens/me` と、利用者を返す応答は `account_kind` を含む。
 BOT に Admin か Owner の役割を渡す要求は 400 を返し、`message` は `bot-role-too-strong` になる。
+PAT の発行で `project_ids` を渡すときは、重複を含めて 1〜100 件で、外れると 400 を返す。
 
 ## 認可
 
