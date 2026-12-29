@@ -15,7 +15,7 @@ import {
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { after, describe, test } from 'node:test';
+import { after, before, describe, test } from 'node:test';
 import {
   DEFAULT_E2E_DATABASE_URL,
   DEFAULT_E2E_REDIS_URL,
@@ -348,14 +348,18 @@ describe('start-backend.sh end to end (stubbed migration/backend)', () => {
 });
 
 describe('playwright.config.ts', () => {
-  test('the frontend is started fresh and proxies only to the e2e backend', async () => {
-    // The config imports `./global-setup` without an extension the way Playwright's loader allows; node needs `.ts`.
+  // The config and global-setup import `./global-setup` / `./env` without an extension the way Playwright's loader
+  // allows; node needs `.ts`. Registered before every test so each one also runs alone (`--test-name-pattern`).
+  before(() => {
     registerHooks({
       resolve: (specifier, context, next) =>
         specifier.startsWith('./') && !specifier.endsWith('.ts') && !context.parentURL?.includes('/node_modules/')
           ? next(`${specifier}.ts`, context)
           : next(specifier, context),
     });
+  });
+
+  test('the frontend is started fresh and proxies only to the e2e backend', async () => {
     const { default: config } = await import('./playwright.config.ts');
     const [backend, frontend] = config.webServer as { url: string; reuseExistingServer: boolean; env: Record<string, string> }[];
     assert.equal(backend.reuseExistingServer, false);
@@ -368,7 +372,6 @@ describe('playwright.config.ts', () => {
   });
 
   test('the pg client of the seeds reads no inherited PGSSLMODE / PGOPTIONS', async () => {
-    // Imported after the hooks of the test above, which resolve `./env` for global-setup too.
     const { DB, e2eClient } = await import('./global-setup.ts');
     const inherited = { PGSSLMODE: 'require', PGOPTIONS: '-c search_path=elsewhere', PGAPPNAME: 'dev' };
     const saved = { ...process.env };
