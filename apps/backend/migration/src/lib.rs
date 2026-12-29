@@ -21,6 +21,7 @@ mod m20261225045000_user_review_automation;
 mod m20261225050000_auto_progress_on_done;
 mod m20261227010000_tenant_invitations_expires_at_index;
 mod m20261227020000_time_logs_minutes_max;
+mod m20261227030000_drive_file_collab_requests;
 pub mod squash;
 
 pub use squash::adopt_squashed_history;
@@ -52,6 +53,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261225050000_auto_progress_on_done::Migration),
             Box::new(m20261227010000_tenant_invitations_expires_at_index::Migration),
             Box::new(m20261227020000_time_logs_minutes_max::Migration),
+            Box::new(m20261227030000_drive_file_collab_requests::Migration),
         ]
     }
 }
