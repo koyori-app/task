@@ -153,6 +153,7 @@ sidebar:
 アカウントと組織についての項目は次のとおりである。
 
 - 変えた後の古いハンドルを、いつ他の人が取れるようにするか。影響するのは[アカウントと組織のハンドルと表示名](/dev/features/hub/accounts-and-organizations#ハンドルと表示名)である。
+- 公開クライアントへの許可に、プロジェクトへの縛りを付けられるようにするか。影響するのは[トークンの組織とプロジェクトへの縛り](/dev/features/hub/tokens#組織とプロジェクトへの縛り)である。
 - bot に所属とロールを持たせるか。あわせて、bot がプロダクトの対象に入る条件を決める（bot はログインせず、トークンを作るのは組織の Owner と Admin なので、今の 3 つの条件のどれにも当たらない。影響するのは[写しと変更の配信](/dev/features/hub/projection)の対象と、[トークン](/dev/features/hub/tokens)の PAT の確認である）。今の task の bot は、組織のメンバーの行とロールを持つ。影響するのは[アカウントと組織の組織とロール](/dev/features/hub/accounts-and-organizations#組織とロール)である。
 - 組織の方針の変更、招待の送信、ロールの変更、メンバーを外す操作、組織の削除、アカウントの停止を、どのロールに許すか。組織が持つアカウントを組織の管理者が停止できるかを含めて決める。影響するのは[アカウントと組織](/dev/features/hub/accounts-and-organizations)の認可の節である。
 - Hub の操作をトークンで呼べるようにするかと、そのスコープ。認可の表は「操作」と「誰が」だけを持つ。影響するのは[アカウントと組織](/dev/features/hub/accounts-and-organizations)、[トークン](/dev/features/hub/tokens)、[組織の SSO](/dev/features/hub/organization-sso) の認可の節である。
