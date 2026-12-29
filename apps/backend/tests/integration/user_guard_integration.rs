@@ -102,6 +102,7 @@ impl Fixture {
             tenant_id: self.tp.tenant_id,
             project_id: self.tp.project_id,
             actor_id,
+            created_via: tasks::TaskCreatedVia::User,
         };
         let payload = serde_json::from_value(
             json!({ "title": "task", "status_id": self.status_id, "assignees": assignees }),
@@ -565,6 +566,7 @@ async fn assert_no_task_after_deletion(bulk: bool) {
             tenant_id: f.tp.tenant_id,
             project_id: f.tp.project_id,
             actor_id: f.target.id,
+            created_via: tasks::TaskCreatedVia::User,
         };
         let payload = serde_json::from_value(
             json!({ "tasks": [{ "title": "bulk", "status_id": f.status_id }] }),
