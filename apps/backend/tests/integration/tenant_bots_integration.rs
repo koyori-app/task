@@ -271,6 +271,7 @@ async fn tenant_bots_reset_verification_and_final_mail_suppression() {
         bot,
         &verification,
         Utc::now().timestamp_millis() as u64,
+        "test",
     )
     .await
     .unwrap();

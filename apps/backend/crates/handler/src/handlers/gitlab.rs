@@ -961,6 +961,7 @@ pub async fn gitlab_webhook(
             forge_event: Some(forge_event),
             backfill_page: None,
             host_retry: 0,
+            resume_commit_sync: false,
         })
         .collect();
     // 重複は `webhook-id` を鍵に捨てる（再送。二度目も 200）

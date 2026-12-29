@@ -921,3 +921,46 @@ async fn a_temporary_permission_failure_defers_the_job() {
     .expect("process deferred job");
     assert_eq!(fx.task_status().await, fx.review);
 }
+
+/// コミット一覧が一時的に取れないときは、PR 行を確定してから 1 分後へ積み直す（TASK-881）。
+#[tokio::test]
+async fn a_temporary_commit_list_failure_defers_the_job() {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    let fx = setup().await;
+    Mock::given(method("GET"))
+        .and(path(
+            fx.mock
+                .api(&format!("/repos/{OWNER}/{NAME}/pulls/5/commits")),
+        ))
+        .respond_with(ResponseTemplate::new(503))
+        .with_priority(1)
+        .mount(&fx.mock.server)
+        .await;
+    let event = fx.pull_request("opened", "feat", true, false);
+    assert_eq!(fx.post("pull_request", &event, Some(SECRET)).await, 200);
+    let job = queued_jobs(&fx.app, fx.tp.project_id).await.remove(0);
+    job::github_webhook::process(job, Data::new(job_state(&fx.app)))
+        .await
+        .expect("the job is deferred");
+    let rows = fx.pull_requests().await;
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0].commits_complete);
+
+    let row = fx
+        .app
+        .state
+        .db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT convert_from(job, 'UTF8')::jsonb ->> 'host_retry' AS host_retry, \
+                    EXTRACT(EPOCH FROM run_at - now())::float8 AS wait \
+             FROM apalis.jobs WHERE convert_from(job, 'UTF8') LIKE $1 AND run_at > now()",
+            [format!("%{}%", fx.tp.project_id).into()],
+        ))
+        .await
+        .expect("query jobs")
+        .expect("deferred job");
+    assert_eq!(row.try_get::<String>("", "host_retry").unwrap(), "1");
+    let wait: f64 = row.try_get("", "wait").expect("wait");
+    assert!((30.0..65.0).contains(&wait), "{wait}");
+}
