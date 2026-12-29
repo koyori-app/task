@@ -18,7 +18,7 @@ use entity::{labels, milestones, project_task_counters, sprints, task_assignees,
 use payload::tasks::{BulkCreateTasksRequest, CreateTaskRequest};
 use sea_orm::{ColumnTrait, QueryFilter};
 
-use crate::access::{is_tenant_admin, require_project_access};
+use crate::access::{is_tenant_admin, require_assignable};
 use crate::custom_fields::{ensure_required_custom_fields, upsert_task_custom_field_values};
 use crate::events::task::{TaskEvent, TaskEventContext, dispatch};
 use crate::task_activities::extract_mentions;
@@ -100,7 +100,17 @@ fn schedule_with_parent_defaults(
 pub async fn create_task_in_txn<C: ConnectionTrait>(
     txn: &C,
     ctx: &CreateTaskContext,
+    payload: CreateTaskRequest,
+) -> Result<tasks::Model, AppError> {
+    create_task_with(txn, ctx, payload, None).await
+}
+
+/// `auto_progress` は、一括作成が全件に使う「完了時に進捗を 100% にする」の値。`None` なら要るときに読む
+async fn create_task_with<C: ConnectionTrait>(
+    txn: &C,
+    ctx: &CreateTaskContext,
     mut payload: CreateTaskRequest,
+    auto_progress: Option<bool>,
 ) -> Result<tasks::Model, AppError> {
     if let (Some(s), Some(h)) = (payload.soft_deadline, payload.hard_deadline)
         && s >= h
@@ -159,7 +169,7 @@ pub async fn create_task_in_txn<C: ConnectionTrait>(
         parent.as_ref(),
     );
 
-    let model = tasks::ActiveModel {
+    let mut active = tasks::ActiveModel {
         id: Set(Uuid::new_v4()),
         project_id: Set(ctx.project_id),
         seq_id: Set(seq_id),
@@ -168,6 +178,7 @@ pub async fn create_task_in_txn<C: ConnectionTrait>(
         status_id: Set(payload.status_id),
         priority: Set(payload.priority.unwrap_or(tasks::TaskPriority::Medium)),
         progress_pct: Set(payload.progress_pct.unwrap_or(0)),
+        progress_before_done: Set(None),
         parent_task_id: Set(payload.parent_task_id),
         milestone_id: Set(payload.milestone_id),
         task_type_id: Set(payload.task_type_id),
@@ -185,16 +196,28 @@ pub async fn create_task_in_txn<C: ConnectionTrait>(
         updated_at: Set(chrono::Utc::now().into()),
         completed_at: Set(crate::statuses::completed_at_in(&status, None)),
         deleted_at: Set(None),
-    }
-    .insert(txn)
-    .await
-    .map_err(crate::task_types::assignment_error)?;
+    };
+    let auto_progress = status.is_done()
+        && match auto_progress {
+            Some(value) => value,
+            None => crate::task_progress::enabled(txn, ctx.project_id).await?,
+        };
+    crate::task_progress::apply(
+        &mut active,
+        Some((false, status.is_done())),
+        auto_progress,
+        None,
+    );
+    let model = active
+        .insert(txn)
+        .await
+        .map_err(crate::task_types::assignment_error)?;
 
     let mut seen = HashSet::new();
     payload.assignees.retain(|a| seen.insert(a.user_id));
 
     for a in &payload.assignees {
-        require_project_access(txn, ctx.tenant_id, ctx.project_id, a.user_id).await?;
+        require_assignable(txn, ctx.tenant_id, ctx.project_id, a.user_id).await?;
         task_assignees::ActiveModel {
             id: Set(Uuid::new_v4()),
             task_id: Set(model.id),
@@ -461,6 +484,7 @@ pub async fn create_task(
 ) -> Result<tasks::Model, AppError> {
     let db = db.conn();
     let txn = db.begin().await?;
+    crate::user_guard::ensure_active_actor(&txn, ctx.actor_id).await?;
     let model = create_task_in_txn(&txn, ctx, payload).await?;
     txn.commit().await?;
     Ok(model)
@@ -476,6 +500,7 @@ pub async fn bulk_create_tasks(
     let db = db.conn();
     let project_id = ctx.project_id;
     let txn = db.begin().await?;
+    crate::user_guard::ensure_active_actor(&txn, ctx.actor_id).await?;
     // ロック順は単体作成と同じ「カウンター → sprint」。sprint は UUID 昇順でまとめて取り、
     // スプリント完了処理（UUID 昇順）と逆順にならないようにする。
     lock_task_counter(&txn, project_id).await?;
@@ -491,9 +516,10 @@ pub async fn bulk_create_tasks(
             .all(&txn)
             .await?;
     }
+    let auto_progress = crate::task_progress::enabled(&txn, project_id).await?;
     let mut models = Vec::with_capacity(payload.tasks.len());
     for (i, item) in payload.tasks.into_iter().enumerate() {
-        let model = create_task_in_txn(&txn, ctx, item)
+        let model = create_task_with(&txn, ctx, item, Some(auto_progress))
             .await
             .map_err(|e| match e {
                 AppError::Internal(_) => e,
@@ -554,6 +580,8 @@ pub async fn set_archived(
         notify: true,
     };
     let txn = db.begin().await?;
+    // 活動が参照する操作者の行は、タスクの行より先に取る（強制削除と同じ向き。service::user_guard）
+    crate::user_guard::ensure_active_actor(&txn, actor_id).await?;
     let task = crate::task_completion::lock_task(&txn, task.project_id, task.id).await?;
     if task.is_archived == archived {
         txn.commit().await?;
@@ -595,6 +623,7 @@ mod tests {
             status_id: Uuid::nil(),
             priority: tasks::TaskPriority::Medium,
             progress_pct: 0,
+            progress_before_done: None,
             parent_task_id: None,
             milestone_id: None,
             sprint_id: None,

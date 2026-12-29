@@ -12,26 +12,12 @@ use sea_orm::{
 use uuid::Uuid;
 
 use super::email::normalize_email;
+use super::email_verification::STORE_TOKEN_SCRIPT;
 use crate::auth::AuthError;
 use crate::oauth::settings::OAuthSettings;
+use crate::user_guard::lock_user;
 use common::cache::redis::RedisConnection;
 use entity::{oauth_connections, users};
-
-static STORE_TOKEN_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
-    redis::Script::new(
-        r#"
-        local user_key = KEYS[1]
-        local token_key = KEYS[2]
-        local old_token = redis.call('GET', user_key)
-        if old_token then
-            redis.call('DEL', ARGV[1] .. old_token)
-        end
-        redis.call('SET', token_key, ARGV[2], 'EX', ARGV[4])
-        redis.call('SET', user_key, ARGV[3], 'EX', ARGV[4])
-        return 1
-        "#,
-    )
-});
 
 static CONSUME_TOKEN_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
     redis::Script::new(
@@ -57,35 +43,62 @@ pub const RATE_LIMIT_SECS: u64 = 60;
 
 const KEY_TOKEN: &str = "pw_reset:t:";
 const KEY_USER: &str = "pw_reset:u:";
+const KEY_GEN: &str = "pw_reset:gen:";
 const KEY_RL: &str = "pw_reset:rl:";
 
+/// 管理者の発行のトークンを保存する。前のトークンと世代に関わらず置き換え、これより前に積まれた
+/// ジョブの試行には置き換えさせない。
 pub async fn store_token(
     redis: &RedisConnection,
     user_id: Uuid,
     token: &str,
 ) -> Result<(), anyhow::Error> {
+    let now = Utc::now().timestamp_millis() as u64;
+    store(redis, user_id, token, now, "").await?;
+    Ok(())
+}
+
+/// リセットメールのジョブのトークンを保存する。`issued_at` はジョブを積んだ時刻（Unix ミリ秒）、
+/// `task_id` はタスク ID（空にしない）。より新しい発行か、同時刻の別のジョブのトークンがあれば、
+/// 何も書かずに `false` を返す。
+pub async fn store_token_at(
+    redis: &RedisConnection,
+    user_id: Uuid,
+    token: &str,
+    issued_at: u64,
+    task_id: &str,
+) -> Result<bool, anyhow::Error> {
+    store(redis, user_id, token, issued_at, task_id).await
+}
+
+async fn store(
+    redis: &RedisConnection,
+    user_id: Uuid,
+    token: &str,
+    issued_at: u64,
+    task_id: &str,
+) -> Result<bool, anyhow::Error> {
     let mut conn = redis
         .conn
         .acquire()
         .await
         .map_err(|e| anyhow::anyhow!("redis acquire failed: {e}"))?;
 
-    let user_key = format!("{KEY_USER}{user_id}");
-    let token_key = format!("{KEY_TOKEN}{token}");
-    let ttl = TOKEN_TTL_SECS.to_string();
-
-    STORE_TOKEN_SCRIPT
-        .key(&user_key)
-        .key(&token_key)
+    let applied: i32 = STORE_TOKEN_SCRIPT
+        .key(format!("{KEY_USER}{user_id}"))
+        .key(format!("{KEY_GEN}{user_id}"))
+        .key(format!("{KEY_TOKEN}{token}"))
         .arg(KEY_TOKEN)
         .arg(user_id.to_string())
         .arg(token)
-        .arg(&ttl)
-        .invoke_async::<()>(&mut conn)
+        .arg(TOKEN_TTL_SECS.to_string())
+        .arg(issued_at.to_string())
+        .arg(task_id)
+        .invoke_async(&mut conn)
         .await
         .map_err(|e| anyhow::anyhow!("redis store_token script: {e}"))?;
 
-    Ok(())
+    Ok(applied == 1)
 }
 
 /// Returns the user id bound to a reset token without consuming it.
@@ -211,13 +224,16 @@ pub async fn complete_reset(
         .begin()
         .await
         .map_err(|e| AuthError::Internal(e.into()))?;
-    let user = users::Entity::find_by_id(user_id)
-        .one(&txn)
+    let user = lock_user(&txn, user_id)
         .await?
         .ok_or_else(|| AuthError::Internal(anyhow::anyhow!("user missing for token")))?;
 
     if user.is_bot() {
         return Err(AuthError::Forbidden);
+    }
+    // トークンの確認の後に強制削除された利用者に、パスワードを付け直さない
+    if user.is_tombstone() {
+        return Err(AuthError::InvalidPasswordResetToken);
     }
     let email_verified = user.email_verified;
     let mut active: users::ActiveModel = user.into();
@@ -293,14 +309,20 @@ pub async fn change_password(
 ) -> Result<(), AuthError> {
     let db = db.conn();
     let user_id = user.id;
-    let mut active: users::ActiveModel = user.into();
-    active.password_hash = Set(Some(password_hash));
-    active.sessions_revoked_at = Set(Some(Utc::now().into()));
-
     let txn = db
         .begin()
         .await
         .map_err(|e| AuthError::Internal(e.into()))?;
+    let user = lock_user(&txn, user_id)
+        .await?
+        .ok_or(AuthError::Unauthorized)?;
+    // 認証の後に停止・強制削除された利用者に、パスワードを付け直さない
+    if user.is_suspended {
+        return Err(AuthError::Suspended);
+    }
+    let mut active: users::ActiveModel = user.into();
+    active.password_hash = Set(Some(password_hash));
+    active.sessions_revoked_at = Set(Some(Utc::now().into()));
     active.update(&txn).await?;
     crate::auth::revoke_user_personal_tokens(&txn, user_id).await?;
     txn.commit()

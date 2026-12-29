@@ -2,6 +2,7 @@
 import { useNow } from '@/composables/useNow';
 import type { components } from '@/generated/api';
 import { forgeHost } from '@/lib/forge-host';
+import { pushFailureHint, pushFailureReason } from '@/lib/forge-issue';
 import { relativeTime } from '@/lib/task-activity';
 
 /**
@@ -32,6 +33,19 @@ const now = useNow();
     <p v-if="issue.pending_push" class="text-xs text-[var(--koyori-color-warning)]">
       {{ forgeHost(issue.host)?.label ?? 'GitHub' }} への反映待ち
     </p>
+    <div v-else-if="issue.push_failed_at" class="grid gap-1 text-xs">
+      <p class="text-[var(--koyori-color-danger)]">
+        {{ forgeHost(issue.host)?.label ?? 'GitHub' }} へ反映できませんでした（{{
+          relativeTime(issue.push_failed_at, now)
+        }}）
+      </p>
+      <p v-if="pushFailureReason(issue.push_failure_status)">
+        {{ pushFailureReason(issue.push_failure_status) }}
+      </p>
+      <p v-if="pushFailureHint(issue.push_failure_status)">
+        {{ pushFailureHint(issue.push_failure_status) }}
+      </p>
+    </div>
     <!-- 同期の時刻を控える前の行は null。版の時刻で埋めると同期していないのに新しく見える -->
     <p v-if="issue.last_synced_at" class="text-xs text-muted-foreground">
       最終同期 {{ relativeTime(issue.last_synced_at, now) }}

@@ -532,6 +532,7 @@ async fn insert_project_in_tenant(app: &TestApp, tenant_id: Uuid) -> TestTenantP
         is_public: Set(false),
         public_attachments: Set(false),
         public_reviews: Set(false),
+        auto_progress_on_done: Set(false),
     }
     .insert(&app.state.db)
     .await
@@ -1997,6 +1998,7 @@ async fn github_http_integration_suite() {
             is_public: Set(false),
             public_attachments: Set(false),
             public_reviews: Set(false),
+            auto_progress_on_done: sea_orm::ActiveValue::Set(false),
         }
         .insert(&app.state.db)
         .await
@@ -2310,45 +2312,45 @@ async fn github_http_integration_suite() {
             .expect("store select token");
 
         let (a, b, c, d) = tokio::join!(
-            github_oauth_state::claim_select_token(&app.state.redis_client, &token),
-            github_oauth_state::claim_select_token(&app.state.redis_client, &token),
-            github_oauth_state::claim_select_token(&app.state.redis_client, &token),
-            github_oauth_state::claim_select_token(&app.state.redis_client, &token),
+            github_oauth_state::take_select_token(&app.state.redis_client, &token),
+            github_oauth_state::take_select_token(&app.state.redis_client, &token),
+            github_oauth_state::take_select_token(&app.state.redis_client, &token),
+            github_oauth_state::take_select_token(&app.state.redis_client, &token),
         );
         let claimed = [a, b, c, d]
             .into_iter()
             .filter_map(|r| r.expect("claim select token"))
             .collect::<Vec<_>>();
         assert_eq!(claimed.len(), 1, "権利を取れるのは 1 本だけ");
-        let (claimed_payload, remaining_ttl) = claimed.into_iter().next().expect("claimed");
+        let (claimed_payload, expires_at) = claimed.into_iter().next().expect("claimed");
         assert_eq!(claimed_payload.project_id, tp.project_id);
-        // 単位はミリ秒（PTTL）。秒（TTL）に取り違えると戻したトークンが即座に切れるので、
-        // 秒単位なら必ず落ちる値で押さえる（10 分 = 600_000 ミリ秒 / 600 秒）。
+        // 失効時刻の単位は Unix ミリ秒。秒に取り違えると過去になり、必ず落ちる。
+        let remaining = expires_at - chrono::Utc::now().timestamp_millis();
         assert!(
-            remaining_ttl > 500_000,
-            "残り TTL をミリ秒で返す: {remaining_ttl}"
+            (500_000..=600_000).contains(&remaining),
+            "失効時刻を Unix ミリ秒で返す: {expires_at}"
         );
 
         // 戻したトークンは有効期限が延びない（DB 更新に失敗して選び直させるとき用）。
-        // 渡す TTL は元の 10 分から充分離しておく。残り TTL ちょうどで比べると、
-        // 「引数を無視して store_select_token に戻す」退行を数ミリ秒差で見逃す。
-        const RESTORED_TTL_MILLIS: i64 = 5_000;
+        // 渡す失効時刻は元の 10 分後から充分離しておき、「引数を無視して
+        // store_select_token に戻す」退行も見分ける。
+        let shortened = chrono::Utc::now().timestamp_millis() + 5_000;
         github_oauth_state::restore_select_token(
             &app.state.redis_client,
             &token,
             &claimed_payload,
-            RESTORED_TTL_MILLIS,
+            shortened,
         )
         .await
         .expect("restore select token");
-        let (_, ttl_after_restore) =
-            github_oauth_state::claim_select_token(&app.state.redis_client, &token)
+        let (_, expires_after_restore) =
+            github_oauth_state::take_select_token(&app.state.redis_client, &token)
                 .await
                 .expect("claim restored token")
                 .expect("restored token is usable again");
-        assert!(
-            ttl_after_restore <= RESTORED_TTL_MILLIS,
-            "戻したトークンで TTL が延びない: {ttl_after_restore} <= {RESTORED_TTL_MILLIS}"
+        assert_eq!(
+            expires_after_restore, shortened,
+            "戻したトークンの失効時刻は変わらない"
         );
 
         // インストール控えは、控えている当人のときだけ消える。
@@ -2601,16 +2603,23 @@ async fn github_http_integration_suite() {
         );
 
         // 有効期限は 600 秒。期限の直前は使え、到達後は拒否される
-        // （600 秒待つ代わりに、取り上げた残り TTL を縮めて戻す）
-        let (payload, ttl) =
-            github_oauth_state::claim_select_token(&app.state.redis_client, &token)
+        // （600 秒待つ代わりに、失効時刻を早めて戻す）
+        let (payload, expires_at) =
+            github_oauth_state::take_select_token(&app.state.redis_client, &token)
                 .await
                 .expect("claim select token")
                 .expect("select token exists");
+        let now = chrono::Utc::now().timestamp_millis();
+        let ttl = expires_at - now;
         assert!((590_000..=600_000).contains(&ttl), "TTL は 600 秒: {ttl}");
-        github_oauth_state::restore_select_token(&app.state.redis_client, &token, &payload, 2_000)
-            .await
-            .expect("restore select token");
+        github_oauth_state::restore_select_token(
+            &app.state.redis_client,
+            &token,
+            &payload,
+            now + 2_000,
+        )
+        .await
+        .expect("restore select token");
         assert_eq!(
             get_repositories(&app, &b, &token).await.status(),
             StatusCode::OK
@@ -3063,15 +3072,86 @@ async fn forgejo_project_scenarios(app: &mut TestApp) {
     );
     let first = find_integration(app, &empty).await.expect("connected");
 
-    // リポジトリを変える再接続は行を更新し、id（接続の世代）は変えない
+    // 同じリポジトリの選び直しは行を書き換え、id（接続の世代）は変えない
+    let token = reuse_token(app, &empty, source_row.id).await;
+    assert_eq!(
+        connect(app, &empty, &token, "repo-3").await.status(),
+        StatusCode::NO_CONTENT
+    );
+    let same = find_integration(app, &empty).await.expect("reselected");
+    assert_eq!(same.id, first.id);
+
+    // 別のリポジトリへの切り替えは行を作り直す。作成者と作成日時は前の行から引き継ぎ、
+    // 前のリポジトリの行は残し、Issue のリンクは消す
+    crate::common::insert_status(
+        &app.state.db,
+        Uuid::new_v4(),
+        empty.project_id,
+        "Todo",
+        "#111111",
+        0,
+        entity::project_statuses::StatusCategory::Todo,
+        true,
+        false,
+    )
+    .await
+    .expect("insert status");
+    let creator = app.insert_user(false, false).await;
+    let created_at: sea_orm::prelude::DateTimeWithTimeZone =
+        "2026-01-02T03:04:05Z".parse().expect("created_at");
+    forge_integrations::ActiveModel {
+        id: Set(first.id),
+        created_by: Set(creator.id),
+        created_at: Set(created_at),
+        ..Default::default()
+    }
+    .update(&app.state.db)
+    .await
+    .expect("rewrite creator");
+    let old = service::forge::integration::Integration::Github(first.clone());
+    let import = async |number: i32| {
+        service::github::sync::apply_issue(
+            &app.state.db,
+            &old,
+            &service::github::sync::IssueUpdate {
+                number,
+                content: service::github::sync::SyncedContent {
+                    title: format!("issue {number}"),
+                    body: String::new(),
+                    closed: false,
+                },
+                updated_at: chrono::Utc::now(),
+            },
+        )
+        .await
+        .expect("apply issue");
+        entity::github_issue_links::Entity::find()
+            .filter(entity::github_issue_links::Column::ProjectId.eq(empty.project_id))
+            .all(&app.state.db)
+            .await
+            .expect("query issue links")
+            .len()
+    };
+    assert_eq!(import(1).await, 1);
     let token = reuse_token(app, &empty, source_row.id).await;
     assert_eq!(
         connect(app, &empty, &token, "repo-2").await.status(),
         StatusCode::NO_CONTENT
     );
     let second = find_integration(app, &empty).await.expect("reconnected");
-    assert_eq!(second.id, first.id);
+    assert_ne!(second.id, first.id);
     assert_eq!(second.repo_name, "repo-2");
+    assert_eq!(second.created_by, creator.id);
+    assert_eq!(second.created_at, created_at);
+    // 切り替えの前に連携行を読んだ取り込みは、何も書かない（前のリンクも残っていない）
+    assert_eq!(import(2).await, 0);
+    let old_repository = entity::forge_repositories::Entity::find()
+        .filter(entity::forge_repositories::Column::ProjectId.eq(empty.project_id))
+        .filter(entity::forge_repositories::Column::Name.eq("repo-3"))
+        .one(&app.state.db)
+        .await
+        .expect("query repository");
+    assert!(old_repository.is_some());
 
     // インストールのトークンの書き戻しは GitHub の行だけに当たる
     let written = service::forge::integration::update_github(
@@ -3159,6 +3239,7 @@ async fn insert_personal_project(
         is_public: Set(false),
         public_attachments: Set(false),
         public_reviews: Set(false),
+        auto_progress_on_done: Set(false),
     }
     .insert(&app.state.db)
     .await

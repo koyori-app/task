@@ -705,6 +705,7 @@ async fn oauth_callback_requires_2fa_setup_for_every_membership_form() {
                 is_public: Set(false),
                 public_attachments: Set(false),
                 public_reviews: Set(false),
+                auto_progress_on_done: Set(false),
             }
             .insert(&app.state.db)
             .await

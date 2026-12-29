@@ -92,6 +92,16 @@ describe('useRenderedComment', () => {
     ]);
   });
 
+  it('文字数は code point で数える（絵文字だけの 65536 文字は 1 回で送り、65537 文字は送らない）', async () => {
+    void renderComment(item(1, '😀'.repeat(40_000)));
+    void renderComment(item(2, '😀'.repeat(25_536)));
+    const over = renderComment(item(3, '😀'.repeat(65_537)));
+    await flushPromises();
+
+    expect(calls.map((c) => c.items.map((i) => i.scope))).toEqual([['comment-1', 'comment-2']]);
+    expect(await over).toBeNull();
+  });
+
   it('1 件で上限を超える本文は送らずに素の文字にし、他の本文は描く', async () => {
     const big = renderComment(item(1, 'a'.repeat(65_537)));
     // 文字数は上限内でも、札の表と合わせて JSON がバイト数の上限（524288）を超える本文

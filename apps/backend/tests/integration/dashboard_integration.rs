@@ -65,6 +65,7 @@ async fn seed(
             status_id: Set(status),
             priority: Set(tasks::TaskPriority::Medium),
             progress_pct: Set(0),
+            progress_before_done: Set(None),
             parent_task_id: Set(None),
             milestone_id: Set(None),
             soft_deadline: Set(Some(
@@ -452,6 +453,7 @@ async fn task_statuses_are_read_only_for_the_shown_page() {
             is_public: Set(false),
             public_attachments: Set(false),
             public_reviews: Set(false),
+            auto_progress_on_done: Set(false),
         }
         .insert(&app.state.db)
         .await
@@ -478,6 +480,7 @@ async fn task_statuses_are_read_only_for_the_shown_page() {
         is_public: Set(false),
         public_attachments: Set(false),
         public_reviews: Set(false),
+        auto_progress_on_done: Set(false),
     }
     .insert(&app.state.db)
     .await

@@ -41,6 +41,7 @@ pub struct Model {
     pub require_all_assignees_done: bool,
     pub task_type_id: Option<Uuid>,
     pub members_only: bool,
+    pub progress_before_done: Option<i16>,
     pub created_via: Option<super::super::tasks::TaskCreatedVia>,
     #[sea_orm(has_many)]
     pub forge_branch_links: HasMany<super::forge_branch_links::Entity>,
