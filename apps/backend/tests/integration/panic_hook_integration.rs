@@ -5,10 +5,10 @@
 
 use std::process::Command;
 
-use backend::observability::{PANIC_MESSAGE_WITHHELD, install_panic_hook};
+use backend::observability::{PANIC_MESSAGE_WITHHELD, run_with_panic_hook};
 
 const SECRET: &str = "secret@example.com";
-/// 子として起こされたときだけ入る。値が `hook` なら本番のフックを置く
+/// 子として起こされたときだけ入る。値が `hook` なら本番の起動の入口（`run_with_panic_hook`）の中で panic させる
 const CHILD_ENV: &str = "PANIC_HOOK_CHILD";
 
 /// 子の本体。親の実行（環境変数が無い）では何もしない
@@ -17,11 +17,15 @@ fn child_panics() {
     let Ok(mode) = std::env::var(CHILD_ENV) else {
         return;
     };
+    let panics = || {
+        let _ = std::panic::catch_unwind(|| panic!("{SECRET} exploded"));
+        let _ = std::panic::catch_unwind(|| panic!("static text"));
+    };
     if mode == "hook" {
-        install_panic_hook();
+        run_with_panic_hook(async { panics() }).expect("runtime");
+    } else {
+        panics();
     }
-    let _ = std::panic::catch_unwind(|| panic!("{SECRET} exploded"));
-    let _ = std::panic::catch_unwind(|| panic!("static text"));
 }
 
 fn child_stderr(mode: &str) -> String {

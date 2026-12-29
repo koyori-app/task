@@ -1,12 +1,7 @@
 use backend::{AppState, server::run, utils::smtp::SmtpClient};
 
-// 起動時の panic も伏せるため、ランタイムを作る前にフックを置く（`#[tokio::main]` は本体より先にランタイムを作る）
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    backend::observability::install_panic_hook();
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?
-        .block_on(run_server())
+    backend::observability::run_with_panic_hook(run_server())?
 }
 
 async fn run_server() -> Result<(), Box<dyn std::error::Error>> {

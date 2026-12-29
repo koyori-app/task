@@ -119,10 +119,17 @@ pub fn panic_message(payload: &(dyn Any + Send)) -> &str {
         .unwrap_or(PANIC_MESSAGE_WITHHELD)
 }
 
-/// `main` の先頭で 1 度だけ呼ぶ。panic フックの持ち主はここだけにする
-/// （Sentry の panic 連携は入れていない）。試験のプロセスには置かない
-pub fn install_panic_hook() {
+/// 本番の起動の入口。panic フックを置いてから、ランタイムを作って `body` を走らせる。
+///
+/// 起動時の panic も伏せるため、ランタイムを作る前にフックを置く（`#[tokio::main]` は本体より先に
+/// ランタイムを作る）。panic フックの持ち主はここだけにする（Sentry の panic 連携は入れていない）。
+/// `main` と、フックを確かめる試験の子プロセスだけが呼ぶ
+pub fn run_with_panic_hook<F: Future>(body: F) -> std::io::Result<F::Output> {
     std::panic::set_hook(Box::new(report_panic));
+    Ok(tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(body))
 }
 
 /// panic を標準エラーに 1 行、Sentry に 1 件で報告する。出すのは場所・スレッド名・

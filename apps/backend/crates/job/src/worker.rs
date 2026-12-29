@@ -105,6 +105,19 @@ where
     }
 }
 
+/// `future` を走らせ、panic しても `cleanup` を済ませてから panic を外へ渡す。
+///
+/// [`CatchJobPanicLayer`] は panic をその試行の `Err` に変えるだけで、ジョブが持っていたロックや枠は
+/// 返さない。持ったまま抜けると TTL が切れるまで残るので、持っている間の処理はこれで包む
+pub async fn finally_unwind<T>(
+    future: impl Future<Output = T>,
+    cleanup: impl Future<Output = ()>,
+) -> T {
+    let outcome = AssertUnwindSafe(future).catch_unwind().await;
+    cleanup.await;
+    outcome.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
 /// [`with_job_layers`] が足す層の型
 pub type JobLayers<M> = Stack<
     CatchJobPanicLayer,
@@ -140,6 +153,26 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cleanup_runs_before_the_panic_goes_on() {
+        let cleaned = std::sync::atomic::AtomicBool::new(false);
+        let outcome = AssertUnwindSafe(finally_unwind(async { panic!("in the job") }, async {
+            cleaned.store(true, std::sync::atomic::Ordering::SeqCst)
+        }))
+        .catch_unwind()
+        .await;
+        assert!(outcome.is_err(), "panic は外へ渡る");
+        assert!(cleaned.load(std::sync::atomic::Ordering::SeqCst));
+
+        let cleaned = std::sync::atomic::AtomicBool::new(false);
+        let value = finally_unwind(async { 7 }, async {
+            cleaned.store(true, std::sync::atomic::Ordering::SeqCst)
+        })
+        .await;
+        assert_eq!(value, 7);
+        assert!(cleaned.load(std::sync::atomic::Ordering::SeqCst));
+    }
 
     #[test]
     fn errors_show_fixed_messages() {
