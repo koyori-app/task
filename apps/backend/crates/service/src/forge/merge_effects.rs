@@ -73,8 +73,11 @@ pub async fn apply_merge_effects(
 
     let mut targets = Vec::new();
     for text in [&event.title, &event.body, &event.head_branch] {
-        for target in task_refs::resolve(&txn, project.tenant_id, &task_refs::extract(text)).await?
-        {
+        let refs = task_refs::extract_from_host(
+            text,
+            &format_args!("{}/{}#{number} merge", repo.repo_owner, repo.repo_name),
+        );
+        for target in task_refs::resolve(&txn, project.tenant_id, &refs).await? {
             targets.push((target.task_id, target.closes));
         }
     }
@@ -110,7 +113,8 @@ pub async fn apply_merge_effects(
         .collect();
     // 移す先（プロジェクトごとの既定の完了）を、タスク行より先に KEY SHARE で取る。
     // タスク行を持ったまま外部キーの検査で既定の完了の行を待つと、分類の変更とデッドロックする
-    let mut done_by_project: BTreeMap<Uuid, Option<project_statuses::Model>> = BTreeMap::new();
+    // 値は (既定の完了, 完了時に進捗を 100% にするか)
+    let mut done_by_project: BTreeMap<Uuid, (project_statuses::Model, bool)> = BTreeMap::new();
     if !closing.is_empty() {
         let projects: BTreeSet<Uuid> = tasks::Entity::find()
             .select_only()
@@ -122,8 +126,10 @@ pub async fn apply_merge_effects(
             .into_iter()
             .collect();
         for project_id in projects {
-            let done = crate::statuses::lock_default_done_status(&txn, project_id).await?;
-            done_by_project.insert(project_id, done);
+            if let Some(done) = crate::statuses::lock_default_done_status(&txn, project_id).await? {
+                let auto_progress = crate::task_progress::enabled(&txn, project_id).await?;
+                done_by_project.insert(project_id, (done, auto_progress));
+            }
         }
     }
     let mut pending_push = Vec::new();
@@ -154,7 +160,7 @@ pub async fn apply_merge_effects(
             continue;
         }
         // 取った後にタスクのプロジェクトが変わることは無い（移動の API が無い）
-        let Some(done) = done_by_project.get(&task.project_id).cloned().flatten() else {
+        let Some((done, auto_progress)) = done_by_project.get(&task.project_id).cloned() else {
             tracing::warn!(
                 %task_id,
                 task_project_id = %task.project_id,
@@ -171,6 +177,7 @@ pub async fn apply_merge_effects(
         let mut active: tasks::ActiveModel = task.into();
         active.status_id = Set(done.id);
         active.completed_at = Set(crate::statuses::completed_at_in(&done, completed_at));
+        crate::task_progress::apply(&mut active, Some((false, true)), auto_progress, None);
         active.updated_at = Set(now.into());
         active.update(&txn).await?;
         // 通常のタスク更新と同じく、取り込み元 Issue への書き戻し要求を同じトランザクションで残す。

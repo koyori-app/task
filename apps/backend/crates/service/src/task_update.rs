@@ -287,6 +287,8 @@ async fn update_task_once(
     let mut active: tasks::ActiveModel = task.into();
     // ステータスが変わるときの (変更前が完了, 変更後が完了)。担当者ごとの完了の判定に使う
     let mut status_move: Option<(bool, bool)> = None;
+    // 進捗の判定に使う。今と同じステータスの再送も、指定ありとして区別する
+    let mut progress_move: Option<(bool, bool)> = None;
     if let Some(ref v) = payload.title {
         active.title = Set(v.clone());
     }
@@ -304,6 +306,7 @@ async fn update_task_once(
                 .is_some_and(|old| old.is_done());
             status_move = Some((was_done, status.is_done()));
         }
+        progress_move = status_move.or(Some((status.is_done(), status.is_done())));
         if status.is_done() {
             ensure_required_custom_fields(
                 &txn,
@@ -325,9 +328,14 @@ async fn update_task_once(
     if let Some(v) = payload.priority {
         active.priority = Set(v);
     }
-    if let Some(v) = payload.progress_pct {
-        active.progress_pct = Set(v);
-    }
+    let auto_progress = progress_move == Some((false, true))
+        && crate::task_progress::enabled(&txn, project_id).await?;
+    crate::task_progress::apply(
+        &mut active,
+        progress_move,
+        auto_progress,
+        payload.progress_pct,
+    );
     if payload.clear_milestone_id {
         active.milestone_id = Set(None);
     } else if let Some(v) = payload.milestone_id {
@@ -645,6 +653,9 @@ pub async fn bulk_update_one(
             dispatch(&txn, &ctx, TaskEvent::StatusChanged { from, to }).await?;
         }
     }
+    let auto_progress = status_move == Some((false, true))
+        && crate::task_progress::enabled(&txn, project_id).await?;
+    crate::task_progress::apply(&mut active, status_move, auto_progress, None);
 
     if update.clear_sprint_id {
         active.sprint_id = Set(None);

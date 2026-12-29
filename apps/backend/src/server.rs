@@ -34,9 +34,7 @@ use job::{
     github_webhook::{self, QUEUE_NAME as GITHUB_WEBHOOK_QUEUE},
     notification_email, notification_retention,
     password_reset_email::{self, QUEUE_NAME as PW_RESET_QUEUE},
-    review_summary::{
-        self, MAX_RETRIES as REVIEW_SUMMARY_MAX_RETRIES, QUEUE_NAME as REVIEW_SUMMARY_QUEUE,
-    },
+    review_summary::{self, QUEUE_NAME as REVIEW_SUMMARY_QUEUE},
     supervise::supervise,
     tenant_invitation_email::{self, QUEUE_NAME as TENANT_INVITATION_QUEUE},
     tenant_invitation_retention,
@@ -147,13 +145,14 @@ pub async fn run(
     let email_worker_storage = verification_email::build_storage(&pg_pool, settings);
     let email_worker_state = job_state.clone();
     let email_worker_concurrency = verification_email::worker_concurrency(settings);
+    let retry_pool = pg_pool.clone();
     let email_worker = tokio::spawn(supervise(
         format!("{QUEUE_NAME}-worker"),
         move |ctx| {
             let worker = WorkerBuilder::new(ctx)
                 .backend(verification_email::worker_backend(&email_worker_storage))
                 .concurrency(email_worker_concurrency)
-                .retry(job::retry_policy())
+                .layer(job::RetryDelayLayer::new(retry_pool.clone()))
                 .layer(JobFailureReportLayer::new(QUEUE_NAME))
                 .enable_tracing()
                 .data(email_worker_state.clone())
@@ -166,6 +165,7 @@ pub async fn run(
     let pw_reset_worker_storage = password_reset_email::build_storage(&pg_pool, settings);
     let pw_reset_worker_state = job_state.clone();
     let pw_reset_worker_concurrency = password_reset_email::worker_concurrency(settings);
+    let retry_pool = pg_pool.clone();
     let pw_reset_worker = tokio::spawn(supervise(
         format!("{PW_RESET_QUEUE}-worker"),
         move |ctx| {
@@ -174,7 +174,7 @@ pub async fn run(
                     &pw_reset_worker_storage,
                 ))
                 .concurrency(pw_reset_worker_concurrency)
-                .retry(job::retry_policy())
+                .layer(job::RetryDelayLayer::new(retry_pool.clone()))
                 .layer(JobFailureReportLayer::new(PW_RESET_QUEUE))
                 .enable_tracing()
                 .data(pw_reset_worker_state.clone())
@@ -189,6 +189,7 @@ pub async fn run(
     let already_registered_worker_state = job_state.clone();
     let already_registered_worker_concurrency =
         already_registered_email::worker_concurrency(settings);
+    let retry_pool = pg_pool.clone();
     let already_registered_worker = tokio::spawn(supervise(
         format!("{ALREADY_REGISTERED_QUEUE}-worker"),
         move |ctx| {
@@ -197,7 +198,7 @@ pub async fn run(
                     &already_registered_worker_storage,
                 ))
                 .concurrency(already_registered_worker_concurrency)
-                .retry(job::retry_policy())
+                .layer(job::RetryDelayLayer::new(retry_pool.clone()))
                 .layer(JobFailureReportLayer::new(ALREADY_REGISTERED_QUEUE))
                 .enable_tracing()
                 .data(already_registered_worker_state.clone())
@@ -210,6 +211,7 @@ pub async fn run(
     let tenant_invitation_worker_storage =
         tenant_invitation_email::build_storage(&pg_pool, settings);
     let tenant_invitation_worker_state = job_state.clone();
+    let retry_pool = pg_pool.clone();
     let tenant_invitation_worker = tokio::spawn(supervise(
         format!("{TENANT_INVITATION_QUEUE}-worker"),
         move |ctx| {
@@ -217,7 +219,7 @@ pub async fn run(
                 .backend(tenant_invitation_email::worker_backend(
                     &tenant_invitation_worker_storage,
                 ))
-                .retry(job::retry_policy())
+                .layer(job::RetryDelayLayer::new(retry_pool.clone()))
                 .layer(JobFailureReportLayer::new(TENANT_INVITATION_QUEUE))
                 .enable_tracing()
                 .data(tenant_invitation_worker_state.clone())
@@ -230,13 +232,14 @@ pub async fn run(
     let github_worker_storage = github_webhook::build_storage(&pg_pool, settings);
     let github_worker_state = job_state.clone();
     let github_worker_concurrency = github_webhook::worker_concurrency(settings);
+    let retry_pool = pg_pool.clone();
     let github_worker = tokio::spawn(supervise(
         format!("{GITHUB_WEBHOOK_QUEUE}-worker"),
         move |ctx| {
             let worker = WorkerBuilder::new(ctx)
                 .backend(github_webhook::worker_backend(&github_worker_storage))
                 .concurrency(github_worker_concurrency)
-                .retry(job::retry_policy())
+                .layer(job::RetryDelayLayer::new(retry_pool.clone()))
                 .layer(JobFailureReportLayer::new(GITHUB_WEBHOOK_QUEUE))
                 .enable_tracing()
                 .data(github_worker_state.clone())
@@ -249,6 +252,7 @@ pub async fn run(
     let review_summary_worker_storage = review_summary::build_storage(&pg_pool, settings);
     let review_summary_worker_state = job_state.clone();
     let review_summary_worker_concurrency = review_summary::worker_concurrency(settings);
+    let retry_pool = pg_pool.clone();
     let review_summary_worker = tokio::spawn(supervise(
         format!("{REVIEW_SUMMARY_QUEUE}-worker"),
         move |ctx| {
@@ -257,7 +261,7 @@ pub async fn run(
                     &review_summary_worker_storage,
                 ))
                 .concurrency(review_summary_worker_concurrency)
-                .retry(job::retry_policy_within(REVIEW_SUMMARY_MAX_RETRIES))
+                .layer(job::RetryDelayLayer::new(retry_pool.clone()))
                 .layer(JobFailureReportLayer::new(REVIEW_SUMMARY_QUEUE))
                 .enable_tracing()
                 .data(review_summary_worker_state.clone())
@@ -271,6 +275,7 @@ pub async fn run(
     let issue_sync_worker_storage = github_issue_sync::build_storage(&pg_pool, settings);
     let issue_sync_worker_state = job_state;
     let issue_sync_worker_concurrency = github_issue_sync::worker_concurrency(settings);
+    let retry_pool = pg_pool.clone();
     let issue_sync_worker = tokio::spawn(supervise(
         format!("{GITHUB_ISSUE_SYNC_QUEUE}-worker"),
         move |ctx| {
@@ -279,7 +284,7 @@ pub async fn run(
                     &issue_sync_worker_storage,
                 ))
                 .concurrency(issue_sync_worker_concurrency)
-                .retry(job::retry_policy())
+                .layer(job::RetryDelayLayer::new(retry_pool.clone()))
                 .layer(JobFailureReportLayer::new(GITHUB_ISSUE_SYNC_QUEUE))
                 .enable_tracing()
                 .data(issue_sync_worker_state.clone())

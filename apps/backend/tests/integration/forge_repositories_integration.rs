@@ -70,6 +70,7 @@ async fn apply(
         false,
         generation,
         || async { Err::<PullRequestSnapshot, _>(anyhow::anyhow!("取り直しは起きない")) },
+        |_| async { Ok(true) },
     )
     .await
     .expect("apply pull request")
