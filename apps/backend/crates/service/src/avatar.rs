@@ -5,12 +5,10 @@
 
 use std::sync::LazyLock;
 
-use entity::users;
 use regex::Regex;
 use sea_orm::prelude::Uuid;
-use sea_orm::{DatabaseTransaction, DbErr, EntityTrait, QuerySelect};
 
-use crate::storage::StorageBackend;
+use crate::storage::{StorageBackend, StorageError};
 
 /// アバター画像ファイルの上限（multipart の枠は含まない）。
 pub const AVATAR_MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -66,20 +64,12 @@ pub fn avatar_url(base_url: &str, key: &str) -> String {
     format!("{base_url}/v1/avatars/{key}")
 }
 
-/// 利用者の行を `FOR UPDATE` で読む。アバターの 2 列を書く経路は、トランザクションの
-/// 最初にこれを呼び、差分・古いキーをこの行から作る（同時の書き込みで CHECK に当たらないように）。
-pub async fn lock_user(txn: &DatabaseTransaction, id: Uuid) -> Result<Option<users::Model>, DbErr> {
-    users::Entity::find_by_id(id)
-        .lock_exclusive()
-        .one(txn)
-        .await
-}
-
-/// 使われなくなったアバター画像を消す。DB はコミット済みなので、失敗しても
-/// 応答は成功のままにして孤児 object として記録だけ残す。
+/// 使われなくなった、または使われずに終わったアバター画像を消す。失敗しても
+/// 応答は変えず、孤児 object として記録だけ残す。保存に失敗した画像は元から無いことがある。
 pub async fn delete_avatar_object(storage: &dyn StorageBackend, key: &str) {
-    if let Err(e) = storage.delete(key).await {
-        tracing::warn!(key, error = %e, "failed to delete avatar object");
+    match storage.delete(key).await {
+        Ok(()) | Err(StorageError::NotFound) => {}
+        Err(e) => tracing::warn!(key, error = %e, "failed to delete avatar object"),
     }
 }
 

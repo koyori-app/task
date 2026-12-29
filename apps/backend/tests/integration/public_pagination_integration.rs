@@ -262,15 +262,15 @@ async fn search_limits_and_empty_query_are_rejected() {
             "q={q}"
         );
     }
-    // 長さは 200 文字まで（日本語で数える）。
-    let q200 = "あ".repeat(200);
-    let q201 = "あ".repeat(201);
+    // 長さは 255 文字まで（日本語で数える）。
+    let q255 = "あ".repeat(255);
+    let q256 = "あ".repeat(256);
     assert_eq!(
-        anon_get(&app, &format!("{search}?q={q200}")).await.status(),
+        anon_get(&app, &format!("{search}?q={q255}")).await.status(),
         StatusCode::OK
     );
     assert_eq!(
-        anon_get(&app, &format!("{search}?q={q201}")).await.status(),
+        anon_get(&app, &format!("{search}?q={q256}")).await.status(),
         StatusCode::BAD_REQUEST
     );
     // offset は 10000 まで。

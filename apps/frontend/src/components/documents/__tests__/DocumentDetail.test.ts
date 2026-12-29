@@ -18,9 +18,10 @@ const collab = vi.hoisted(() => ({
   state: null as unknown as ShallowRef<CollabSnapshot | null>,
   options: null as unknown as {
     enabled: () => boolean;
-    onFlushed?: (file: unknown, markdown: string) => void;
+    onFlushed?: (markdown: string | null) => void;
   },
   unsaved: false,
+  awaiting: false,
   flushNow: vi.fn(),
   dismissReset: vi.fn(),
 }));
@@ -31,6 +32,7 @@ vi.mock('@/composables/useDocumentCollab', () => ({
     return {
       state: collab.state,
       hasUnsaved: () => collab.unsaved,
+      awaitingSave: () => collab.awaiting,
       flushNow: collab.flushNow,
       dismissReset: collab.dismissReset,
     };
@@ -38,6 +40,7 @@ vi.mock('@/composables/useDocumentCollab', () => ({
 }));
 
 import DocumentDetail from '../DocumentDetail.vue';
+import { sessionRedirectHeld } from '@/lib/api-vue-query';
 import type { ProjectUuid, TenantUuid } from '@/lib/api-ids';
 
 // window にリスナー（Cmd+S・離脱確認）を張るので、テストごとに必ず外す
@@ -58,15 +61,31 @@ const meta = {
 
 let patches: unknown[];
 let taskFetches: number;
+let meFetches: number;
+let contentFetches: number;
 let queryClient: QueryClient;
 let content: string;
+/** メタデータの GET が返す値と状態。metaReply があれば、その時点の値を持ったまま待つ */
+let serverMeta: typeof meta;
+let metaStatus: number;
+let metaReply: Promise<void> | undefined;
+/** 改名の PATCH の状態。patchReply があれば、その時点の応答を持ったまま待つ */
+let patchStatus: number;
+let patchReply: Promise<void> | undefined;
 
 beforeEach(() => {
   window.history.replaceState(null, '', '/acme/projects/ENG/docs/file-1');
   patches = [];
   taskFetches = 0;
+  meFetches = 0;
+  contentFetches = 0;
   queryClient = new QueryClient();
   content = '旧い本文';
+  serverMeta = meta;
+  metaStatus = 200;
+  metaReply = undefined;
+  patchStatus = 200;
+  patchReply = undefined;
   collab.unsaved = false;
   collab.flushNow.mockReset();
   collab.dismissReset.mockReset();
@@ -82,7 +101,10 @@ beforeEach(() => {
     }
     const url = new URL(input.url);
     const path = url.pathname;
-    if (path.endsWith('/auth/me')) return Response.json({ id: 'user-1', username: 'hanako' });
+    if (path.endsWith('/auth/me')) {
+      meFetches += 1;
+      return Response.json({ id: 'user-1', username: 'hanako' });
+    }
     if (path.endsWith('/drive/folders')) return Response.json([{ id: 'root-1' }]);
     if (path.endsWith('/drive/files/file-1/tasks')) {
       taskFetches += 1;
@@ -130,14 +152,22 @@ beforeEach(() => {
       });
     }
     if (path === '/api/v1/drive/files/file-1/content') {
+      contentFetches += 1;
       return new Response(content, { headers: { ETag: ETAG } });
     }
     if (path.endsWith('/drive/files/file-1') && input.method === 'PATCH') {
       const body = (await input.json()) as { name: string };
       patches.push(body);
-      return Response.json({ ...meta, name: body.name });
+      if (patchStatus === 200) serverMeta = { ...serverMeta, name: body.name };
+      const response = Response.json(serverMeta, { status: patchStatus });
+      await patchReply;
+      return response;
     }
-    if (path.endsWith('/drive/files/file-1')) return Response.json(meta);
+    if (path.endsWith('/drive/files/file-1')) {
+      const response = Response.json(serverMeta, { status: metaStatus });
+      await metaReply;
+      return response;
+    }
     return Response.json({ message: 'not found' }, { status: 404 });
   });
 });
@@ -165,6 +195,9 @@ function mountDetail() {
     attachTo: document.body,
   });
 }
+
+const titleInput = (wrapper: ReturnType<typeof mountDetail>) =>
+  wrapper.get<HTMLInputElement>('#document-title');
 
 const collabEnabled = () => collab.options?.enabled() ?? false;
 
@@ -375,10 +408,16 @@ describe('DocumentDetail 共同編集', () => {
     setCollab({ saveState: 'quota' });
     await flushPromises();
     expect(wrapper.get('[data-save-state]').text()).toBe('保存容量の上限を超えています');
+    setCollab({ saveState: 'body-too-large' });
+    await flushPromises();
+    expect(wrapper.get('[data-save-state]').text()).toBe(
+      'このドキュメントは大きすぎて本文に保存できません（共同編集の内容は保たれています）',
+    );
   });
 
   it.each([
     ['offline', '接続が切れています。つながり次第保存します'],
+    ['signed-out', 'セッションが切れています。サインインし直すと保存します'],
     ['forbidden', 'このドキュメントを編集できなくなりました'],
     ['outdated', '画面が古くなりました。再読み込みしてください'],
   ] as const)('%s ではエディタを残して編集を止め、知らせる', async (status, message) => {
@@ -388,7 +427,73 @@ describe('DocumentDetail 共同編集', () => {
     setCollab({ status });
     await flushPromises();
     expect(wrapper.text()).toContain(message);
+    // セッション切れを「削除された」と出さない
+    if (status === 'signed-out') {
+      expect(wrapper.text()).not.toContain('このドキュメントは削除されました');
+    }
     expect(editorOf(wrapper).isEditable).toBe(false);
+  });
+
+  it('other-account ではエディタを残して編集を止め、知らせて /me を取り直す', async () => {
+    const wrapper = mountDetail();
+    await flushPromises();
+    await synced();
+    const before = meFetches;
+    setCollab({ status: 'other-account' });
+    await flushPromises();
+    expect(wrapper.text()).toContain(
+      '別のアカウントでサインインしています。この文書を開いたときのアカウントでサインインし直すと、未保存の変更を保存します',
+    );
+    expect(editorOf(wrapper).isEditable).toBe(false);
+    // 401 を挟まずに利用者が替わると /me が古いままなので、取り直す
+    expect(meFetches).toBe(before + 1);
+    // 元のアカウントに戻った後も、取り直した /me（別のアカウント）を元に戻す
+    setCollab({ status: 'synced' });
+    await flushPromises();
+    expect(meFetches).toBe(before + 2);
+  });
+
+  it('世代が替わったら、エディタを新しい文書で作り直す', async () => {
+    const wrapper = mountDetail();
+    await flushPromises();
+    await synced();
+    const before = editorOf(wrapper);
+    const doc = new Y.Doc();
+    Y.applyUpdate(doc, toInitialState('作り直した本文\n'));
+    setCollab({ generation: 2, doc, awareness: new Awareness(doc) });
+    await flushPromises();
+    expect(editorOf(wrapper)).not.toBe(before);
+    expect(editorOf(wrapper).getText()).toContain('作り直した本文');
+  });
+
+  it('保存できる未保存がある間だけ、セッション切れの /signin への移動を止める', async () => {
+    const wrapper = mountDetail();
+    await flushPromises();
+    await synced();
+    expect(sessionRedirectHeld()).toBe(false);
+    collab.awaiting = true;
+    expect(sessionRedirectHeld()).toBe(true);
+    // 止まった後（保存できる見込みが無い）は、未保存が残っていても止めない
+    collab.unsaved = true;
+    collab.awaiting = false;
+    expect(sessionRedirectHeld()).toBe(false);
+
+    collab.awaiting = true;
+    wrapper.unmount();
+    expect(sessionRedirectHeld()).toBe(false);
+    collab.unsaved = false;
+    collab.awaiting = false;
+  });
+
+  it('一度つながった後の connecting では、エディタを残して編集を止め、切れたとは出さない', async () => {
+    const wrapper = mountDetail();
+    await flushPromises();
+    await synced();
+    setCollab({ status: 'connecting' });
+    await flushPromises();
+    expect(editorOf(wrapper).isEditable).toBe(false);
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+    expect(wrapper.text()).not.toContain('接続が切れています');
   });
 
   it('大きすぎる本文は閲覧の描画のまま知らせる', async () => {
@@ -424,20 +529,223 @@ describe('DocumentDetail 共同編集', () => {
     wrapper.unmount();
   });
 
-  it('flush が本文を書いたら、本文とメタデータを置き換え、関連タスクを取り直す', async () => {
+  it('flush が本文を書いたら、本文を置き換え、関連タスクを取り直す', async () => {
     mountDetail();
     await flushPromises();
     await synced();
     const before = taskFetches;
-    collab.options.onFlushed?.({ ...meta, etag: '"sha256:new"' }, '新しい本文\n');
+    collab.options.onFlushed?.('新しい本文\n');
     await flushPromises();
     const cached = queryClient
       .getQueryCache()
       .findAll()
       .map((query) => query.state.data)
       .find((data) => (data as { body?: string } | undefined)?.body !== undefined);
-    expect(cached).toEqual({ body: '新しい本文\n', etag: '"sha256:new"' });
+    // 応答の ETag は、同じ seq で先に書かれた別の本文のものかもしれない
+    expect(cached).toEqual({ body: '新しい本文\n', etag: null });
     expect(taskFetches).toBe(before + 1);
+  });
+
+  it.each([null, '新しい本文\n'])(
+    '保存（%s）を知らされたら、編集中でもメタデータを取り直して更新日時に出す',
+    async (markdown) => {
+      const wrapper = mountDetail();
+      await flushPromises();
+      await synced();
+      serverMeta = { ...meta, name: '新しい題.md', updated_at: '2026-10-05T00:00:00Z' };
+      collab.options.onFlushed?.(markdown);
+      await flushPromises();
+      expect(wrapper.get('time').attributes('datetime')).toBe(serverMeta.updated_at);
+      expect(titleInput(wrapper).element.value).toBe('新しい題');
+    },
+  );
+
+  it('編集中のメタデータの取り直しに失敗しても、エディタを残す。閲覧へ替わるときに取り直す', async () => {
+    const wrapper = mountDetail();
+    await flushPromises();
+    await synced();
+    metaStatus = 500;
+    collab.options.onFlushed?.(null);
+    await flushPromises();
+    expect(wrapper.find('[data-document-editor]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="load-error"]').exists()).toBe(false);
+
+    metaStatus = 200;
+    serverMeta = { ...meta, updated_at: '2026-10-05T00:00:00Z' };
+    setCollab({ status: 'too-large' });
+    await flushPromises();
+    expect(wrapper.get('time').attributes('datetime')).toBe(serverMeta.updated_at);
+  });
+
+  // セッション切れの間にタブへ戻ると、本文とルートフォルダの取り直しが 401 になる
+  it('編集中の本文とルートフォルダの取り直しに失敗しても、エディタを残す', async () => {
+    queryClient.setDefaultOptions({ queries: { retry: false } });
+    const wrapper = mountDetail();
+    await flushPromises();
+    await synced();
+    const original = globalThis.fetch;
+    vi.stubGlobal('fetch', async (input: Request | string, init?: RequestInit) => {
+      const path = typeof input === 'string' ? '' : new URL(input.url).pathname;
+      if (path.endsWith('/content') || path.endsWith('/drive/folders')) {
+        return Response.json({ message: 'x' }, { status: 401 });
+      }
+      return original(input, init);
+    });
+    await queryClient.refetchQueries();
+    await flushPromises();
+    expect(wrapper.find('[data-document-editor]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="load-error"]').exists()).toBe(false);
+    expect(wrapper.text()).not.toContain('ドキュメントが見つかりません');
+  });
+
+  it('編集中のメタデータの取り直しに失敗したら知らせ、その場の再試行で更新日時を直す', async () => {
+    const wrapper = mountDetail();
+    await flushPromises();
+    await synced();
+    const retry = () => wrapper.findAll('button').find((button) => button.text() === '再試行');
+    expect(retry()).toBeUndefined();
+    metaStatus = 503;
+    collab.options.onFlushed?.(null);
+    await flushPromises();
+    expect(wrapper.get('[role="alert"]').text()).toContain('最新にできませんでした');
+
+    metaStatus = 200;
+    serverMeta = { ...meta, updated_at: '2026-10-05T00:00:00Z' };
+    await retry()!.trigger('click');
+    await flushPromises();
+    expect(wrapper.get('time').attributes('datetime')).toBe(serverMeta.updated_at);
+    expect(retry()).toBeUndefined();
+    expect(wrapper.find('[data-document-editor]').exists()).toBe(true);
+  });
+
+  it('入力中のタイトルは、取り直しで別のタイトルが届いても残り、Enter で送られる', async () => {
+    const wrapper = mountDetail();
+    await flushPromises();
+    await synced();
+    await titleInput(wrapper).setValue('A の題');
+    serverMeta = { ...meta, name: 'B の題.md', updated_at: '2026-10-05T00:00:00Z' };
+    collab.options.onFlushed?.(null);
+    await flushPromises();
+    expect(wrapper.get('time').attributes('datetime')).toBe(serverMeta.updated_at);
+    expect(titleInput(wrapper).element.value).toBe('A の題');
+
+    await titleInput(wrapper).trigger('keydown', { key: 'Enter' });
+    await flushPromises();
+    expect(patches).toEqual([{ name: 'A の題.md' }]);
+
+    // 確定した後は、また他の人の改名に追従する
+    serverMeta = { ...serverMeta, name: 'C の題.md' };
+    collab.options.onFlushed?.(null);
+    await flushPromises();
+    expect(titleInput(wrapper).element.value).toBe('C の題');
+  });
+
+  it('改名の後の取り直しが別の人の改名を返しても、次の入力を残す', async () => {
+    const wrapper = mountDetail();
+    await flushPromises();
+    await synced();
+    let release!: () => void;
+    metaReply = new Promise((resolve) => (release = resolve));
+    await titleInput(wrapper).setValue('A の題');
+    await titleInput(wrapper).trigger('keydown', { key: 'Enter' });
+    await flushPromises();
+    metaReply = undefined;
+    await titleInput(wrapper).setValue('A の題の続き');
+    serverMeta = { ...serverMeta, name: 'B の題.md' };
+    collab.options.onFlushed?.(null);
+    release();
+    await flushPromises();
+    expect(titleInput(wrapper).element.value).toBe('A の題の続き');
+  });
+
+  it.each([' 仕様 ', ' 新しい題 '])(
+    '前後に空白を付けて確定（%s）した後も、他の人の改名に追従する',
+    async (input) => {
+      const wrapper = mountDetail();
+      await flushPromises();
+      await synced();
+      await titleInput(wrapper).setValue(input);
+      await titleInput(wrapper).trigger('blur');
+      await flushPromises();
+      expect(titleInput(wrapper).element.value).toBe(input.trim());
+      serverMeta = { ...serverMeta, name: 'B の題.md' };
+      collab.options.onFlushed?.(null);
+      await flushPromises();
+      expect(titleInput(wrapper).element.value).toBe('B の題');
+    },
+  );
+
+  it('保存の後の取り直しが改名をまたいで遅れても、タイトルを戻さない', async () => {
+    const wrapper = mountDetail();
+    await flushPromises();
+    await synced();
+    let release!: () => void;
+    metaReply = new Promise((resolve) => (release = resolve));
+    collab.options.onFlushed?.(null);
+    await flushPromises();
+    metaReply = undefined;
+    await titleInput(wrapper).setValue('新しい題');
+    await titleInput(wrapper).trigger('keydown', { key: 'Enter' });
+    await flushPromises();
+    release();
+    await flushPromises();
+    expect(titleInput(wrapper).element.value).toBe('新しい題');
+  });
+
+  it('他の人の新しい本文が書かれていたら、本文のキャッシュは置き換えずに古いものとして扱う', async () => {
+    mountDetail();
+    await flushPromises();
+    await synced();
+    collab.options.onFlushed?.(null);
+    await flushPromises();
+    const query = queryClient
+      .getQueryCache()
+      .findAll()
+      .find(({ state }) => (state.data as { body?: string } | undefined)?.body !== undefined)!;
+    expect((query.state.data as { body: string }).body).toBe('旧い本文');
+    expect(query.state.isInvalidated).toBe(true);
+  });
+
+  it.each([
+    ['他の人が新しい本文を書いていた', null],
+    ['自分の flush が通った', '自分の本文'],
+  ] as const)('%s後に大きすぎて閲覧へ替わったら、本文を取り直して描く', async (_name, markdown) => {
+    const wrapper = mountDetail();
+    await flushPromises();
+    await synced();
+    collab.options.onFlushed?.(markdown);
+    await flushPromises();
+    // エディタが出ている間は取り直さない
+    expect(contentFetches).toBe(1);
+    content = '他の人の本文';
+    setCollab({ status: 'too-large' });
+    await flushPromises();
+    expect(contentFetches).toBe(2);
+    expect(wrapper.get('[data-document-body] .kfm-content').text()).toBe('他の人の本文');
+  });
+
+  it.each([null, '自分の本文'])(
+    '閲覧へ替わった後に flush の応答（%s）が届いたら、本文を取り直す',
+    async (markdown) => {
+      const wrapper = mountDetail();
+      await flushPromises();
+      await synced();
+      setCollab({ status: 'too-large' });
+      await flushPromises();
+      content = '他の人の本文';
+      collab.options.onFlushed?.(markdown);
+      await flushPromises();
+      expect(wrapper.get('[data-document-body] .kfm-content').text()).toBe('他の人の本文');
+    },
+  );
+
+  it.each(['readonly', 'synced'] as const)('%s のままなら、本文を取り直さない', async (status) => {
+    mountDetail();
+    await flushPromises();
+    if (status === 'synced') await synced();
+    else setCollab({ status });
+    await flushPromises();
+    expect(contentFetches).toBe(1);
   });
 
   it('未保存の変更がある間は、離脱とリンクの移動を確認する', async () => {
@@ -476,6 +784,13 @@ describe('DocumentDetail 共同編集', () => {
       .querySelector('a')!
       .dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
     expect(confirm).toHaveBeenCalledOnce();
+    // 新しいタブで開くリンク（セッション切れの帯のサインイン）は、このタブを離れないので聞かない
+    confirm.mockClear();
+    body.innerHTML = '<a href="/signin" target="_blank" rel="noopener">サインイン画面を開く</a>';
+    body
+      .querySelector('a')!
+      .dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    expect(confirm).not.toHaveBeenCalled();
     body.remove();
 
     collab.unsaved = false;
@@ -517,6 +832,246 @@ describe('DocumentDetail タイトル', () => {
     await flushPromises();
     expect(patches).toEqual([]);
     expect(wrapper.get('[role="alert"]').text()).toBe('タイトルを入力してください');
+  });
+
+  async function openTitle() {
+    const wrapper = mountDetail();
+    await flushPromises();
+    await synced();
+    const input = titleInput(wrapper);
+    return {
+      wrapper,
+      input,
+      enter: async () => {
+        await input.trigger('keydown', { key: 'Enter' });
+        await flushPromises();
+      },
+      blur: async () => {
+        await input.trigger('blur');
+        await flushPromises();
+      },
+    };
+  }
+
+  /** 他の人が改名した後に、メタデータを取り直す */
+  async function renamedByOther(title: string) {
+    serverMeta = { ...serverMeta, name: `${title}.md` };
+    collab.options.onFlushed?.(null);
+    await flushPromises();
+  }
+
+  /** 改名の応答を止める。返す関数で流す */
+  function holdPatch() {
+    let release!: () => void;
+    patchReply = new Promise((resolve) => (release = resolve));
+    return async () => {
+      patchReply = undefined;
+      release();
+      await flushPromises();
+    };
+  }
+
+  it('入力と同じタイトルが届いた後に別のタイトルが届いても、入力を残す', async () => {
+    const { input, enter } = await openTitle();
+    await input.setValue('仕様案');
+    await renamedByOther('仕様案');
+    await renamedByOther('仕様案 v2');
+    expect(input.element.value).toBe('仕様案');
+    await enter();
+    expect(patches).toEqual([{ name: '仕様案.md' }]);
+  });
+
+  it('改名の応答を待つ間に元のタイトルへ打ち直したら、残して次の確定で送る', async () => {
+    const { input, enter, blur } = await openTitle();
+    const release = holdPatch();
+    await input.setValue('仕様案');
+    await enter();
+    await input.setValue('仕様');
+    await release();
+    expect(input.element.value).toBe('仕様');
+    await blur();
+    expect(patches).toEqual([{ name: '仕様案.md' }, { name: '仕様.md' }]);
+  });
+
+  it.each([false, true])(
+    '元のタイトルへの打ち直しを応答の前に確定しても送る（画面を離れる: %s）',
+    async (leave) => {
+      const { wrapper, input, enter, blur } = await openTitle();
+      const release = holdPatch();
+      await input.setValue('仕様案');
+      await enter();
+      await input.setValue('仕様');
+      await blur();
+      if (leave) wrapper.unmount();
+      await release();
+      expect(patches).toEqual([{ name: '仕様案.md' }, { name: '仕様.md' }]);
+    },
+  );
+
+  it('改名の応答を待つ間に打った末尾の空白を残す', async () => {
+    const { input, enter } = await openTitle();
+    const release = holdPatch();
+    await input.setValue('仕様案');
+    await enter();
+    await input.setValue('仕様案 ');
+    await release();
+    expect(input.element.value).toBe('仕様案 ');
+  });
+
+  it('改名は 1 つずつ送り、後の改名が残る', async () => {
+    const { wrapper, input, enter } = await openTitle();
+    const release = holdPatch();
+    await input.setValue('A');
+    await enter();
+    await input.setValue('B');
+    await enter();
+    expect(patches).toEqual([{ name: 'A.md' }]);
+    await release();
+    expect(patches).toEqual([{ name: 'A.md' }, { name: 'B.md' }]);
+    expect(input.element.value).toBe('B');
+    setCollab({ status: 'too-large' });
+    await flushPromises();
+    expect(wrapper.get('h1').text()).toBe('B');
+  });
+
+  it.each([200, 500])(
+    '応答を待つ間に確定した後で打ち足しても、確定した入力を送り、打ち足した分を残す（1 つ目の応答: %s）',
+    async (status) => {
+      const { input, enter, blur } = await openTitle();
+      const release = holdPatch();
+      patchStatus = status;
+      await input.setValue('A');
+      await enter();
+      await input.setValue('B');
+      await blur();
+      await input.setValue('C');
+      await release();
+      expect(patches).toEqual([{ name: 'A.md' }, { name: 'B.md' }]);
+      expect(input.element.value).toBe('C');
+      patchStatus = 200;
+      await enter();
+      expect(patches.at(-1)).toEqual({ name: 'C.md' });
+      expect(patches).toHaveLength(3);
+    },
+  );
+
+  it('元のタイトルへの打ち直しを確定した後で打ち足しても、打ち直しを送る', async () => {
+    const { input, enter } = await openTitle();
+    const release = holdPatch();
+    await input.setValue('仕様案');
+    await enter();
+    await input.setValue('仕様');
+    await enter();
+    await input.setValue('仕様案');
+    await release();
+    expect(patches).toEqual([{ name: '仕様案.md' }, { name: '仕様.md' }]);
+    expect(input.element.value).toBe('仕様案');
+    await enter();
+    expect(patches.at(-1)).toEqual({ name: '仕様案.md' });
+  });
+
+  it('Enter の直後に欄から移っても、同じ改名を 2 度送らない', async () => {
+    const { input, enter, blur } = await openTitle();
+    const release = holdPatch();
+    await input.setValue('A');
+    await enter();
+    await blur();
+    await release();
+    expect(patches).toEqual([{ name: 'A.md' }]);
+  });
+
+  it('打って消しただけの入力は送らず、その間の他の人の改名を巻き戻さない', async () => {
+    const { input, blur } = await openTitle();
+    await input.setValue('仕様x');
+    await input.setValue('仕様');
+    await renamedByOther('B の題');
+    await blur();
+    expect(patches).toEqual([]);
+    expect(input.element.value).toBe('B の題');
+  });
+
+  it('末尾に空白のあるタイトルでも、打って消しただけなら送らず、空白を消したら送る', async () => {
+    serverMeta = { ...serverMeta, name: '仕様 .md' };
+    const { input, blur } = await openTitle();
+    await input.setValue('仕様 x');
+    await input.setValue('仕様 ');
+    await renamedByOther('確定版 ');
+    await blur();
+    expect(patches).toEqual([]);
+    expect(input.element.value).toBe('確定版 ');
+
+    await input.setValue('確定版');
+    await blur();
+    expect(patches).toEqual([{ name: '確定版.md' }]);
+  });
+
+  it('改名に失敗したら知らせて入力を残し、次の確定で送り直す', async () => {
+    const { wrapper, input, enter } = await openTitle();
+    patchStatus = 500;
+    await input.setValue('A');
+    await enter();
+    expect(wrapper.get('[role="alert"]').text()).toBe('タイトルを変更できませんでした');
+    expect(input.element.value).toBe('A');
+    patchStatus = 200;
+    await enter();
+    expect(patches).toEqual([{ name: 'A.md' }, { name: 'A.md' }]);
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+  });
+
+  it.each([200, 500])(
+    '同じ文書を開き直しても、前の画面で確定した改名の後に送る（1 つ目の応答: %s）',
+    async (status) => {
+      const before = await openTitle();
+      const release = holdPatch();
+      patchStatus = status;
+      await before.input.setValue('A');
+      await before.enter();
+      await before.input.setValue('B');
+      await before.enter();
+      before.wrapper.unmount();
+
+      const { wrapper, input, enter } = await openTitle();
+      await input.setValue('C');
+      await enter();
+      expect(patches).toEqual([{ name: 'A.md' }]);
+      patchStatus = 200;
+      await release();
+      expect(patches).toEqual([{ name: 'A.md' }, { name: 'B.md' }, { name: 'C.md' }]);
+      expect(serverMeta.name).toBe('C.md');
+      expect(input.element.value).toBe('C');
+      expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+      setCollab({ status: 'too-large' });
+      await flushPromises();
+      expect(wrapper.get('h1').text()).toBe('C');
+    },
+  );
+
+  it('前の画面の改名が済んでいれば、開き直した画面の確定はすぐに送る', async () => {
+    const before = await openTitle();
+    await before.input.setValue('A');
+    await before.enter();
+    before.wrapper.unmount();
+
+    const { input, enter } = await openTitle();
+    holdPatch();
+    await input.setValue('C');
+    await enter();
+    expect(patches).toEqual([{ name: 'A.md' }, { name: 'C.md' }]);
+  });
+
+  it('開き直した画面で入力していなければ、前の画面の改名が済むと欄が追従する', async () => {
+    const before = await openTitle();
+    const release = holdPatch();
+    await before.input.setValue('A');
+    await before.enter();
+    before.wrapper.unmount();
+
+    // 開き直したときの取り直しは返さず、改名の応答だけで欄が変わることを見る
+    metaReply = new Promise(() => {});
+    const { input } = await openTitle();
+    expect(input.element.value).toBe('仕様');
+    await release();
+    expect(input.element.value).toBe('A');
   });
 });
 

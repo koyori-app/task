@@ -4,7 +4,7 @@
 // 他のファイルの残骸で落ちる。鍵を共有しないと、その TRUNCATE がこちらの実行中の行を
 // 巻き添えにする（CASCADE は drive_folder_shares と task_attachments にも及ぶ）。
 
-use crate::common::TestApp;
+use crate::common::{TestApp, progress_of, set_auto_progress, set_progress};
 use axum::http::StatusCode;
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait, QueryFilter};
 use serde_json::Value;
@@ -622,6 +622,11 @@ async fn bulk_update_rejects_done_while_assignees_are_pending() {
     )
     .expect("uuid");
     let plain_id = Uuid::parse_str(&fx.task_id).expect("task uuid");
+    // 完了へ移れた行だけ、進捗が 100% になる（TASK-686）
+    set_auto_progress(&app.state.db, fx.project_id, true).await;
+    for task in [blocked_id, plain_id] {
+        set_progress(&app.state.db, task, 37, None).await;
+    }
 
     let bulk = app
         .post_json_with_session(
@@ -652,6 +657,23 @@ async fn bulk_update_rejects_done_while_assignees_are_pending() {
         .expect("query")
         .expect("row");
     assert_eq!(plain_row.status_id.to_string(), fx.status_done_id);
+    assert_eq!(progress_of(&app.state.db, blocked_id).await, (37, None));
+    assert_eq!(progress_of(&app.state.db, plain_id).await, (100, Some(37)));
+
+    // 同じ完了への再送では退避し直さず、再開で戻す
+    for (status, expected) in [
+        (&fx.status_done_id, (100, Some(37))),
+        (&backlog_id, (37, None)),
+    ] {
+        let res = app
+            .post_json_with_session(
+                &format!("{tasks_path}/bulk"),
+                serde_json::json!({ "task_ids": [plain_id], "update": { "status_id": status } }),
+            )
+            .await;
+        assert_eq!(res.json::<Value>().await.expect("bulk json")["updated"], 1);
+        assert_eq!(progress_of(&app.state.db, plain_id).await, expected);
+    }
 }
 
 /// 一括更新でタスクを完了から未完了へ戻すと、担当者ごとの完了は全員分消える。
@@ -811,4 +833,73 @@ async fn bulk_update_status_records_activity_without_notifying_watchers() {
     assert_eq!(single.status(), StatusCode::OK);
     assert_eq!(activities().await, 2);
     assert_eq!(notified().await, 1, "単体更新は通知する");
+}
+
+/// 検索語の上限と NUL。修正前は NUL が 500、上限超えが 200 になる。
+#[tokio::test]
+async fn task_search_rejects_unsafe_queries() {
+    let mut app = TestApp::new().await;
+    let fx = setup_task(&mut app).await;
+    let base = format!(
+        "/v1/tenants/{}/projects/{}/tasks",
+        fx.tenant_id, fx.project_id
+    );
+    let words = |prefix: &str, count: usize| {
+        (1..=count)
+            .map(|n| format!("{prefix}{n}"))
+            .collect::<Vec<_>>()
+            .join("%20")
+    };
+
+    for (query, expected) in [
+        ("a%00b".to_string(), StatusCode::BAD_REQUEST),
+        ("あ".repeat(256), StatusCode::BAD_REQUEST),
+        ("あ".repeat(255), StatusCode::OK),
+        (words("w", 31), StatusCode::BAD_REQUEST),
+        (words("w", 30), StatusCode::OK),
+        (words("@u", 11), StatusCode::BAD_REQUEST),
+        (words("@u", 10), StatusCode::OK),
+    ] {
+        let response = app
+            .get_with_session(&format!("{base}/search?q={query}"))
+            .await;
+        assert_eq!(response.status(), expected, "q={query}");
+    }
+}
+
+/// NUL は Postgres の text に束縛できない。修正前は 500 になる。
+#[tokio::test]
+async fn similar_tasks_reject_nul_in_title() {
+    let mut app = TestApp::new().await;
+    let fx = setup_task(&mut app).await;
+    let base = format!(
+        "/v1/tenants/{}/projects/{}/tasks",
+        fx.tenant_id, fx.project_id
+    );
+    let similar = app
+        .get_with_session(&format!("{base}/similar?title=a%00b"))
+        .await;
+    assert_eq!(similar.status(), StatusCode::BAD_REQUEST);
+}
+
+/// 上限（10000）を超える `offset` は 400 になる。i64 を超える値でも負の値にして 500 にはならない。
+#[tokio::test]
+async fn task_search_rejects_huge_offset() {
+    let mut app = TestApp::new().await;
+    let fx = setup_task(&mut app).await;
+    let base = format!(
+        "/v1/tenants/{}/projects/{}/tasks",
+        fx.tenant_id, fx.project_id
+    );
+
+    for offset in [10_001, u64::MAX] {
+        let response = app
+            .get_with_session(&format!("{base}/search?q=OAuth&offset={offset}"))
+            .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "offset={offset}"
+        );
+    }
 }

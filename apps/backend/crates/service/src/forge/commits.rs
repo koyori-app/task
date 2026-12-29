@@ -42,7 +42,15 @@ pub async fn apply_push<C: ConnectionTrait>(
     // apply_push は closes を読まない前提。読むようにするなら、closes をコミットごとに持ち直すこと
     let refs_by_commit: Vec<Vec<task_refs::TaskRef>> = commits
         .iter()
-        .map(|commit| task_refs::extract(&commit.message))
+        .map(|commit| {
+            task_refs::extract_from_host(
+                &commit.message,
+                &format_args!(
+                    "{}/{} commit {}",
+                    repo.repo_owner, repo.repo_name, commit.sha
+                ),
+            )
+        })
         .collect();
     let mut wanted: Vec<task_refs::TaskRef> = Vec::new();
     for task_ref in refs_by_commit.iter().flatten() {
