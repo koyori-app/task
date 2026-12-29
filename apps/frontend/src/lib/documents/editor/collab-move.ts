@@ -390,17 +390,20 @@ type Cand = { id: Y.ID; steps: Step[] };
 /**
  * 消えた葉の行き先の候補（系譜の先の、生きている葉）。残す 1 つが決まる段は残す写しだけへ、
  * 決まらない段は写しの全部へ進む。幅優先なので、長い消えた枝の後ろの短い枝も上限の中で拾う。
- * 並びは heir と同じで、枝の分かれる段ごとに、id へ向かう枝を前に、あとは記録の順にする
+ * 並びは heir と同じで、枝の分かれる段ごとに、id へ向かう枝を前に、あとは記録の順にする。
+ * 上限で系譜を探し切れなければ null（見つけた分だけでは、相手の端とそろうかを確かめられない）
  */
-function candidates(doc: Y.Doc, index: Index, id: Y.ID): Cand[] {
+function candidates(doc: Y.Doc, index: Index, id: Y.ID): Cand[] | null {
   const way = new Set<string>();
   for (let at: Y.ID | undefined = id, hops = MAX_HOPS; at && hops > 0; hops -= 1) {
     way.add(key(at));
     at = index.origin.get(key(at));
   }
   const queue: Cand[] = [{ id: rootOf(index, id), steps: [] }];
+  if (index.origin.has(key(queue[0]!.id))) return null;
   const out: Cand[] = [];
-  for (let seen = 0; seen < queue.length && seen < MAX_HOPS; seen += 1) {
+  let seen = 0;
+  for (; seen < queue.length && seen < MAX_HOPS; seen += 1) {
     const at = queue[seen]!;
     const copies = index.copies.get(key(at.id)) ?? [];
     if (copies.length === 0 && isLive(doc, at.id)) out.push(at);
@@ -409,6 +412,7 @@ function candidates(doc: Y.Doc, index: Index, id: Y.ID): Cand[] {
       queue.push({ id: to, steps: [...at.steps, { block, from: at.id, free: !top }] });
     }
   }
+  if (seen < queue.length) return null;
   // 分かれた段 k で進んだ先が id への道にあれば最前、無ければ記録の順
   const rank = (cand: Cand, k: number) =>
     way.has(key(cand.steps[k + 1]?.from ?? cand.id))
@@ -444,9 +448,9 @@ function aligned(index: Index, a: Cand, b: Cand): boolean {
 /**
  * 範囲選択の両端の葉の移り先を、組で決める。生きている端と null の端は動かさない。消えた端は
  * 候補のうち、相手の端とそろう最初の組を採る。候補の無い端は null（呼び出し元が今の位置のままに
- * する）。両端に候補があるのに、そろう組が無いか、片端の候補を上限で探し切れなければ全体が null。
- * 別々の写しにまたがる範囲を作ると、置き換えたときに間の他の人の字が消えるので、呼び出し元は
- * 選択をカーソルへ畳む
+ * する）。両端に候補があるのに、そろう組が無ければ全体が null。どちらかの端の系譜を上限で探し切れ
+ * ないときも、相手の端が何であっても全体が null（片端だけを移さない）。別々の写しにまたがる範囲を
+ * 作ると、置き換えたときに間の他の人の字が消えるので、呼び出し元は選択をカーソルへ畳む
  */
 export function followPair(
   doc: Y.Doc,
@@ -457,11 +461,21 @@ export function followPair(
   if (still(from) && still(to)) return { from, to };
   const index = moveIndex(doc);
   // 生きている端は、根からその葉までの列を持つ候補 1 つ。null の端は相手に制約を掛けない
+  let capped = false;
   const options = (id: Y.ID | null): Cand[] | null => {
     if (!id) return null;
-    if (!isLive(doc, id)) return candidates(doc, index, id);
+    if (!isLive(doc, id)) {
+      const found = candidates(doc, index, id);
+      capped ||= !found;
+      return found;
+    }
     const steps: Step[] = [];
-    for (let at = id, hops = MAX_HOPS; hops > 0; hops -= 1) {
+    let at = id;
+    for (let hops = MAX_HOPS; ; hops -= 1) {
+      if (hops <= 0) {
+        capped ||= index.origin.has(key(at));
+        break;
+      }
       const leaf = at;
       const source = index.origin.get(key(leaf));
       const copy = source && index.copies.get(key(source))?.find((c) => Y.compareIDs(c.to, leaf));
@@ -472,6 +486,7 @@ export function followPair(
     return [{ id, steps }];
   };
   const [lefts, rights] = [options(from), options(to)];
+  if (capped) return null;
   // 候補は幅優先、follow は深さ優先で、同じ上限でも見る葉が違う。follow が葉を返すのに候補が
   // 空の端は、上限で探し切れていない。相手とそろうか確かめられないので、畳む
   const cut = (id: Y.ID | null, cands: Cand[] | null) =>

@@ -262,6 +262,8 @@ function copyTo(doc: Y.Doc, froms: Y.ID[], front = false) {
 const textOf = (doc: Y.Doc, id: Y.ID) => (Y.getItem(doc.store, id) as Y.Item).parent as Y.XmlText;
 /** copyTo の写しの字を消す。item は残るので、並びは引ける */
 const kill = (doc: Y.Doc, id: Y.ID) => textOf(doc, id).delete(0, 1);
+/** copyTo の写しの組の、右端（う）の字が生きている */
+const isLive = (doc: Y.Doc, pair: Y.ID[]) => textOf(doc, pair[1]!).toString() === 'あ';
 /** copyTo の写しの字を、テキストごと消して gc させる。並びを引けなくなる */
 const gcLeaf = (doc: Y.Doc, id: Y.ID) => {
   const text = textOf(doc, id);
@@ -391,7 +393,7 @@ describe('followPair', () => {
     expect(followPair(doc, left, null)).toEqual({ from: deep[0], to: null });
   });
 
-  it('上限を超える長さの消えた枝が記録の順で前にあっても、短い生きている枝の組を返す', () => {
+  it('上限を超える長さの消えた枝があれば、短い生きている枝が見つかっても、どの端も移さず null', () => {
     const { doc, left, right } = twoEnds();
     const long = copyTo(doc, [left, right]) as [Y.ID, Y.ID];
     const short = copyTo(doc, [left, right]) as [Y.ID, Y.ID];
@@ -404,10 +406,80 @@ describe('followPair', () => {
     }
     kill(doc, at);
     gcLeaf(doc, long[1]);
-    expect(followPair(doc, left, right)).toEqual({ from: short[0], to: short[1] });
-    // 端が 1 つでも、follow が上限で引けない短い枝の候補を返す
+    expect(isLive(doc, short)).toBe(true);
     expect(follow(doc, left)).toBeNull();
-    expect(followPair(doc, left, null)).toEqual({ from: short[0], to: null });
+    expect(followPair(doc, left, right)).toBeNull();
+    expect(followPair(doc, left, null)).toBeNull();
+  });
+
+  /** 葉を hops 回写し直した先の、生きている葉。消えた葉から始めてもよい */
+  const chain = (doc: Y.Doc, from: Y.ID, hops: number) => {
+    let at = from;
+    for (let hop = 0; hop < hops; hop += 1) {
+      const [next] = copyTo(doc, [at], true) as [Y.ID];
+      if (textOf(doc, at).toString()) kill(doc, at);
+      at = next;
+    }
+    return at;
+  };
+
+  // 系譜の葉の数（根を含む）が上限の 32 個ちょうどなら探し切れる。33 個からは探し切れない
+  it.each([
+    ['両端とも上限ちょうど', 31, 31, true],
+    ['左端だけが上限越え', 32, 31, false],
+    ['右端だけが上限越え', 31, 32, false],
+    ['両端とも上限越え', 32, 32, false],
+    ['上限を大きく越える', 40, 1, false],
+  ])('消えた端の系譜が%sなら、探し切れた組だけを返す', (_name, lefts, rights, fits) => {
+    const { doc, left, right } = twoEnds();
+    const ends = { from: chain(doc, left, lefts), to: chain(doc, right, rights) };
+    expect(followPair(doc, left, right)).toEqual(fits ? ends : null);
+    expect(followPair(doc, right, left)).toEqual(fits ? { from: ends.to, to: ends.from } : null);
+    // 相手の端が無くても、生きていても、探し切れない端だけを移さない
+    expect(followPair(doc, left, null)).toEqual(lefts > 31 ? null : { from: ends.from, to: null });
+    expect(followPair(doc, null, right)).toEqual(rights > 31 ? null : { from: null, to: ends.to });
+    // 生きている端は、根までの深さが 32 を越えると探し切れない
+    expect(followPair(doc, left, ends.to)).toEqual(lefts > 31 ? null : ends);
+    expect(followPair(doc, ends.from, right)).toEqual(lefts > 32 || rights > 31 ? null : ends);
+  });
+
+  it.each([
+    ['上限ちょうど', 32, true],
+    ['上限越え', 33, false],
+  ])(
+    '生きている端の系譜の深さが%sなら、相手の消えた端を移すのは探し切れたときだけ',
+    (_name, hops, fits) => {
+      const { doc, left, right } = twoEnds();
+      const deep = chain(doc, left, hops);
+      const to = chain(doc, right, 1);
+      expect(followPair(doc, deep, right)).toEqual(fits ? { from: deep, to } : null);
+      expect(followPair(doc, right, deep)).toEqual(fits ? { from: to, to: deep } : null);
+    },
+  );
+
+  it('両端とも上限に当たり、片端だけ候補が見つかっても、その端だけを移さず null', () => {
+    const { doc, left, right } = twoEnds();
+    const [b, c, d] = [0, 1, 2].map(() => copyTo(doc, [left, right])) as [
+      [Y.ID, Y.ID],
+      [Y.ID, Y.ID],
+      [Y.ID, Y.ID],
+    ];
+    // 記録の順で最初の B は、両端とも 40 回写し直して全部消す。深さ優先はここで上限を使い切る
+    for (const from of b) {
+      const end = chain(doc, from, 40);
+      gcLeaf(doc, from);
+      kill(doc, end);
+    }
+    // 左端は C と D でも 12 回写し直され、C の先だけが生きている。幅優先は届かない
+    chain(doc, c[0], 12);
+    kill(doc, chain(doc, d[0], 12));
+    // 右端は C の写しが gc 済みで、浅い D の写しが生きている
+    gcLeaf(doc, c[1]);
+    expect(isLive(doc, d)).toBe(true);
+    expect(follow(doc, left)).toBeNull();
+    expect(follow(doc, right)).toBeNull();
+    expect(followPair(doc, left, right)).toBeNull();
+    expect(followPair(doc, right, left)).toBeNull();
   });
 
   it('片端の候補が上限で探し切れなければ、両端を別々に進めず null', () => {
@@ -436,8 +508,8 @@ describe('followPair', () => {
     expect(follow(doc, right)).toEqual(c[1]);
     expect(followPair(doc, left, right)).toBeNull();
     expect(followPair(doc, right, left)).toBeNull();
-    // 端が 1 つなら、そろえる相手が無いので follow の葉を返す
-    expect(followPair(doc, left, null)).toEqual({ from: ends[0], to: null });
+    // 端が 1 つでも、探し切れない端は移さない
+    expect(followPair(doc, left, null)).toBeNull();
   });
 });
 
