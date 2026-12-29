@@ -784,3 +784,63 @@ async fn adding_a_label_deleted_mid_request_is_bad_request() {
     let task: Value = task.json().await.expect("task json");
     assert_eq!(task["labels"].as_array().expect("labels").len(), 0);
 }
+
+/// ラベルの説明は 1,000 文字まで（作成・更新・インポート）。修正前は上限が無く、超えても通る。
+#[tokio::test]
+async fn label_description_is_limited() {
+    let mut app = TestApp::new().await;
+    let user = app.insert_user(true, false).await;
+    app.login_session_no_content(&user.email, &user.password)
+        .await;
+    let tp = app.insert_tenant_project(user.id).await;
+    let base = format!(
+        "/v1/tenants/{}/projects/{}/labels",
+        tp.tenant_id, tp.project_id
+    );
+    let label = app
+        .post_json_with_session(
+            &base,
+            serde_json::json!({ "name": "base", "color": "#e11d48" }),
+        )
+        .await;
+    assert_eq!(label.status(), StatusCode::CREATED);
+    let label: Value = label.json().await.expect("label json");
+    let path = format!("{base}/{}", label["id"].as_str().expect("label id"));
+
+    for (length, accepted) in [(1_001, false), (1_000, true)] {
+        let description = "あ".repeat(length);
+        let created = app
+            .post_json_with_session(
+                &base,
+                serde_json::json!({
+                    "name": "created", "color": "#e11d48", "description": description,
+                }),
+            )
+            .await;
+        let updated = app
+            .put_json_with_session(&path, serde_json::json!({ "description": description }))
+            .await;
+        let imported = app
+            .post_json_with_session(
+                &format!("{base}/import"),
+                serde_json::json!({
+                    "version": 1,
+                    "labels": [{
+                        "name": "imported", "color": "#e11d48", "description": description,
+                    }],
+                }),
+            )
+            .await;
+        for (operation, status) in [
+            ("作成", created.status()),
+            ("更新", updated.status()),
+            ("インポート", imported.status()),
+        ] {
+            if accepted {
+                assert!(status.is_success(), "{operation} {length}: {status}");
+            } else {
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{operation} {length}");
+            }
+        }
+    }
+}

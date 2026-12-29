@@ -229,6 +229,27 @@ watch(sections, (next) => {
   if (!next.some((section) => section.key === activeSection.value)) activeSection.value = 'general';
 });
 
+// backend の UpdateProjectRequest と同じ上限（文字数）。
+// validator crate はコードポイント単位で数えるので、String.length ではなく Array.from で数える
+const NAME_MAX = 255;
+const DESCRIPTION_MAX = 10_000;
+
+/** 保存済みの入力値。変えた欄だけを検証して送る（上限を超えた既存の値があっても、ほかの欄は保存できる） */
+const saved = shallowRef({
+  name: props.project.name,
+  description: props.project.description,
+});
+
+const limitedName = type('string').narrow((name) => {
+  const length = Array.from(name.trim()).length;
+  return name === saved.value.name || (length >= 1 && length <= NAME_MAX);
+});
+const limitedDescription = type('string').narrow(
+  (description) =>
+    description === saved.value.description ||
+    Array.from(description.trim()).length <= DESCRIPTION_MAX,
+);
+
 // 読み込み中は公開タブを出さないため、設定を開いたときに管理用の値を先に読む
 // （権限の無い人には 403 で節を隠す）
 watch(
@@ -241,20 +262,15 @@ watch(
   { immediate: true },
 );
 
-const nonBlankName = type('string').narrow((name) => name.trim().length >= 1);
-
 const schema = type({
-  name: nonBlankName,
-  description: 'string',
+  name: limitedName,
+  description: limitedDescription,
 });
 
 const updateMutation = apiClient.useMutation('put', PROJECT_PATH);
 
 const form = useForm({
-  defaultValues: {
-    name: props.project.name,
-    description: props.project.description,
-  },
+  defaultValues: { ...saved.value },
   validators: { onSubmit: schema },
   onSubmit: async ({ value }) => {
     submitError.value = null;
@@ -272,19 +288,23 @@ const form = useForm({
           ...(!iconUrl.value && props.project.icon_url ? { clear_icon_url: true } : {}),
         };
     try {
-      const saved = await updateMutation.mutateAsync({
+      const updated = await updateMutation.mutateAsync({
         params: { path: { tenant_id: props.tenantId, id } },
         body: {
-          name: value.name.trim(),
-          description: value.description.trim(),
+          ...(value.name !== saved.value.name ? { name: value.name.trim() } : {}),
+          ...(value.description !== saved.value.description
+            ? { description: value.description.trim() }
+            : {}),
           ...iconChanges,
           ...(autoProgress.value !== savedAutoProgress.value
             ? { auto_progress_on_done: autoProgress.value }
             : {}),
         },
       });
+      // 送っている間に別のプロジェクトへ替わったら、そちらの保存済みの値を上書きしない
+      if (id === props.project.id) saved.value = { ...value };
       // 一覧の取り直しが props に届くのを待たずに、保存できた値へ揃える
-      if (id === props.project.id) resetAutoProgress(saved.auto_progress_on_done);
+      if (id === props.project.id) resetAutoProgress(updated.auto_progress_on_done);
       if (file) {
         uploading.value = true;
         const form = new FormData();
@@ -340,10 +360,8 @@ watch(
     resetAutoProgress(props.project.auto_progress_on_done);
     iconUrl.value = props.project.icon_url ?? null;
     releaseImage();
-    form.reset({
-      name: props.project.name,
-      description: props.project.description,
-    });
+    saved.value = { name: props.project.name, description: props.project.description };
+    form.reset({ ...saved.value });
   },
 );
 
@@ -474,7 +492,9 @@ function onSectionClick(section: SettingsSection, event: MouseEvent) {
                     description="サイドバーとパンくずに表示されます。"
                     :error="
                       field.state.meta.isTouched && field.state.meta.errors.length
-                        ? '名前は必須です'
+                        ? field.state.value.trim()
+                          ? `名前は ${NAME_MAX} 文字以内で入力してください`
+                          : '名前は必須です'
                         : ''
                     "
                   >
@@ -507,7 +527,15 @@ function onSectionClick(section: SettingsSection, event: MouseEvent) {
           <div class="mb-5">
             <form.Field name="description">
               <template #default="{ field }">
-                <Field :id="field.name" label="説明">
+                <Field
+                  :id="field.name"
+                  label="説明"
+                  :error="
+                    field.state.meta.errors.length
+                      ? `説明は ${DESCRIPTION_MAX.toLocaleString('ja-JP')} 文字以内で入力してください`
+                      : ''
+                  "
+                >
                   <Textarea
                     :rows="3"
                     placeholder="このプロジェクトは何のためのものですか？"

@@ -72,9 +72,8 @@ export const General: Story = {
     await userEvent.click(canvas.getByRole('button', { name: '変更を保存' }));
     await expect(canvas.findByText('変更を保存しました')).resolves.toBeInTheDocument();
     await waitFor(() => expect(toggle).toHaveAttribute('aria-checked', 'true'));
-    await expect(puts).toEqual([
-      { name: 'Team Alpha', description: 'Shared project', auto_progress_on_done: true },
-    ]);
+    // 名前と説明は変えていないので載らない
+    await expect(puts).toEqual([{ auto_progress_on_done: true }]);
   },
 };
 

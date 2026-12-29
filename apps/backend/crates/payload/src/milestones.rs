@@ -10,6 +10,8 @@ use entity::milestones;
 pub struct CreateMilestoneRequest {
     #[validate(length(min = 1, max = 255))]
     pub name: String,
+    #[validate(length(max = 10_000))]
+    #[schema(max_length = 10_000)]
     pub description: Option<String>,
     pub due_date: NaiveDate,
 }
@@ -18,6 +20,8 @@ pub struct CreateMilestoneRequest {
 pub struct UpdateMilestoneRequest {
     #[validate(length(min = 1, max = 255))]
     pub name: Option<String>,
+    #[validate(length(max = 10_000))]
+    #[schema(max_length = 10_000)]
     pub description: Option<String>,
     #[serde(default)]
     pub clear_description: bool,

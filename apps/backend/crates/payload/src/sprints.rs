@@ -11,6 +11,8 @@ use entity::sprints::{self, SprintStatus};
 pub struct CreateSprintRequest {
     #[validate(length(min = 1, max = 255))]
     pub name: String,
+    #[validate(length(max = 10_000))]
+    #[schema(max_length = 10_000)]
     pub goal: Option<String>,
     #[schema(value_type = String, example = "2026-06-01")]
     pub start_date: NaiveDate,
@@ -22,6 +24,8 @@ pub struct CreateSprintRequest {
 pub struct UpdateSprintRequest {
     #[validate(length(min = 1, max = 255))]
     pub name: Option<String>,
+    #[validate(length(max = 10_000))]
+    #[schema(max_length = 10_000)]
     pub goal: Option<String>,
     #[serde(default)]
     pub clear_goal: bool,

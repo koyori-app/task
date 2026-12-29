@@ -560,3 +560,37 @@ async fn deleting_a_tenant_yields_to_a_task_being_saved() {
     assert_tenant_deleted_once(&app, tp.tenant_id, owner.id).await;
     app.cleanup_user(owner.id).await;
 }
+
+/// 名前は 255 文字、説明は 10,000 文字まで。修正前は上限が無く、超えても通る。
+#[tokio::test]
+async fn tenant_name_and_description_are_limited() {
+    let mut app = TestApp::new().await;
+    let owner = app.insert_user_default().await;
+    app.login_session_no_content(&owner.email, &owner.password)
+        .await;
+    let tp = app.insert_tenant_project(owner.id).await;
+
+    for (name, description, accepted) in [
+        (256, 0, false),
+        (1, 10_001, false),
+        (255, 0, true),
+        (1, 10_000, true),
+    ] {
+        let mut body = serde_json::json!({
+            "name": "あ".repeat(name),
+            "description": "あ".repeat(description),
+        });
+        let updated = app
+            .put_json_with_session(&format!("/v1/tenants/{}", tp.tenant_id), body.clone())
+            .await;
+        body["display_id"] = format!("limit-{}", Uuid::new_v4()).into();
+        let created = app.post_json_with_session("/v1/tenants", body).await;
+        let (create, update) = if accepted {
+            (StatusCode::CREATED, StatusCode::OK)
+        } else {
+            (StatusCode::BAD_REQUEST, StatusCode::BAD_REQUEST)
+        };
+        assert_eq!(created.status(), create, "作成 {name}/{description}");
+        assert_eq!(updated.status(), update, "更新 {name}/{description}");
+    }
+}

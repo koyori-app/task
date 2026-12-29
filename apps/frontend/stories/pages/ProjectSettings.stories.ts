@@ -537,6 +537,25 @@ export const NotFound: Story = {
   },
 };
 
+/** 上限を超えた名前と説明は、送らずに欄の下へ理由を出す */
+export const TooLong: Story = {
+  name: '名前と説明が上限を超える',
+  beforeEach: mockFetch(),
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement.ownerDocument.body);
+    const user = userEvent.setup();
+    await user.click(await page.findByLabelText('名前'));
+    await user.paste('a'.repeat(256));
+    await user.click(page.getByLabelText('説明'));
+    await user.paste('あ'.repeat(10_001));
+    await user.click(page.getByRole('button', { name: '変更を保存' }));
+    await expect(
+      page.findByText('名前は 255 文字以内で入力してください'),
+    ).resolves.toBeInTheDocument();
+    await expect(page.getByText('説明は 10,000 文字以内で入力してください')).toBeInTheDocument();
+  },
+};
+
 export const PublicSection: Story = {
   name: '公開セクション: テナント未許可の注記と公開への切り替え',
   beforeEach: mockFetch({ publicAccess: { allow_public_projects: false } }),

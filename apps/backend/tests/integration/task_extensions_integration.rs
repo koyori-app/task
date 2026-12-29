@@ -834,3 +834,72 @@ async fn bulk_update_status_records_activity_without_notifying_watchers() {
     assert_eq!(activities().await, 2);
     assert_eq!(notified().await, 1, "単体更新は通知する");
 }
+
+/// 検索語の上限と NUL。修正前は NUL が 500、上限超えが 200 になる。
+#[tokio::test]
+async fn task_search_rejects_unsafe_queries() {
+    let mut app = TestApp::new().await;
+    let fx = setup_task(&mut app).await;
+    let base = format!(
+        "/v1/tenants/{}/projects/{}/tasks",
+        fx.tenant_id, fx.project_id
+    );
+    let words = |prefix: &str, count: usize| {
+        (1..=count)
+            .map(|n| format!("{prefix}{n}"))
+            .collect::<Vec<_>>()
+            .join("%20")
+    };
+
+    for (query, expected) in [
+        ("a%00b".to_string(), StatusCode::BAD_REQUEST),
+        ("あ".repeat(256), StatusCode::BAD_REQUEST),
+        ("あ".repeat(255), StatusCode::OK),
+        (words("w", 31), StatusCode::BAD_REQUEST),
+        (words("w", 30), StatusCode::OK),
+        (words("@u", 11), StatusCode::BAD_REQUEST),
+        (words("@u", 10), StatusCode::OK),
+    ] {
+        let response = app
+            .get_with_session(&format!("{base}/search?q={query}"))
+            .await;
+        assert_eq!(response.status(), expected, "q={query}");
+    }
+}
+
+/// NUL は Postgres の text に束縛できない。修正前は 500 になる。
+#[tokio::test]
+async fn similar_tasks_reject_nul_in_title() {
+    let mut app = TestApp::new().await;
+    let fx = setup_task(&mut app).await;
+    let base = format!(
+        "/v1/tenants/{}/projects/{}/tasks",
+        fx.tenant_id, fx.project_id
+    );
+    let similar = app
+        .get_with_session(&format!("{base}/similar?title=a%00b"))
+        .await;
+    assert_eq!(similar.status(), StatusCode::BAD_REQUEST);
+}
+
+/// 上限（10000）を超える `offset` は 400 になる。i64 を超える値でも負の値にして 500 にはならない。
+#[tokio::test]
+async fn task_search_rejects_huge_offset() {
+    let mut app = TestApp::new().await;
+    let fx = setup_task(&mut app).await;
+    let base = format!(
+        "/v1/tenants/{}/projects/{}/tasks",
+        fx.tenant_id, fx.project_id
+    );
+
+    for offset in [10_001, u64::MAX] {
+        let response = app
+            .get_with_session(&format!("{base}/search?q=OAuth&offset={offset}"))
+            .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "offset={offset}"
+        );
+    }
+}
