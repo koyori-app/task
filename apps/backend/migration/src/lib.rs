@@ -18,6 +18,8 @@ mod m20261224000000_webhook_sending_until;
 mod m20261225000000_legacy_enum_value_checks;
 mod m20261225040000_public_project_access;
 mod m20261225045000_user_review_automation;
+mod m20261225050000_auto_progress_on_done;
+mod m20261227020000_time_logs_minutes_max;
 pub mod squash;
 
 pub use squash::adopt_squashed_history;
@@ -46,6 +48,8 @@ impl MigratorTrait for Migrator {
             Box::new(m20261225000000_legacy_enum_value_checks::Migration),
             Box::new(m20261225040000_public_project_access::Migration),
             Box::new(m20261225045000_user_review_automation::Migration),
+            Box::new(m20261225050000_auto_progress_on_done::Migration),
+            Box::new(m20261227020000_time_logs_minutes_max::Migration),
         ]
     }
 }

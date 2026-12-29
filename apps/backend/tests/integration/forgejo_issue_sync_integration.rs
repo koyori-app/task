@@ -675,6 +675,20 @@ async fn task_updates_push_back_and_permanent_rejections_drop_the_request() {
     .await
     .expect("a permanent rejection ends the job successfully");
     assert!(!fx.link(2).await.expect("link 2").pending_push);
+    // 同じ保存で積まれていた後のジョブは、下りた要求を PATCH し直さない
+    fx.run(GithubIssueSyncJob::Push {
+        task_id: rejected.task_id,
+    })
+    .await
+    .expect("a later job after a dropped request");
+    let patches = fx
+        .mock
+        .requests(
+            "PATCH",
+            &fx.mock.api(&format!("/repos/{OWNER}/{NAME}/issues/2")),
+        )
+        .await;
+    assert_eq!(patches.len(), 1, "下りた要求は送り直さない");
     let pending = service::github::sync::find_pending_push_tasks(&fx.app.state.db)
         .await
         .expect("pending tasks");
