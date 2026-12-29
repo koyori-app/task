@@ -114,6 +114,7 @@ PR のリンクの解除は手の操作なので、外すたびに 1 行記録�
 | 説明文のメンション（単体更新） | `DescriptionMentioned` | 新しく名指しされた人をウォッチャーに登録し `mentioned` を通知する。アクティビティは無い |
 | 関連（追加・解除） | `RelationAdded`、`RelationRemoved` | アクティビティだけ |
 | 説明文の版の削除 | `DescriptionRevisionDeleted` | アクティビティだけ（監査ログは呼び出し側が書く） |
+| 表示制限（タスク・コメントの切り替え） | `VisibilityChanged` | アクティビティだけ（監査ログは呼び出し側が書く）。値が変わらない要求では渡さない |
 | 連携（コミットのリンク、PR のリンクと解除、マージによる完了、マージの効果の確認、Issue の取り込みと同期） | `CommitLinked`、`PullRequestLinked`、`PullRequestUnlinked`、`PullRequestMerged`、`MergeEffectsAcknowledged`、`IssueImported`、`IssueSynced` | アクティビティだけ。通知も Webhook も出さない |
 | Issue への書き戻し（単体更新、一括更新、担当者の完了、PR のマージ、繰り延べ先タスクのクローズと再オープン） | `Updated` | 書き戻しの要求だけ。アクティビティも通知も Webhook も出さない |
 | Issue への書き戻し（完了区分をまたぐステータスの分類の変更・削除） | なし（`request_push_in_status`） | 移ったタスクの書き戻しの要求だけ。アクティビティも通知も Webhook も出さない |

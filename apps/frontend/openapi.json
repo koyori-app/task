@@ -40406,6 +40406,32 @@
           },
           {
             "type": "object",
+            "description": "「メンバーのみ」の切り替え。公開読み取りの履歴には返さない",
+            "required": ["payload", "event_type"],
+            "properties": {
+              "event_type": {
+                "type": "string",
+                "enum": ["visibility_changed"]
+              },
+              "payload": {
+                "type": "object",
+                "description": "「メンバーのみ」の切り替え。公開読み取りの履歴には返さない",
+                "required": ["members_only"],
+                "properties": {
+                  "comment_id": {
+                    "type": ["string", "null"],
+                    "format": "uuid",
+                    "description": "コメントの切り替えのときだけ付く"
+                  },
+                  "members_only": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
             "required": ["payload", "event_type"],
             "properties": {
               "event_type": {

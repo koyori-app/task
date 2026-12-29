@@ -229,6 +229,8 @@ pub async fn get_task(
 pub async fn set_task_visibility(
     State(state): State<AppState>,
     auth: AuthUser,
+    headers: axum::http::HeaderMap,
+    client_ip: crate::client_ip::ClientIp,
     Path((tenant_id, project_id, id)): Path<(Uuid, Uuid, String)>,
     Json(payload): Json<Visibility>,
 ) -> Result<Json<Visibility>, AppError> {
@@ -245,6 +247,7 @@ pub async fn set_task_visibility(
             task.id,
             None,
             payload,
+            crate::handlers::admin_audit::audit_origin(&headers, &client_ip),
         )
         .await?,
     ))
