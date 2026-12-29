@@ -39,6 +39,7 @@ async fn insert_second_project(db: &DatabaseConnection, tenant_id: Uuid) -> Uuid
         is_public: Set(false),
         public_attachments: Set(false),
         public_reviews: Set(false),
+        auto_progress_on_done: Set(false),
     }
     .insert(db)
     .await

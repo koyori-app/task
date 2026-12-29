@@ -466,6 +466,17 @@ describe('POST /internal/render-description のまとめて描く形', () => {
     expect(over.status).toBe(413);
   });
 
+  it('文字数は backend と同じく code point で数え、絵文字を 2 文字と数えない', async () => {
+    // `**` の 4 文字と合わせて上限ちょうど。段落を分けない 1 行なので描画は軽い
+    const body = `**${'😀'.repeat(MAX_DESCRIPTION_LENGTH - 4)}**`;
+    const ok = await post({ items: [item(1, { description: body })] });
+    expect(ok.status).toBe(200);
+    expect((await htmls(ok))[0]).toContain('<strong>');
+
+    const over = await post({ items: [item(1, { description: `${body}😀` })] });
+    expect(over.status).toBe(413);
+  });
+
   it('空の items は 422', async () => {
     expect((await post({ items: [] })).status).toBe(422);
   });

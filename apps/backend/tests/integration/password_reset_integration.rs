@@ -388,3 +388,86 @@ async fn password_reset_complete_failure_before_consume_keeps_token() {
 
     app.cleanup_user(user.id).await;
 }
+
+/// リセットメールの古いジョブと、同じミリ秒に積まれた別のジョブは、前のトークンを置き換えない。
+/// 同じジョブの再試行と、管理者の発行は置き換える（TASK-880）。
+#[tokio::test]
+async fn only_newer_issues_replace_the_reset_token() {
+    let app = TestApp::new().await;
+    let redis = &app.state.redis_client;
+    let user_id = uuid::Uuid::new_v4();
+    let token = |name: &str| format!("{name}-{user_id}");
+    let store = async |name: &str, issued_at: u64, task_id: &str| {
+        password_reset::store_token_at(redis, user_id, &token(name), issued_at, task_id)
+            .await
+            .expect("store token")
+    };
+    let valid = async |name: &str| {
+        password_reset::lookup_token_user_id(redis, &token(name))
+            .await
+            .expect("lookup")
+            == Some(user_id)
+    };
+    let now = Utc::now().timestamp_millis() as u64;
+
+    assert!(store("first", now, "job-a").await);
+    assert!(!store("older", now - 1, "job-0").await);
+    assert!(!store("same-ms", now, "job-b").await);
+    assert!(valid("first").await);
+    assert!(!valid("older").await && !valid("same-ms").await);
+    assert!(store("retry", now, "job-a").await);
+    assert!(valid("retry").await && !valid("first").await);
+
+    // ジョブの時計が進んでいても、管理者の発行は置き換え、そのジョブの再試行には戻されない
+    assert!(store("ahead", now + 60_000, "job-c").await);
+    password_reset::store_token(redis, user_id, &token("admin"))
+        .await
+        .expect("store token");
+    assert!(valid("admin").await && !valid("ahead").await);
+    assert!(!store("ahead-retry", now + 60_000, "job-c").await);
+    assert!(valid("admin").await);
+}
+
+/// 認証メールも同じ規則に従う。試行の時刻を世代にしていた旧版の鍵とは比べない（TASK-880）。
+#[tokio::test]
+async fn only_newer_issues_replace_the_verification_token() {
+    use service::email_verification;
+    let app = TestApp::new().await;
+    let redis = &app.state.redis_client;
+    let user_id = uuid::Uuid::new_v4();
+    let token = |name: &str| format!("{name}-{user_id}");
+    let store = async |name: &str, issued_at: u64, task_id: &str| {
+        email_verification::store_token(redis, user_id, &token(name), issued_at, task_id)
+            .await
+            .expect("store token")
+    };
+    let now = Utc::now().timestamp_millis() as u64;
+    let mut conn = redis.conn.acquire().await.expect("redis");
+    let _: () = redis::cmd("SET")
+        .arg(format!("email_verify:gen:{user_id}"))
+        .arg(now + 60_000)
+        .query_async(&mut conn)
+        .await
+        .expect("seed the old generation");
+
+    assert!(store("first", now, "job-a").await);
+    assert!(!store("older", now - 1, "job-0").await);
+    assert!(!store("same-ms", now, "job-b").await);
+    assert!(store("retry", now, "job-a").await);
+    assert!(store("newer", now + 1, "job-c").await);
+    for (name, expected) in [
+        ("first", None),
+        ("older", None),
+        ("same-ms", None),
+        ("retry", None),
+        ("newer", Some(user_id)),
+    ] {
+        assert_eq!(
+            email_verification::consume_token(redis, &token(name))
+                .await
+                .expect("consume"),
+            expected,
+            "{name}"
+        );
+    }
+}

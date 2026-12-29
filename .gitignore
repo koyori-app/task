@@ -16,3 +16,6 @@ node_modules
 
 # scripts/verify.sh のログ
 /.verify/
+
+# クラッシュしたプロセスのコアダンプ（core.<pid>）
+core.[0-9]*
