@@ -61,6 +61,7 @@ import type { CollabUser } from '@/composables/useDocumentCollab';
 import type { UploadedFile } from '@/lib/drive-upload';
 import { COLLAB_FIELD } from '@/lib/documents/editor/codec';
 import { RemotePointers } from '@/lib/documents/editor/collab-pointer';
+import { CollabSplit } from '@/lib/documents/editor/collab-split';
 import { docToMarkdown, markdownToDoc } from '@/lib/documents/editor/markdown';
 import { createMentionSource } from '@/lib/documents/editor/mention';
 import { LinkOpen } from '@/lib/documents/editor/link-open';
@@ -348,6 +349,7 @@ const awareness = toRaw(props.awareness);
 const editor = useEditor({
   editable: !props.disabled,
   extensions: [
+    CollabSplit.configure({ awareness }),
     ...editorExtensions({ renderMarkdown: props.renderMarkdown, mentions: mentionSource }),
     Collaboration.configure({ document: doc, field: COLLAB_FIELD }),
     CollaborationCaret.configure({ provider: { awareness }, user: { ...props.user } }),
