@@ -220,7 +220,9 @@ export default defineConfig(({ command }) => ({
     external: ['isomorphic-dompurify', '@wooorm/starry-night'],
   },
   build: {
-    sourcemap: buildEnv.ANALYZE || process.env.NODE_ENV !== 'production',
+    // 本番は false にせず未設定にする。false だと sentryVitePlugin がソースマップを作らず、
+    // 未設定なら送信できるときだけ hidden で作り、送った後に dist から消す
+    sourcemap: buildEnv.ANALYZE || process.env.NODE_ENV !== 'production' || undefined,
   },
   test: {
     maxWorkers: 4,
