@@ -142,6 +142,7 @@ pub async fn get_or_create_personal_project(
             is_public: Set(false),
             public_attachments: Set(false),
             public_reviews: Set(false),
+            auto_progress_on_done: Set(false),
         };
 
         let model = match project.insert(&txn).await {
