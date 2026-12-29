@@ -4,6 +4,7 @@
 import { computed, onBeforeUnmount, watch } from 'vue';
 import { usePageContext } from 'vike-vue/usePageContext';
 import AppLayout from '@/components/AppLayout.vue';
+import ExternalLinkGuard from '@/components/ExternalLinkGuard.vue';
 import PublicTaskPage from '@/components/tasks/PublicTaskPage.vue';
 import { cancelSessionExpiredRedirect, publicViewActive } from '@/lib/api-vue-query';
 import { useDiscardOperationsOnTenantSwitch } from '@/composables/useOperationStates';
@@ -46,4 +47,6 @@ onBeforeUnmount(() => {
   <AppLayout v-else>
     <slot />
   </AppLayout>
+  <!-- 公開の画面の説明のリンクも確認を通すよう、両方の画面で 1 つを使う -->
+  <ExternalLinkGuard />
 </template>

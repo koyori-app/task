@@ -11,6 +11,7 @@ import {
   onBeforeUnmount,
   onMounted,
   ref,
+  shallowRef,
   useTemplateRef,
   watch,
 } from 'vue';
@@ -33,6 +34,7 @@ import {
   driveFileRevisionsQueryOptions,
   driveFileTasksQueryOptions,
   fetchClient,
+  holdSessionRedirect,
   projectRootFoldersQueryOptions,
   useAssignableUsersQuery,
   useMeQuery,
@@ -47,6 +49,7 @@ import {
   MAX_DOCUMENT_TITLE_LENGTH,
 } from '@/lib/documents/name';
 import { type OutlineItem, outlineFromElement } from '@/lib/documents/outline';
+import { enqueueRename } from '@/lib/documents/renameQueue';
 import { selectionTitle } from '@/lib/documents/selection';
 import { decorateTaskRefs, EDITOR_TASK_REF_CLASS } from '@/lib/documents/task-ref-chip';
 import { formatTaskDate, taskSeqKey } from '@/lib/task-display';
@@ -68,7 +71,6 @@ const DocumentEditor = defineAsyncComponent(() => import('./DocumentEditor.vue')
 const DocumentHistory = defineAsyncComponent(() => import('./DocumentHistory.vue'));
 
 type CreatedTask = components['schemas']['TaskDetailResponse'];
-type DriveFile = components['schemas']['DriveFileResponse'];
 type FileRevision = components['schemas']['FileRevisionSummary'];
 type EditorHandle = {
   getMarkdown: () => string;
@@ -122,11 +124,16 @@ const linkedTasks = computed(() => tasksQuery.data.value?.tasks ?? []);
 const isLoading = computed(
   () => rootQuery.isPending.value || metaQuery.isPending.value || contentQuery.isPending.value,
 );
-const isError = computed(
-  () => rootQuery.isError.value || metaQuery.isError.value || contentQuery.isError.value,
-);
 // 404 だけを「見つかりません」にし、5xx・通信断は失敗（再試行つき）として分ける
 const isMetaNotFound = computed(() => isNotFoundError(metaQuery.error.value));
+// どれも編集中に取り直す（セッション切れの間は 401 になる）。その失敗では、手元の値を残して編集中の画面を替えない
+const isError = computed(
+  () =>
+    rootQuery.isLoadingError.value ||
+    metaQuery.isLoadingError.value ||
+    isMetaNotFound.value ||
+    contentQuery.isLoadingError.value,
+);
 function retryFailed() {
   if (rootQuery.isError.value) void rootQuery.refetch();
   if (metaQuery.isError.value) void metaQuery.refetch();
@@ -139,7 +146,8 @@ const rootId = computed(() => rootQuery.data.value?.[0]?.id ?? null);
 const isNotFound = computed(
   () =>
     !!meta.value &&
-    rootQuery.isSuccess.value &&
+    // 取り直しに失敗しても、手元の一覧で判定を続ける
+    rootQuery.data.value !== undefined &&
     (!rootId.value || meta.value.folder_id !== rootId.value || !isDocumentFile(meta.value)),
 );
 
@@ -159,13 +167,22 @@ const uploadFile = useProjectFileUpload(
 );
 const bodyUploading = ref(false);
 
-/** flush が本文を書いた。本文とメタデータのキャッシュを置き換え、関連タスクと版を取り直す */
-function onFlushed(file: DriveFile, markdown: string) {
-  queryClient.setQueryData(metaKey.value, file);
-  queryClient.setQueryData(driveFileContentQueryOptions(props.fileId).queryKey, {
-    body: markdown,
-    etag: file.etag,
-  });
+/** flush が本文を書いた。本文のキャッシュを置き換え、メタデータ・関連タスク・版を取り直す */
+function onFlushed(markdown: string | null) {
+  void queryClient.invalidateQueries({ queryKey: metaKey.value });
+  const { queryKey } = driveFileContentQueryOptions(props.fileId);
+  if (markdown === null || !showEditor.value) {
+    // エディタが出ている間は古い印だけ付ける。今取りに行くと、失敗したときに編集中の画面がエラーの
+    // 表示に替わる。閲覧に替わった後なら、替わるときに始めた取得が flush の前の本文を返し得るので取り直す
+    void queryClient.invalidateQueries({
+      queryKey,
+      refetchType: showEditor.value ? 'none' : 'active',
+    });
+  } else {
+    // 同じ seq が先に書かれていれば、サーバーは書かずにその本文の ETag を返す。送った Markdown の
+    // ETag とは限らないので入れない（本文は次に使うときに取り直す）
+    queryClient.setQueryData(queryKey, { body: markdown, etag: null });
+  }
   void queryClient.invalidateQueries({ queryKey: tasksKey.value });
   void queryClient.invalidateQueries({
     queryKey: driveFileRevisionsQueryOptions(props.tenantId, props.fileId).queryKey,
@@ -187,8 +204,11 @@ const status = computed(() => session.value?.status ?? 'connecting');
 
 /** 一度 synced になったら、切れても（offline・forbidden など）エディタを残す */
 const everSynced = ref(false);
-watch(status, (value) => {
+watch(status, (value, previous) => {
   if (value === 'synced') everSynced.value = true;
+  // 401 を挟まずに利用者が替わると /me が古いままなので、取り直す。未保存が無ければ、
+  // 替わった利用者で共同編集を開き直す。元の利用者に戻った後も、取り直した /me を元に戻す
+  if (value === 'other-account' || previous === 'other-account') void meQuery.refetch();
 });
 const showEditor = computed(
   () =>
@@ -197,6 +217,12 @@ const showEditor = computed(
     status.value !== 'readonly' &&
     status.value !== 'too-large',
 );
+// 自分の flush の後に他の人が書いたことは知らされないので、閲覧へ替わるときは必ず取り直す
+watch(showEditor, (shown) => {
+  if (shown) return;
+  void contentQuery.refetch();
+  void metaQuery.refetch();
+});
 const canWrite = computed(() => showEditor.value);
 const editorRef = ref<EditorHandle | null>(null);
 const selfUser = computed(() => {
@@ -212,9 +238,14 @@ const SAVE_LABELS = {
   saving: '保存中…',
   unsaved: '未保存の変更があります',
   quota: '保存容量の上限を超えています',
+  'body-too-large':
+    'このドキュメントは大きすぎて本文に保存できません（共同編集の内容は保たれています）',
 } as const;
 const STATUS_MESSAGES: Partial<Record<string, string>> = {
   offline: '接続が切れています。つながり次第保存します',
+  'signed-out': 'セッションが切れています。サインインし直すと保存します',
+  'other-account':
+    '別のアカウントでサインインしています。この文書を開いたときのアカウントでサインインし直すと、未保存の変更を保存します',
   forbidden: 'このドキュメントを編集できなくなりました',
   gone: 'このドキュメントは削除されました',
   'too-large': 'このドキュメントは大きすぎて共同編集できません',
@@ -235,14 +266,42 @@ function renderMarkdown(markdown: string) {
 }
 
 // ---- タイトル ----
-const titleDraft = ref('');
+/**
+ * 確定前の入力。無ければ null で、欄はサーバーのタイトルを出す。base は入力を始めたときのタイトルで、
+ * 改名が済んだら確定した値にする。続けて打った入力と送信待ちの入力は同じ base を見る
+ */
+type TitleDraft = { text: string; base: { title: string } };
+const titleDraft = shallowRef<TitleDraft | null>(null);
+const titleField = computed(() => titleDraft.value?.text ?? title.value);
 const titleError = ref<string | null>(null);
-watch(title, (value) => (titleDraft.value = value), { immediate: true });
 
-async function commitTitle() {
-  const next = titleDraft.value.trim();
+// 入力のたびに新しいオブジェクトを作る。送信の後に入力があったかは、同じオブジェクトかどうかで分かる
+function onTitleInput(event: Event) {
+  const text = (event.target as HTMLInputElement).value;
+  titleDraft.value = { text, base: titleDraft.value?.base ?? { title: title.value } };
+}
+
+// 改名は 1 つずつ送る。前の応答を処理してから、確定したときの入力を送る
+function commitTitle() {
+  const sent = titleDraft.value;
+  if (sent) {
+    enqueueRename(queryClient, `${props.tenantId}/${props.fileId}`, () => sendTitle(sent));
+  }
+}
+
+/** reject しない（後の改名が送れなくなるため） */
+async function sendTitle(sent: TitleDraft) {
+  const next = sent.text.trim();
   titleError.value = null;
-  if (next === title.value) return;
+  const key = metaKey.value;
+  // 画面を離れた後は title が更新されないので、今のタイトルはキャッシュから読む
+  const current = documentTitle(queryClient.getQueryData(key)?.name ?? '');
+  // 入力を始めたときのタイトルに戻しただけなら、その間の他の人の改名を巻き戻さない。
+  // 端に空白のあるタイトルもあるので、空白を落とす前の入力とも比べる
+  if ([sent.base.title, current].some((name) => name === next || name === sent.text)) {
+    if (titleDraft.value === sent) titleDraft.value = null;
+    return;
+  }
   if (!next) {
     titleError.value = 'タイトルを入力してください';
     return;
@@ -261,14 +320,19 @@ async function commitTitle() {
     titleError.value = 'タイトルを変更できませんでした';
     return;
   }
-  queryClient.setQueryData(metaKey.value, result.data);
+  queryClient.setQueryData(key, result.data);
+  // 応答を待つ間に入力していたら残す。次の確定では、改名した後のタイトルから変えたかを見る
+  sent.base.title = documentTitle(result.data.name);
+  if (titleDraft.value === sent) titleDraft.value = null;
+  // flush の後の取り直しが改名の前の値を持って遅れて届くと、タイトルが戻る。打ち切って取り直す
+  void queryClient.invalidateQueries({ queryKey: key });
   void queryClient.invalidateQueries({ queryKey: ['get', DRIVE_FILES_PATH] });
 }
 
 function onTitleKeydown(event: KeyboardEvent) {
   if (event.key !== 'Enter' || event.isComposing) return;
   event.preventDefault();
-  void commitTitle();
+  commitTitle();
 }
 
 // ---- 保存と離脱の確認 ----
@@ -289,11 +353,13 @@ function onBeforeUnload(event: BeforeUnloadEvent) {
 // クライアント遷移（リンク）は beforeunload を通らないので、捕捉段階でリンクの
 // クリックを止める。shortcut: ブラウザの戻る（popstate）は止めない。必要になったら
 // vike の遷移フックで扱う。編集中の本文のリンク（タスク参照を除く）と本文の外部リンクは
-// 新しいタブで開くので聞かない
+// 新しいタブで開くので聞かない。`target="_blank"` のリンク（セッション切れの帯のサインイン）も
+// このタブを離れないので聞かない
 function onLinkClick(event: MouseEvent) {
   if (!hasUnsaved()) return;
   const anchor = (event.target as Element | null)?.closest?.<HTMLElement>('a[href]');
   if (!anchor) return;
+  if (anchor.getAttribute('target') === '_blank') return;
   if (anchor.isContentEditable && !anchor.classList.contains(EDITOR_TASK_REF_CLASS)) return;
   const external = classifyLink(anchor.getAttribute('href')!, location.href)?.kind === 'external';
   if (external && anchor.closest(`.${KFM_CONTENT_CLASS}`)) return;
@@ -302,12 +368,17 @@ function onLinkClick(event: MouseEvent) {
   event.stopPropagation();
 }
 
+// 未保存があり、まだ保存できる間は、セッション切れの /signin への自動の移動を止める。
+// 別のタブでサインインし直せば、送り直しがそのまま通る
+let releaseSessionRedirect: (() => void) | undefined;
 onMounted(() => {
   window.addEventListener('keydown', onKeydown);
   window.addEventListener('beforeunload', onBeforeUnload);
   window.addEventListener('click', onLinkClick, true);
+  releaseSessionRedirect = holdSessionRedirect(() => bodyUploading.value || collab.awaitingSave());
 });
 onBeforeUnmount(() => {
+  releaseSessionRedirect?.();
   window.removeEventListener('keydown', onKeydown);
   window.removeEventListener('beforeunload', onBeforeUnload);
   window.removeEventListener('click', onLinkClick, true);
@@ -552,9 +623,9 @@ function taskHref(task: { seq_key: string; project: { key: string } }) {
               autocomplete="off"
               placeholder="無題"
               class="doc-title w-full bg-transparent outline-none placeholder:text-muted-foreground/50"
-              :value="titleDraft"
-              @input="titleDraft = ($event.target as HTMLInputElement).value"
-              @blur="void commitTitle()"
+              :value="titleField"
+              @input="onTitleInput"
+              @blur="commitTitle"
               @keydown="onTitleKeydown"
             />
             <h1 v-else class="doc-title break-words">{{ title }}</h1>
@@ -596,6 +667,14 @@ function taskHref(task: { seq_key: string; project: { key: string } }) {
         <p v-if="linkError" role="alert" class="mb-2 text-sm text-destructive">{{ linkError }}</p>
         <p v-if="statusMessage" role="alert" class="mb-2 text-sm text-destructive">
           {{ statusMessage }}
+        </p>
+        <p
+          v-if="metaQuery.isRefetchError.value"
+          role="alert"
+          class="mb-2 flex flex-wrap items-center gap-2 text-sm text-destructive"
+        >
+          タイトルと更新日時を最新にできませんでした
+          <Button variant="tertiary" label="再試行" @click="retryFailed" />
         </p>
         <p
           v-if="session?.reset"

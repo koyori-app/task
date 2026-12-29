@@ -14,9 +14,9 @@ use chrono::{Duration, Utc};
 use hmac::{Hmac, KeyInit, Mac};
 use sea_orm::prelude::{DateTimeUtc, DateTimeWithTimeZone, Uuid};
 use sea_orm::{
-    ActiveEnum, ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait,
-    DatabaseConnection, DbBackend, DbErr, EntityTrait, FromQueryResult, QueryFilter, QueryOrder,
-    QuerySelect, Statement, TransactionTrait,
+    ActiveEnum, ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, ConnectionTrait,
+    DatabaseConnection, DbBackend, EntityTrait, FromQueryResult, PaginatorTrait, QueryFilter,
+    QueryOrder, QuerySelect, Statement, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -34,7 +34,7 @@ use entity::{tenant_invitations, tenant_members, tenants, users};
 use payload::tenant_invitations::{
     DEFAULT_RECEIVED_INVITATIONS_LIMIT, InvitationPreviewResponse, ListReceivedInvitationsQuery,
     MAX_RECEIVED_INVITATIONS_LIMIT, ReceivedTenantInvitationListResponse,
-    ReceivedTenantInvitationResponse,
+    ReceivedTenantInvitationResponse, TenantInvitationListResponse,
 };
 
 /// 招待の有効期限（日）。再送で発行し直すと、そこからまた数える。
@@ -346,17 +346,62 @@ pub async fn find_by_token<C: ConnectionTrait>(
     Ok(token_matches(&invitation, token, secret)?.then_some(invitation))
 }
 
-/// テナントの保留中の招待。期限切れも返す。新しい順。
+/// テナントの保留中の招待。期限切れも返す。作成日時と ID の降順。
 pub async fn list_pending<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
-) -> Result<Vec<tenant_invitations::Model>, DbErr> {
+    query: &ListReceivedInvitationsQuery,
+) -> Result<TenantInvitationListResponse, AppError> {
+    use tenant_invitations::Column;
+
     let db = db.conn();
-    tenant_invitations::Entity::find()
-        .filter(tenant_invitations::Column::TenantId.eq(tenant_id))
-        .order_by_desc(tenant_invitations::Column::CreatedAt)
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_RECEIVED_INVITATIONS_LIMIT)
+        .clamp(1, MAX_RECEIVED_INVITATIONS_LIMIT);
+    let cursor = query
+        .cursor
+        .as_deref()
+        .map(decode_cursor::<ReceivedInvitationCursor>)
+        .transpose()?;
+    let in_tenant = tenant_invitations::Entity::find().filter(Column::TenantId.eq(tenant_id));
+    let mut page = in_tenant.clone();
+    if let Some(cursor) = &cursor {
+        page = page.filter(
+            Condition::any()
+                .add(Column::CreatedAt.lt(cursor.created_at))
+                .add(
+                    Condition::all()
+                        .add(Column::CreatedAt.eq(cursor.created_at))
+                        .add(Column::Id.lt(cursor.id)),
+                ),
+        );
+    }
+    let mut rows = page
+        .order_by_desc(Column::CreatedAt)
+        .order_by_desc(Column::Id)
+        .limit(limit + 1)
         .all(db)
-        .await
+        .await?;
+
+    let has_more = rows.len() > limit as usize;
+    rows.truncate(limit as usize);
+    let next_cursor = rows.last().filter(|_| has_more).map(|row| {
+        encode_cursor(&ReceivedInvitationCursor {
+            created_at: row.created_at.into(),
+            id: row.id,
+        })
+    });
+    let total = if cursor.is_none() && !has_more {
+        rows.len() as u64
+    } else {
+        in_tenant.count(db).await?
+    };
+    Ok(TenantInvitationListResponse {
+        invitations: rows.into_iter().map(Into::into).collect(),
+        total,
+        next_cursor,
+    })
 }
 
 pub async fn load<C: DbConn>(
@@ -521,6 +566,13 @@ pub async fn accept(
     }
 
     let txn = db.begin().await?;
+    // 認証の後に停止・強制削除された利用者を、メンバーに入れない
+    let current = crate::user_guard::lock_user_ref(&txn, user.id)
+        .await?
+        .ok_or(AppError::Forbidden)?;
+    if current.is_suspended {
+        return Err(AppError::Forbidden);
+    }
     // 確かめた後に招待者が外されていないか、書き込みと同じトランザクションで見直す。
     // 権限の行を FOR SHARE で押さえるので、ここから確定までの降格・除名は承諾を待つ
     if !lock_and_check_inviter(&txn, &invitation).await? {

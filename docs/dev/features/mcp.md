@@ -411,6 +411,8 @@ MCP のツールが呼ぶコメント一覧とレビューラウンド一覧は�
 結果の 1 件は節で、見出しの経路 `heading_path`、抜粋 `excerpt`、ファイルの `file_id` を持つ。検索の規則は[ファイルの本文の検索](/dev/features/drive/files#本文の検索)にある。
 `get_document` の `document` には、この `file_id` を渡す。節だけを取ることはできず、ファイルの本文の全体が返る。
 
+`create_task` と `bulk_create_tasks` で作ったタスクには、作成の経路 `created_via` に `mcp` が記録される（PAT でも OAuth でも同じ。[タスクのコア](/dev/features/tasks/core)）。
+
 `bulk_create_tasks` は 1 回に 100 件までを、全件作るか 1 件も作らないかで作る。
 要素は `create_task` から `project` と `tenant` を除いた項目を持ち、名前の引き方も同じである。
 要素の状態は、要素の `status`、引数の `status`、プロジェクトの既定の状態の順に決まる。

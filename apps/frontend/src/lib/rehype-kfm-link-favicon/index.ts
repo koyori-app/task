@@ -18,6 +18,7 @@
  * - options は受け取らない。_renderer.ts の processor fingerprint はプラグインの関数名しか
  *   見ないため、closure に閉じた options はキャッシュキーに現れず他構成の HTML を返し得る
  *   (rehype-kfm-code と同じ理由)。rehype 層へ足すだけで旧 HTML は自動で失効する。
+ *   出さない指定は vfile の `data.kfm.linkFavicons` (false) で受ける (キャッシュキーにも載る)。
  */
 import type { Element, Root } from 'hast';
 import { SKIP, visit } from 'unist-util-visit';
@@ -54,7 +55,12 @@ function containsImage(node: Element): boolean {
 }
 
 export function rehypeKfmLinkFavicon() {
-  return function rehypeKfmLinkFaviconTransform(tree: Root): void {
+  // 第 2 引数は unified が渡す VFile。data しか使わないため構造型で受ける
+  return function rehypeKfmLinkFaviconTransform(
+    tree: Root,
+    file: { readonly data: Readonly<Record<string, unknown>> },
+  ): void {
+    if ((file.data.kfm as { linkFavicons?: boolean } | undefined)?.linkFavicons === false) return;
     visit(tree, 'element', (node) => {
       if (node.tagName !== 'a') return;
       const href = node.properties.href;

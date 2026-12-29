@@ -60,6 +60,17 @@ async fn setup() -> Setup {
 
 /// 認可を始めて callback まで進め、選択トークンを返す。
 async fn select_token(s: &Setup) -> String {
+    let state = authorize_state(s).await;
+    let location = callback_location(s, &format!("state={state}&code=the-code")).await;
+    let (_, token) = location
+        .split_once("#forgejo_select=")
+        .unwrap_or_else(|| panic!("選択トークンはフラグメントで渡す: {location}"));
+    assert!(!location.contains(FORGEJO_USER_TOKEN));
+    token.to_string()
+}
+
+/// 認可を始めて、認可画面へ渡した state を返す。
+async fn authorize_state(s: &Setup) -> String {
     let res = s
         .app
         .get(&format!(
@@ -76,28 +87,36 @@ async fn select_token(s: &Setup) -> String {
         Some(format!("{}/login/oauth/authorize", s.mock.url).as_str()),
         "サブパスを保ったインスタンスの認可画面へ送る"
     );
-    let state = url
-        .query_pairs()
+    url.query_pairs()
         .find(|(k, _)| k == "state")
         .map(|(_, v)| v.to_string())
-        .expect("state");
+        .expect("state")
+}
 
-    let callback = s
-        .app
-        .get(&format!("/v1/forgejo/callback?state={state}&code=the-code"))
-        .await;
-    assert!(crate::common::is_redirect(callback.status()));
-    let location = callback
+/// callback を叩き、戻り先の URL を返す。
+async fn callback_location(s: &Setup, query: &str) -> String {
+    let callback = s.app.get(&format!("/v1/forgejo/callback?{query}")).await;
+    assert_eq!(callback.status(), StatusCode::TEMPORARY_REDIRECT);
+    callback
         .headers()
         .get("location")
         .and_then(|v| v.to_str().ok())
         .expect("callback location")
-        .to_string();
-    let (_, token) = location
-        .split_once("#forgejo_select=")
-        .unwrap_or_else(|| panic!("選択トークンはフラグメントで渡す: {location}"));
-    assert!(!location.contains(FORGEJO_USER_TOKEN));
-    token.to_string()
+        .to_string()
+}
+
+/// 戻り先が決まった後の失敗は、JSON ではなく設定画面へ理由付きで戻す。
+#[tokio::test]
+async fn a_callback_without_code_returns_to_the_settings() {
+    let s = setup().await;
+    let state = authorize_state(&s).await;
+    let location = callback_location(&s, &format!("state={state}")).await;
+    assert!(
+        location.ends_with("&forgejo_error=authorization_denied"),
+        "{location}"
+    );
+    // 対照: 新しい state と code なら選択トークンを返す
+    assert!(!select_token(&s).await.is_empty());
 }
 
 async fn list_repositories(s: &Setup, token: &str) -> reqwest::Response {

@@ -92,13 +92,18 @@ fn spawn_worker_with(
 ) -> (watch::Sender<bool>, JoinHandle<()>) {
     let (tx, rx) = watch::channel(false);
     let state = job_state(app);
+    let pool = app.pg_pool.clone();
     let handle = tokio::spawn(supervise(
         format!("{queue}-worker"),
         move |ctx| {
             let builder = WorkerBuilder::new(ctx)
                 .backend(job::worker_backend(&storage, Duration::from_millis(100)))
                 .data(runs.clone());
-            let (policy, state) = (job::retry_policy(), state.clone());
+            // 待たずに取り直させる。間隔の表は本番と別に試験する（`job_retry_limit_integration`）
+            let (retry_delay, state) = (
+                job::RetryDelayLayer::with_delays(pool.clone(), &[Duration::ZERO]),
+                state.clone(),
+            );
             // `.concurrency` は builder の型を変えるので、枝ごとに組む。
             // `None` は招待メールのワーカーと同じ、同時実行数に上限の無い形
             match concurrency {
@@ -106,15 +111,16 @@ fn spawn_worker_with(
                     let worker = job::worker::with_job_layers(
                         builder.concurrency(concurrency),
                         QUEUE_LABEL,
-                        policy,
+                        retry_delay,
                         state,
                     )
                     .build(probe);
                     Box::pin(async move { worker.run().await })
                 }
                 None => {
-                    let worker = job::worker::with_job_layers(builder, QUEUE_LABEL, policy, state)
-                        .build(probe);
+                    let worker =
+                        job::worker::with_job_layers(builder, QUEUE_LABEL, retry_delay, state)
+                            .build(probe);
                     Box::pin(async move { worker.run().await })
                 }
             }

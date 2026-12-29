@@ -95,6 +95,11 @@ export type RenderOptions = {
    * `taskRef` とは別の引数で、メンションのリンク先を指定する。
    */
   readonly mentionTenant?: string;
+  /**
+   * `false` なら外部リンクに favicon を足さない（公開読み取りの画面。favicon の API が認証を要するため）。
+   * vfile の data.kfm.linkFavicons としてプラグインへ渡し、キャッシュキーにも載る。省略時は足す。
+   */
+  readonly linkFavicons?: boolean;
 };
 
 export type RenderDescription = (text: string, options?: RenderOptions) => Promise<string>;
@@ -292,6 +297,7 @@ export function createRenderer(options: CreateRendererOptions): RenderDescriptio
             // 札の link の先も表の側の値なので、テナントの違う描画が同じキーにならぬようにする
             mentionTenant: renderOptions.mentionTenant ?? null,
           });
+    const linkFavicons = renderOptions.linkFavicons !== false;
     const key = buildCacheKey(
       fingerprint,
       profile,
@@ -300,6 +306,7 @@ export function createRenderer(options: CreateRendererOptions): RenderDescriptio
       contentConfigJson,
       normalized,
       mentionsKey,
+      linkFavicons,
     );
     const cached = cache.get(key);
     if (cached !== undefined) return cached;
@@ -310,7 +317,13 @@ export function createRenderer(options: CreateRendererOptions): RenderDescriptio
         await processor.process({
           value: normalized,
           data: {
-            kfm: { taskRef, mentions, currentUserId, mentionTenant: renderOptions.mentionTenant },
+            kfm: {
+              taskRef,
+              mentions,
+              currentUserId,
+              mentionTenant: renderOptions.mentionTenant,
+              linkFavicons,
+            },
           },
         }),
       );

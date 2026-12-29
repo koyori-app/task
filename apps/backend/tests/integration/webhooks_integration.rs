@@ -609,7 +609,7 @@ async fn review_round_enqueues_one_delivery() {
     assert!(fx.deliveries(unsubscribed).await.is_empty());
 }
 
-/// 2xx で配信済みになり、署名ヘッダは HMAC-SHA256(secret, 本文) と一致する。
+/// 2xx で配信済みになり、旧い署名は本文に、V2 の署名は配信 ID・送信時刻・本文にかかる。
 #[tokio::test]
 async fn delivers_json_with_signature() {
     let fx = setup().await;
@@ -648,6 +648,17 @@ async fn delivers_json_with_signature() {
         service::webhooks::sign(SECRET, &request.body)
     );
     assert!(header("x-task-signature").starts_with("sha256="));
+    let timestamp: i64 = header("x-task-timestamp").parse().expect("UNIX 秒");
+    assert!((chrono::Utc::now().timestamp() - timestamp).abs() <= 60);
+    assert_eq!(
+        header("x-task-signature-v2"),
+        service::webhooks::sign_delivery(
+            SECRET,
+            &delivery.id.to_string(),
+            timestamp,
+            &request.body
+        )
+    );
     assert_eq!(header("x-task-event"), "task.created");
     assert_eq!(header("x-task-delivery"), delivery.id.to_string());
     let body: serde_json::Value = serde_json::from_slice(&request.body).expect("json body");
@@ -924,7 +935,13 @@ async fn discord_format_sends_content_and_embeds_without_signature() {
     assert_eq!(fx.deliveries(id).await[0].status_code, Some(204));
     let requests = server.received_requests().await.expect("recorded");
     assert_eq!(requests.len(), 1);
-    assert!(requests[0].headers.get("x-task-signature").is_none());
+    for name in [
+        "x-task-signature",
+        "x-task-signature-v2",
+        "x-task-timestamp",
+    ] {
+        assert!(requests[0].headers.get(name).is_none(), "{name}");
+    }
     let body: serde_json::Value = serde_json::from_slice(&requests[0].body).expect("json body");
     assert!(
         body["content"]
@@ -2326,6 +2343,34 @@ async fn ready_for_recheck_needs_a_fix_waiting_for_confirmation() {
     fx.set_finding(&developer, later[0], "fixed").await;
     expected.push(3);
     assert_eq!(fx.fixed_counts(ready).await, expected);
+}
+
+/// 助けを求めている指摘は直っていないので、残っている間は送らず、直った時点で送る
+#[tokio::test]
+async fn ready_for_recheck_counts_help_wanted_as_not_yet_addressed() {
+    let fx = setup().await;
+    let reviewer = fx.review_token(fx.owner.id).await;
+    let developer = fx.review_token(fx.member.id).await;
+    let ready = fx
+        .create_webhook("https://203.0.113.10/hook", &[READY], "json")
+        .await;
+
+    let (_, findings) = fx.submit_round(&reviewer, 840, &["high", "low"]).await;
+    fx.set_finding(&developer, findings[0], "help_wanted").await;
+    fx.set_finding(&developer, findings[1], "fixed").await;
+    assert_eq!(fx.fixed_counts(ready).await, Vec::<i64>::new());
+    fx.set_finding(&developer, findings[0], "fixed").await;
+    assert_eq!(fx.fixed_counts(ready).await, vec![2]);
+
+    // 着手を経た help_wanted と、その取り消しも未対応のまま
+    let (_, findings) = fx.submit_round(&reviewer, 841, &["medium", "nit"]).await;
+    fx.set_finding(&developer, findings[0], "fixed").await;
+    for state in ["fixing", "help_wanted", "open", "help_wanted"] {
+        fx.set_finding(&developer, findings[1], state).await;
+        assert_eq!(fx.fixed_counts(ready).await, vec![2], "{state}");
+    }
+    fx.set_finding(&developer, findings[1], "fixed").await;
+    assert_eq!(fx.fixed_counts(ready).await, vec![2, 2]);
 }
 
 /// 指摘の追加と遷移を PR 単位で直列にするロックを外から持つ

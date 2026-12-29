@@ -7,6 +7,10 @@ use utoipa::ToSchema;
 
 use crate::drive_files::DriveFileResponse;
 
+/// flush の Markdown が 1 MiB を超えて本文に書けないときの 413 の message。
+/// クォータの超過（`content-too-large`）と分ける
+pub const DOCUMENT_TOO_LARGE: &str = "document-too-large";
+
 /// 共同編集の状態。`state` は「状態 + まだ畳んでいない更新」を 1 つに合わせた Yjs の更新
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct CollabStateResponse {
@@ -45,6 +49,14 @@ pub struct CollabUpdateRequest {
     pub schema: i32,
     /// Yjs の更新（base64）
     pub update: String,
+    /// この更新の要求 ID。同じ ID の再送には、預からずに最初に振った `seq` を返す
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, format = "uuid")]
+    pub request_id: Option<Uuid>,
+    /// 送り手のセッションの ID。サーバーはこの単位で新しい 16 個の要求の記録を残す
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, format = "uuid")]
+    pub client_id: Option<Uuid>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]

@@ -35,11 +35,10 @@ use job::{
     github_webhook::{self, QUEUE_NAME as GITHUB_WEBHOOK_QUEUE},
     notification_email, notification_retention,
     password_reset_email::{self, QUEUE_NAME as PW_RESET_QUEUE},
-    review_summary::{
-        self, MAX_RETRIES as REVIEW_SUMMARY_MAX_RETRIES, QUEUE_NAME as REVIEW_SUMMARY_QUEUE,
-    },
+    review_summary::{self, QUEUE_NAME as REVIEW_SUMMARY_QUEUE},
     supervise::supervise,
     tenant_invitation_email::{self, QUEUE_NAME as TENANT_INVITATION_QUEUE},
+    tenant_invitation_retention,
     verification_email::{self, QUEUE_NAME},
     webhook_delivery,
 };
@@ -186,6 +185,7 @@ pub async fn run(
     let email_worker_storage = verification_email::build_storage(&pg_pool, settings);
     let email_worker_state = job_state.clone();
     let email_worker_concurrency = verification_email::worker_concurrency(settings);
+    let retry_pool = pg_pool.clone();
     let email_worker = tokio::spawn(supervise(
         format!("{QUEUE_NAME}-worker"),
         move |ctx| {
@@ -194,7 +194,7 @@ pub async fn run(
                     .backend(verification_email::worker_backend(&email_worker_storage))
                     .concurrency(email_worker_concurrency),
                 QUEUE_NAME,
-                job::retry_policy(),
+                job::RetryDelayLayer::new(retry_pool.clone()),
                 email_worker_state.clone(),
             )
             .build(verification_email::process);
@@ -206,6 +206,7 @@ pub async fn run(
     let pw_reset_worker_storage = password_reset_email::build_storage(&pg_pool, settings);
     let pw_reset_worker_state = job_state.clone();
     let pw_reset_worker_concurrency = password_reset_email::worker_concurrency(settings);
+    let retry_pool = pg_pool.clone();
     let pw_reset_worker = tokio::spawn(supervise(
         format!("{PW_RESET_QUEUE}-worker"),
         move |ctx| {
@@ -216,7 +217,7 @@ pub async fn run(
                     ))
                     .concurrency(pw_reset_worker_concurrency),
                 PW_RESET_QUEUE,
-                job::retry_policy(),
+                job::RetryDelayLayer::new(retry_pool.clone()),
                 pw_reset_worker_state.clone(),
             )
             .build(password_reset_email::process);
@@ -230,6 +231,7 @@ pub async fn run(
     let already_registered_worker_state = job_state.clone();
     let already_registered_worker_concurrency =
         already_registered_email::worker_concurrency(settings);
+    let retry_pool = pg_pool.clone();
     let already_registered_worker = tokio::spawn(supervise(
         format!("{ALREADY_REGISTERED_QUEUE}-worker"),
         move |ctx| {
@@ -240,7 +242,7 @@ pub async fn run(
                     ))
                     .concurrency(already_registered_worker_concurrency),
                 ALREADY_REGISTERED_QUEUE,
-                job::retry_policy(),
+                job::RetryDelayLayer::new(retry_pool.clone()),
                 already_registered_worker_state.clone(),
             )
             .build(already_registered_email::process);
@@ -252,6 +254,7 @@ pub async fn run(
     let tenant_invitation_worker_storage =
         tenant_invitation_email::build_storage(&pg_pool, settings);
     let tenant_invitation_worker_state = job_state.clone();
+    let retry_pool = pg_pool.clone();
     let tenant_invitation_worker = tokio::spawn(supervise(
         format!("{TENANT_INVITATION_QUEUE}-worker"),
         move |ctx| {
@@ -260,7 +263,7 @@ pub async fn run(
                     &tenant_invitation_worker_storage,
                 )),
                 TENANT_INVITATION_QUEUE,
-                job::retry_policy(),
+                job::RetryDelayLayer::new(retry_pool.clone()),
                 tenant_invitation_worker_state.clone(),
             )
             .build(tenant_invitation_email::process);
@@ -272,6 +275,7 @@ pub async fn run(
     let github_worker_storage = github_webhook::build_storage(&pg_pool, settings);
     let github_worker_state = job_state.clone();
     let github_worker_concurrency = github_webhook::worker_concurrency(settings);
+    let retry_pool = pg_pool.clone();
     let github_worker = tokio::spawn(supervise(
         format!("{GITHUB_WEBHOOK_QUEUE}-worker"),
         move |ctx| {
@@ -280,7 +284,7 @@ pub async fn run(
                     .backend(github_webhook::worker_backend(&github_worker_storage))
                     .concurrency(github_worker_concurrency),
                 GITHUB_WEBHOOK_QUEUE,
-                job::retry_policy(),
+                job::RetryDelayLayer::new(retry_pool.clone()),
                 github_worker_state.clone(),
             )
             .build(github_webhook::process);
@@ -292,6 +296,7 @@ pub async fn run(
     let review_summary_worker_storage = review_summary::build_storage(&pg_pool, settings);
     let review_summary_worker_state = job_state.clone();
     let review_summary_worker_concurrency = review_summary::worker_concurrency(settings);
+    let retry_pool = pg_pool.clone();
     let review_summary_worker = tokio::spawn(supervise(
         format!("{REVIEW_SUMMARY_QUEUE}-worker"),
         move |ctx| {
@@ -302,7 +307,7 @@ pub async fn run(
                     ))
                     .concurrency(review_summary_worker_concurrency),
                 REVIEW_SUMMARY_QUEUE,
-                job::retry_policy_within(REVIEW_SUMMARY_MAX_RETRIES),
+                job::RetryDelayLayer::new(retry_pool.clone()),
                 review_summary_worker_state.clone(),
             )
             .build(review_summary::process);
@@ -315,6 +320,7 @@ pub async fn run(
     let issue_sync_worker_storage = github_issue_sync::build_storage(&pg_pool, settings);
     let issue_sync_worker_state = job_state;
     let issue_sync_worker_concurrency = github_issue_sync::worker_concurrency(settings);
+    let retry_pool = pg_pool.clone();
     let issue_sync_worker = tokio::spawn(supervise(
         format!("{GITHUB_ISSUE_SYNC_QUEUE}-worker"),
         move |ctx| {
@@ -325,7 +331,7 @@ pub async fn run(
                     ))
                     .concurrency(issue_sync_worker_concurrency),
                 GITHUB_ISSUE_SYNC_QUEUE,
-                job::retry_policy(),
+                job::RetryDelayLayer::new(retry_pool.clone()),
                 issue_sync_worker_state.clone(),
             )
             .build(github_issue_sync::process);
@@ -396,6 +402,13 @@ pub async fn run(
     // 保持期間（30 日）を過ぎた Forge Webhook 受信記録の掃除（job::forge_webhook_retention）。
     // 1 日 1 回、起動直後にも走る
     tokio::spawn(forge_webhook_retention::run_sweeper(
+        job_state_for_sweeper.clone(),
+        shutdown_rx.clone(),
+    ));
+
+    // 期限切れから 30 日を過ぎた招待とメンバー宛ての招待の掃除（job::tenant_invitation_retention）。
+    // 1 日 1 回、起動直後にも走る
+    tokio::spawn(tenant_invitation_retention::run_sweeper(
         job_state_for_sweeper.clone(),
         shutdown_rx.clone(),
     ));

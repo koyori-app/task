@@ -3,7 +3,7 @@
 //! ジョブの panic を受け止める層が無いと、panic はワーカーの世代ごと落とし、同じ世代のほかのジョブも
 //! 途中で切る。落ちた世代が掴んでいた行は孤児回収が `Pending` へ戻すが、`apalis.get_jobs` は
 //! `Pending` の行の試行回数を見ないので、何度でも走り直す。[`CatchJobPanicLayer`] は panic を
-//! その試行の `Err` に変え、再試行の上限（[`crate::retry_policy`]）と失敗の報告
+//! その試行の `Err` に変え、間隔を空けた再試行（[`crate::RetryDelayLayer`]）と、試行の上限と失敗の報告
 //! （[`crate::failure_report`]）をそのまま効かせる。
 //!
 //! 層は [`with_job_layers`] でだけ組む。ワーカーごとに手で組むと、付け忘れに気づけない。
@@ -14,7 +14,6 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use apalis::layers::WorkerBuilderExt;
-use apalis::layers::retry::{RetryLayer, RetryPolicy};
 use apalis::layers::tracing::TraceLayer;
 use apalis::prelude::{BoxDynError, Data, Status, Task, WorkerBuilder};
 use futures::FutureExt;
@@ -22,7 +21,7 @@ use tower::layer::util::Stack;
 use tower::{Layer, Service};
 
 use crate::failure_report::JobFailureReportLayer;
-use crate::{AttemptLimit, JobState};
+use crate::{JobState, RetryDelayLayer};
 
 /// `last_result` とログに残す固定の文。panic の文言は宛先などが混ざりうるので載せない
 pub const PANIC_MESSAGE: &str = "job panicked";
@@ -41,7 +40,7 @@ impl std::fmt::Display for JobPanicked {
 
 impl std::error::Error for JobPanicked {}
 
-/// 取り出した時点で試行の上限に達していて、実行しなかった行の結果
+/// 取り出した時点で試行の上限に達していて、実行しなかった行の結果（[`crate::failure_report`] が返す）
 #[derive(Debug)]
 pub struct JobAttemptsExhausted;
 
@@ -53,7 +52,7 @@ impl std::fmt::Display for JobAttemptsExhausted {
 
 impl std::error::Error for JobAttemptsExhausted {}
 
-/// ジョブの panic を `Err`（[`JobPanicked`]）に変え、上限に達した行を実行の前に打ち切る層
+/// ジョブの panic を `Err`（[`JobPanicked`]）に変える層
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CatchJobPanicLayer;
 
@@ -87,18 +86,6 @@ where
 
     fn call(&mut self, task: Task<Args>) -> Self::Future {
         let status = task.raw_status().clone();
-        // プロセスの強制終了などで取り直された行は、孤児回収が回数を増やして Pending に戻す。
-        // get_jobs は Pending の回数を見ないので、上限に達した行はここで呼ばずに終える
-        let max_attempts = task
-            .ctx()
-            .max_attempts()
-            .unwrap_or(crate::DEFAULT_MAX_ATTEMPTS);
-        if max_attempts <= task.attempt() {
-            return Box::pin(async move {
-                status.store(Status::Failed);
-                Err(JobAttemptsExhausted.into())
-            });
-        }
         let future = std::panic::catch_unwind(AssertUnwindSafe(|| self.inner.call(task)));
         Box::pin(async move {
             let outcome = match future {
@@ -123,28 +110,27 @@ pub type JobLayers<M> = Stack<
     CatchJobPanicLayer,
     Stack<
         Data<JobState>,
-        Stack<
-            TraceLayer,
-            Stack<JobFailureReportLayer, Stack<RetryLayer<AttemptLimit<RetryPolicy>>, M>>,
-        >,
+        Stack<TraceLayer, Stack<JobFailureReportLayer, Stack<RetryDelayLayer, M>>>,
     >,
 >;
 
 /// 7 本のワーカーに共通の層を足す。backend と同時実行数を決めた builder を受け取る。
 ///
-/// 外側から、再試行 → 失敗の報告 → tracing → 状態 → panic の受け止め の順。panic を受け止める層を
-/// いちばん内側に置くので、外側の 3 つはどれも panic を `Err` として見る
+/// 外側から、間隔を空けた再試行 → 試行の上限と失敗の報告 → tracing → 状態 → panic の受け止め の順。
+/// panic を受け止める層をいちばん内側に置くので、外側の層はどれも panic を `Err` として見る。
+/// panic で失敗にした試行も、ほかの失敗と同じく間隔を空けて取り直され、最後の試行だけが報告される。
+/// 上限に達した行を実行の前に打ち切るのは失敗の報告の層で、tracing と状態の層も通らない
 pub fn with_job_layers<Args, B, M>(
     builder: WorkerBuilder<Args, B, M>,
     queue: &'static str,
-    policy: AttemptLimit<RetryPolicy>,
+    retry_delay: RetryDelayLayer,
     state: JobState,
 ) -> WorkerBuilder<Args, B, JobLayers<M>>
 where
     B: apalis::prelude::Backend,
 {
     builder
-        .retry(policy)
+        .layer(retry_delay)
         .layer(JobFailureReportLayer::new(queue))
         .enable_tracing()
         .data(state)

@@ -42,13 +42,13 @@ sequenceDiagram
     F->>U: メール確認の案内を表示
     par バックグラウンド送信（Apalis）
         A->>Q: ジョブ取得（NOTIFY + ポーリング）
-        A->>R: トークンと issued_at を生成して保存（世代比較・Lua で原子的）
+        A->>R: トークンを生成して保存（世代はジョブを積んだ時刻・Lua で原子的に比較）
         A->>S: 認証メール送信
         S->>M: 配信
         A->>Q: ジョブ完了（成功）
     and 送信失敗時
-        A->>Q: リトライ（最大 8 回・Apalis RetryPolicy）
-        Note over A,Q: 失敗が続くとジョブは failed 相当で打ち切り<br/>古い issued_at のリトライは Redis 更新・送信をスキップ
+        A->>Q: 間隔を空けて再試行（試行は最大 5 回・job::RetryDelayLayer）
+        Note over A,Q: 失敗が続くとジョブは failed 相当で打ち切り<br/>新しい世代が保存された後の古いジョブの試行は Redis 更新・送信をスキップ
     end
     end
 
@@ -89,7 +89,7 @@ sequenceDiagram
             B->>F: 200 OK
             F->>U: 「送信しました」等
             A->>Q: ジョブ取得
-            A->>R: 新トークン保存（より新しい issued_at のみ・旧トークン無効化）
+            A->>R: 新トークン保存（より新しい世代のみ・旧トークン無効化）
             A->>S: メール再送
             S->>M: 配信
             A->>Q: ジョブ完了
@@ -125,7 +125,7 @@ sequenceDiagram
 | キュー | `verification_email_outbox` テーブル + ポーリング | Apalis `PostgresStorage`（`verification_email` キュー） |
 | 登録後 | 同一 TX で outbox 行 + `wake_worker` | TX は利用者の INSERT のみで、コミット後に `enqueue`（失敗時は 503・再送で回復） |
 | ワーカー | 自前 supervisor・SKIP LOCKED | Apalis ワーカー（NOTIFY・リトライ・グレースフルシャットダウン） |
-| 失敗処理 | `attempts` / `failed` 列を手動更新 | Apalis `RetryPolicy`（最大 8 回） |
+| 失敗処理 | `attempts` / `failed` 列を手動更新 | `job::RetryDelayLayer`（試行は最大 5 回。間隔は[保証](#保証)） |
 | 運用 UI | なし | Apalis Board（`/`） |
 | ワーカーの生存回復 | 自前 supervisor | `job::supervise` が終了した世代を別 ID で作り直す（[ワーカーの監督と復帰](#ワーカーの監督と復帰)） |
 
@@ -150,7 +150,7 @@ shutdown の前に世代が終わったら、Ok・Err・panic を問わず待っ
 
 ### ジョブの panic
 
-ジョブの panic は世代を落とさない。7 本のワーカーは `job::worker::with_job_layers` で同じ層を組み、いちばん内側の層（`CatchJobPanicLayer`）が panic をその試行の失敗に変える。失敗は通常の `Err` と同じ道を通るので、再試行は `max_attempts`（5 回）で止まり、行は Failed で残る。最終的な失敗は Sentry へ 1 件だけ届く。同じワーカーで動いていたほかのジョブは最後まで走る。
+ジョブの panic は世代を落とさない。7 本のワーカーは `job::worker::with_job_layers` で同じ層を組み、いちばん内側の層（`CatchJobPanicLayer`）が panic をその試行の失敗に変える。失敗は通常の `Err` と同じ道を通るので、`job::RetryDelayLayer` が間隔を空けて取り直させ、試行は `max_attempts`（5 回）で止まり、行は Failed で残る。最終的な失敗は Sentry へ 1 件だけ届く。同じワーカーで動いていたほかのジョブは最後まで走る。
 
 `last_result` には、panic の文言ではなく固定の文（`job panicked`）を残す。panic の文言には宛先などが混ざりうる。
 
@@ -158,7 +158,7 @@ shutdown の前に世代が終わったら、Ok・Err・panic を問わず待っ
 
 apalis の状態を書く層はこの層より内側にあり、panic では通らない。そのため、この層が状態を Failed に書く。書かなければ行は Running のまま残り、掃除の対象にならず、再起動のたびに走り直す。
 
-プロセスの強制終了で世代が落ちた場合は、孤児回収が `attempts` を 1 増やして Pending に戻す。`apalis.get_jobs` は Pending の行の回数を見ないので、取り出した時点で `attempts` が `max_attempts` に達している行は、同じ層がハンドラーを呼ばずに Failed で終える（`last_result` は `job attempts exhausted`）。
+プロセスの強制終了で世代が落ちた場合は、孤児回収が `attempts` を 1 増やして Pending に戻す。`apalis.get_jobs` は Pending の行の回数を見ないので、取り出した時点で `attempts` が `max_attempts` に達している行は、失敗の報告の層（`job::failure_report`）がハンドラーを呼ばずに Failed で終える（`last_result` は `job attempts exhausted`）。
 
 ワーカーは 7 本とも行を 1 行ずつ取り、取った行はすぐ実行に入る（`job::storage_config` の `batch_size`）。実行の枠が埋まっている間は取らないので、待っている行は Pending のままで `attempts` も変わらない。孤児回収は、掴まれたまま待っていた行の `attempts` も増やす。まとめて取ると、1 度も走っていない行が上限で打ち切られる。
 
@@ -176,7 +176,13 @@ apalis は `batch_size` の 4 倍を、ロックと完了を運ぶチャネル�
 
 ### 保証
 
-再試行はされるが exactly-once ではない。ACK の前に世代が終わったジョブは孤児回収の後に再実行されるので、メールが重複して届くことがある。メール以外のジョブ（GitHub 連携・レビュー要約など）も同じである。
+再試行はされるが exactly-once ではない。ACK の前に世代が終わったジョブは孤児回収の後に再実行されるので、メールが重複して届くことがある。メール以外のジョブ（GitHub 連携・レビュー要約など）も同じである。中断した試行も回数に数え、5 回を使い切っていれば、回収の後に処理を始めず失敗にして Sentry に報告する。ワーカーが受け取っただけで始めていなかったジョブも、回収で 1 回と数える。
+
+失敗した試行の後は、行の `run_at` を先へずらし、5 秒・30 秒・2 分・10 分（それぞれ 0〜20% の揺らぎを足す）空けて取り直す。待つ間はワーカーの枠を占めず、待ちは再起動をまたいで残る。
+
+メールのトークンの世代は、ジョブを積んだ時刻（タスク ID の ULID の時刻）で、試行をまたいで変わらない。再送のジョブなどで新しい世代が保存された後は、古いジョブの試行は保存も送信もせずに成功で終える。同じ時刻に積まれた別のジョブも、先に保存された方を置き換えない。同じジョブの再試行は、自分が保存したトークンを置き換える。
+
+トークンは送信の前に保存するので、送信に失敗すると前のリンクは無効のままになる。SMTP が失敗を返したのに配信されていたときは、次の試行がそのリンクを無効にする。再送のジョブが送信に失敗し続けたときは、先に届いていたリンクも無効のまま残り、利用者はもう一度再送する。
 
 ### プール
 

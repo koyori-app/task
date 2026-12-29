@@ -124,6 +124,7 @@ mod task_by_display_ids_integration;
 mod task_comment_mentions_integration;
 mod task_comments_integration;
 mod task_completion_integration;
+mod task_created_via_integration;
 mod task_description_limit_integration;
 mod task_description_mentions_integration;
 mod task_description_revisions_integration;
@@ -191,3 +192,5 @@ mod forge_review_status_integration;
 mod auth_state_transitions_integration;
 
 mod client_ip_integration;
+
+mod user_guard_integration;
