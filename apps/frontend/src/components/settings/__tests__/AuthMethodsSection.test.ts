@@ -955,6 +955,7 @@ describe('AuthMethodsSection の本人確認', () => {
       kind: 'link',
       provider: 'google',
       via: 'github',
+      attempt: expect.any(String),
     });
   });
 
