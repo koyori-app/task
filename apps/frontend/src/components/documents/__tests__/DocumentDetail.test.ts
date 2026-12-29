@@ -21,6 +21,7 @@ const collab = vi.hoisted(() => ({
     onFlushed?: (markdown: string | null) => void;
   },
   unsaved: false,
+  awaiting: false,
   flushNow: vi.fn(),
   dismissReset: vi.fn(),
 }));
@@ -31,6 +32,7 @@ vi.mock('@/composables/useDocumentCollab', () => ({
     return {
       state: collab.state,
       hasUnsaved: () => collab.unsaved,
+      awaitingSave: () => collab.awaiting,
       flushNow: collab.flushNow,
       dismissReset: collab.dismissReset,
     };
@@ -38,6 +40,7 @@ vi.mock('@/composables/useDocumentCollab', () => ({
 }));
 
 import DocumentDetail from '../DocumentDetail.vue';
+import { sessionRedirectHeld } from '@/lib/api-vue-query';
 import type { ProjectUuid, TenantUuid } from '@/lib/api-ids';
 
 // window にリスナー（Cmd+S・離脱確認）を張るので、テストごとに必ず外す
@@ -58,6 +61,7 @@ const meta = {
 
 let patches: unknown[];
 let taskFetches: number;
+let meFetches: number;
 let contentFetches: number;
 let queryClient: QueryClient;
 let content: string;
@@ -73,6 +77,7 @@ beforeEach(() => {
   window.history.replaceState(null, '', '/acme/projects/ENG/docs/file-1');
   patches = [];
   taskFetches = 0;
+  meFetches = 0;
   contentFetches = 0;
   queryClient = new QueryClient();
   content = '旧い本文';
@@ -96,7 +101,10 @@ beforeEach(() => {
     }
     const url = new URL(input.url);
     const path = url.pathname;
-    if (path.endsWith('/auth/me')) return Response.json({ id: 'user-1', username: 'hanako' });
+    if (path.endsWith('/auth/me')) {
+      meFetches += 1;
+      return Response.json({ id: 'user-1', username: 'hanako' });
+    }
     if (path.endsWith('/drive/folders')) return Response.json([{ id: 'root-1' }]);
     if (path.endsWith('/drive/files/file-1/tasks')) {
       taskFetches += 1;
@@ -409,6 +417,7 @@ describe('DocumentDetail 共同編集', () => {
 
   it.each([
     ['offline', '接続が切れています。つながり次第保存します'],
+    ['signed-out', 'セッションが切れています。サインインし直すと保存します'],
     ['forbidden', 'このドキュメントを編集できなくなりました'],
     ['outdated', '画面が古くなりました。再読み込みしてください'],
   ] as const)('%s ではエディタを残して編集を止め、知らせる', async (status, message) => {
@@ -418,7 +427,62 @@ describe('DocumentDetail 共同編集', () => {
     setCollab({ status });
     await flushPromises();
     expect(wrapper.text()).toContain(message);
+    // セッション切れを「削除された」と出さない
+    if (status === 'signed-out') {
+      expect(wrapper.text()).not.toContain('このドキュメントは削除されました');
+    }
     expect(editorOf(wrapper).isEditable).toBe(false);
+  });
+
+  it('other-account ではエディタを残して編集を止め、知らせて /me を取り直す', async () => {
+    const wrapper = mountDetail();
+    await flushPromises();
+    await synced();
+    const before = meFetches;
+    setCollab({ status: 'other-account' });
+    await flushPromises();
+    expect(wrapper.text()).toContain(
+      '別のアカウントでサインインしています。この文書を開いたときのアカウントでサインインし直すと、未保存の変更を保存します',
+    );
+    expect(editorOf(wrapper).isEditable).toBe(false);
+    // 401 を挟まずに利用者が替わると /me が古いままなので、取り直す
+    expect(meFetches).toBe(before + 1);
+    // 元のアカウントに戻った後も、取り直した /me（別のアカウント）を元に戻す
+    setCollab({ status: 'synced' });
+    await flushPromises();
+    expect(meFetches).toBe(before + 2);
+  });
+
+  it('世代が替わったら、エディタを新しい文書で作り直す', async () => {
+    const wrapper = mountDetail();
+    await flushPromises();
+    await synced();
+    const before = editorOf(wrapper);
+    const doc = new Y.Doc();
+    Y.applyUpdate(doc, toInitialState('作り直した本文\n'));
+    setCollab({ generation: 2, doc, awareness: new Awareness(doc) });
+    await flushPromises();
+    expect(editorOf(wrapper)).not.toBe(before);
+    expect(editorOf(wrapper).getText()).toContain('作り直した本文');
+  });
+
+  it('保存できる未保存がある間だけ、セッション切れの /signin への移動を止める', async () => {
+    const wrapper = mountDetail();
+    await flushPromises();
+    await synced();
+    expect(sessionRedirectHeld()).toBe(false);
+    collab.awaiting = true;
+    expect(sessionRedirectHeld()).toBe(true);
+    // 止まった後（保存できる見込みが無い）は、未保存が残っていても止めない
+    collab.unsaved = true;
+    collab.awaiting = false;
+    expect(sessionRedirectHeld()).toBe(false);
+
+    collab.awaiting = true;
+    wrapper.unmount();
+    expect(sessionRedirectHeld()).toBe(false);
+    collab.unsaved = false;
+    collab.awaiting = false;
   });
 
   it('一度つながった後の connecting では、エディタを残して編集を止め、切れたとは出さない', async () => {
@@ -511,6 +575,27 @@ describe('DocumentDetail 共同編集', () => {
     setCollab({ status: 'too-large' });
     await flushPromises();
     expect(wrapper.get('time').attributes('datetime')).toBe(serverMeta.updated_at);
+  });
+
+  // セッション切れの間にタブへ戻ると、本文とルートフォルダの取り直しが 401 になる
+  it('編集中の本文とルートフォルダの取り直しに失敗しても、エディタを残す', async () => {
+    queryClient.setDefaultOptions({ queries: { retry: false } });
+    const wrapper = mountDetail();
+    await flushPromises();
+    await synced();
+    const original = globalThis.fetch;
+    vi.stubGlobal('fetch', async (input: Request | string, init?: RequestInit) => {
+      const path = typeof input === 'string' ? '' : new URL(input.url).pathname;
+      if (path.endsWith('/content') || path.endsWith('/drive/folders')) {
+        return Response.json({ message: 'x' }, { status: 401 });
+      }
+      return original(input, init);
+    });
+    await queryClient.refetchQueries();
+    await flushPromises();
+    expect(wrapper.find('[data-document-editor]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="load-error"]').exists()).toBe(false);
+    expect(wrapper.text()).not.toContain('ドキュメントが見つかりません');
   });
 
   it('編集中のメタデータの取り直しに失敗したら知らせ、その場の再試行で更新日時を直す', async () => {
@@ -699,6 +784,13 @@ describe('DocumentDetail 共同編集', () => {
       .querySelector('a')!
       .dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
     expect(confirm).toHaveBeenCalledOnce();
+    // 新しいタブで開くリンク（セッション切れの帯のサインイン）は、このタブを離れないので聞かない
+    confirm.mockClear();
+    body.innerHTML = '<a href="/signin" target="_blank" rel="noopener">サインイン画面を開く</a>';
+    body
+      .querySelector('a')!
+      .dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    expect(confirm).not.toHaveBeenCalled();
     body.remove();
 
     collab.unsaved = false;
