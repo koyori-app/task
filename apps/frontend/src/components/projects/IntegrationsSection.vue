@@ -51,37 +51,12 @@ const props = defineProps<{
 
 const queryClient = useQueryClient();
 
-const CALLBACK_ERRORS: Record<string, string> = {
-  no_repositories:
-    'インストールにリポジトリが 1 件も含まれていません。GitHub 側でリポジトリを追加してから、もう一度お試しください。',
-  installation_rejected:
-    'このインストールでは連携できませんでした。GitHub の設定から一度アンインストールしてから、もう一度お試しください。',
-  // 消えている相手にアンインストールは促せないので、installation_rejected とは分ける
-  installation_gone:
-    'このインストールは GitHub 側で削除されています。「別の GitHub アカウント・組織を追加」から、もう一度連携してください。',
-  installation_forbidden:
-    'このインストールはあなたのアカウントからは操作できません。ご自身がアクセスできるアカウントまたは Organization に、もう一度インストールしてください。',
-  installation_authorization_required:
-    'GitHub App の設定でユーザー認可が有効になっていないため、連携できませんでした。管理者に設定の確認を依頼してください。',
-  github_unavailable: 'GitHub と通信できませんでした。時間をおいて、もう一度お試しください。',
-  authorization_denied: 'GitHub での確認を完了できませんでした。もう一度お試しください。',
-  no_installations:
-    'あなたの GitHub アカウントから使えるインストールがありません。「別の GitHub アカウント・組織を追加」からインストールしてください。',
-  integration_already_connected:
-    'このプロジェクトはすでに連携しています。別のホストと連携している場合は、先にその連携を解除してください。',
-  installation_missing:
-    'GitHub からインストールの情報が届きませんでした。「別の GitHub アカウント・組織を追加」から、もう一度インストールしてください。',
-  internal_error: '連携の処理中にエラーが発生しました。時間をおいて、もう一度お試しください。',
-};
-
-// callback が付けた値は、読んだらすぐ URL から落とす（下の clearCallbackQuery）。
 // 選択トークンはフラグメントで渡ってくる（クエリだと frontend / CDN のアクセスログと
 // Referer に残るため）。フラグメントはハイドレーションの history 書き換えで消えるので、
 // 読み取りと退避は `@/lib/github-select-token` に寄せてある。
 const selectToken = ref<string | null>(null);
 const repositories = ref<{ owner: string; name: string }[]>([]);
 const repositoryFilter = ref('');
-const callbackError = ref<string | null>(null);
 const selectError = ref<string | null>(null);
 const selectPending = ref(false);
 const isDisconnectOpen = ref(false);
@@ -221,15 +196,6 @@ function isSelectTokenDead(status: number) {
   return status === 400 || status === 403;
 }
 
-/** callback が付けたエラー理由を URL から落とす（リロードでエラーが蘇らない）。
- * 選択トークンのフラグメントは stashSelectTokenFromUrl が落とす。 */
-function clearCallbackQuery() {
-  const url = new URL(window.location.href);
-  if (!url.searchParams.has('github_error')) return;
-  url.searchParams.delete('github_error');
-  window.history.replaceState(window.history.state, '', url);
-}
-
 /**
  * 一覧取得の世代。再読み込みや候補の選び直しで次の取得が始まったら、前の応答は捨てる
  * （古いトークンの期限切れ応答が遅れて届き、新しいトークンと一覧を消さないように）。
@@ -284,14 +250,11 @@ function forgetSelectToken() {
 }
 
 onMounted(() => {
-  const search = new URLSearchParams(window.location.search);
   // 通常は client entry が退避済み。ここでも呼ぶのは、entry を通らずに
   // このセクションだけが立ち上がる経路（テスト・将来のマウント順の変更）の保険。
   stashSelectTokenFromUrl();
   selectToken.value = takeSelectToken(props.projectId);
   authorizeToken.value = takeAuthorizeToken(props.projectId);
-  callbackError.value = CALLBACK_ERRORS[search.get('github_error') ?? ''] ?? null;
-  clearCallbackQuery();
   void loadRepositories();
   void loadAuthorizedInstallations();
 });
@@ -682,14 +645,16 @@ async function confirmDisconnect() {
     <!-- GitHub App を設定していない環境は 503（feature-disabled、旧 404）。GitHub の欄ごと出さない -->
     <template v-else-if="isGithubAppDisabled(integrationQuery.error.value)" />
 
-    <div v-else-if="integrationQuery.isError.value" class="flex items-center gap-3">
-      <p role="alert" class="text-sm text-destructive">連携状態を取得できませんでした</p>
-      <Button
-        type="button"
-        variant="tertiary"
-        label="再試行"
-        @click="() => integrationQuery.refetch()"
-      />
+    <div v-else-if="integrationQuery.isError.value">
+      <div class="flex items-center gap-3">
+        <p role="alert" class="text-sm text-destructive">連携状態を取得できませんでした</p>
+        <Button
+          type="button"
+          variant="tertiary"
+          label="再試行"
+          @click="() => integrationQuery.refetch()"
+        />
+      </div>
     </div>
 
     <div v-else class="flex flex-col gap-3">
@@ -747,7 +712,6 @@ async function confirmDisconnect() {
       <p v-if="!canManage" class="text-sm text-muted-foreground">
         連携の設定を変えられるのは、テナントのオーナーと Admin、プロジェクトの Admin です。
       </p>
-      <p v-if="callbackError" role="alert" class="text-sm text-destructive">{{ callbackError }}</p>
 
       <!-- 同じテナントで利用中のアカウント・組織を選ばせる。無ければ新しくインストールする -->
       <div
@@ -981,15 +945,19 @@ async function confirmDisconnect() {
     />
     <div
       v-else-if="forgejoQuery.isError.value && !isNotFound(forgejoQuery.error.value)"
-      class="mt-3 flex items-center gap-3"
+      class="mt-3"
     >
-      <p role="alert" class="text-sm text-destructive">Forgejo の連携状態を取得できませんでした</p>
-      <Button
-        type="button"
-        variant="tertiary"
-        label="再試行"
-        @click="() => forgejoQuery.refetch()"
-      />
+      <div class="flex items-center gap-3">
+        <p role="alert" class="text-sm text-destructive">
+          Forgejo の連携状態を取得できませんでした
+        </p>
+        <Button
+          type="button"
+          variant="tertiary"
+          label="再試行"
+          @click="() => forgejoQuery.refetch()"
+        />
+      </div>
     </div>
 
     <GitlabIntegrationCard
@@ -1000,17 +968,16 @@ async function confirmDisconnect() {
       :integration="gitlabIntegration"
       :other-host-connected="integration?.connected === true || forgejoConnected"
     />
-    <div
-      v-else-if="gitlabQuery.isError.value && !isNotFound(gitlabQuery.error.value)"
-      class="mt-3 flex items-center gap-3"
-    >
-      <p role="alert" class="text-sm text-destructive">GitLab の連携状態を取得できませんでした</p>
-      <Button
-        type="button"
-        variant="tertiary"
-        label="再試行"
-        @click="() => gitlabQuery.refetch()"
-      />
+    <div v-else-if="gitlabQuery.isError.value && !isNotFound(gitlabQuery.error.value)" class="mt-3">
+      <div class="flex items-center gap-3">
+        <p role="alert" class="text-sm text-destructive">GitLab の連携状態を取得できませんでした</p>
+        <Button
+          type="button"
+          variant="tertiary"
+          label="再試行"
+          @click="() => gitlabQuery.refetch()"
+        />
+      </div>
     </div>
 
     <Dialog

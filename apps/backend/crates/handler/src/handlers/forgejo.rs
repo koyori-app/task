@@ -21,6 +21,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::error::AppError;
 use crate::extractors::AuthUser;
+use crate::handlers::forge::token_from_headers;
 use crate::handlers::github::{
     enqueue_import, integration_already_connected, require_integration_manager,
     settings_redirect_url,
@@ -166,6 +167,35 @@ pub async fn forgejo_callback(
         payload.project_id,
     )
     .await?;
+    let (tenant_id, project_id) = (payload.tenant_id, payload.project_id);
+
+    // 理由を付けていない失敗（Redis・DB の障害など）も、JSON ではなく設定画面へ戻す。
+    // 障害を隠さないよう、ここで error として残す。
+    match finish_callback(&state, forgejo, payload, &query, &redirect_to).await {
+        Ok(response) => Ok(response),
+        Err(e) => {
+            tracing::error!(
+                error = ?e,
+                %tenant_id,
+                %project_id,
+                "forgejo callback: failed after the redirect target was resolved"
+            );
+            Ok(
+                Redirect::temporary(&format!("{redirect_to}&forgejo_error=internal_error"))
+                    .into_response(),
+            )
+        }
+    }
+}
+
+/// 戻り先が決まった後の callback。`Err` は呼び出し側が `internal_error` で設定画面へ戻す。
+async fn finish_callback(
+    state: &AppState,
+    forgejo: &ForgejoSettings,
+    payload: ForgejoOAuthState,
+    query: &ForgejoCallbackQuery,
+    redirect_to: &str,
+) -> Result<Response, AppError> {
     let fail = |reason: &str| -> Result<Response, AppError> {
         Ok(Redirect::temporary(&format!("{redirect_to}&forgejo_error={reason}")).into_response())
     };
@@ -173,7 +203,9 @@ pub async fn forgejo_callback(
     if query.error.is_some() {
         return fail("authorization_denied");
     }
-    let code = query.code.as_deref().ok_or(AppError::BadRequest)?;
+    let Some(code) = query.code.as_deref() else {
+        return fail("authorization_denied");
+    };
     let Some(instance) = forgejo.instance(&payload.instance_url) else {
         // 運用者が許可の一覧から外した
         return fail("forgejo_unavailable");
@@ -186,14 +218,16 @@ pub async fn forgejo_callback(
             client_secret: instance.client_secret.clone(),
         },
         code,
-        &callback_url(&state),
+        &callback_url(state),
         &payload.code_verifier,
     )
     .await
     {
         Ok(token) => token,
         Err(error) => {
-            tracing::warn!(error = %error, instance_url = %instance.url, "forgejo token exchange failed");
+            // 応答の `error_description` と理由句は相手の自由記述なので、分類だけを残す
+            let error = service::http::failure_kind(&error);
+            tracing::warn!(error, instance_url = %instance.url, "forgejo token exchange failed");
             return fail("forgejo_unavailable");
         }
     };
@@ -222,14 +256,6 @@ pub async fn forgejo_callback(
         Redirect::temporary(&format!("{redirect_to}#forgejo_select={select_token}"))
             .into_response(),
     )
-}
-
-fn select_token_from_headers(headers: &HeaderMap) -> Result<&str, AppError> {
-    headers
-        .get(SELECT_TOKEN_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| !value.is_empty())
-        .ok_or(AppError::BadRequest)
 }
 
 /// 選択トークンを経路と本人に照らして確かめ、利用者のトークンを取り出す。
@@ -284,7 +310,7 @@ pub async fn list_forgejo_repositories(
     let forgejo = state.settings.require_forgejo()?;
     require_integration_manager(&state, &auth, tenant_id, project_id).await?;
 
-    let select_token = select_token_from_headers(&headers)?;
+    let select_token = token_from_headers(&headers, SELECT_TOKEN_HEADER)?;
     // 一覧は何度でも開けるようトークンを消費しない（確定は POST /connect）
     let stored = install_state::peek_select_token(&state.redis_client, select_token)
         .await
@@ -376,21 +402,20 @@ pub async fn connect_forgejo_repository(
     }
 
     // 同じトークンでの POST が同時に来ても、取れた 1 本だけが先へ進む
-    let Some((taken, ttl)) =
+    let Some((taken, expires_at)) =
         install_state::take_select_token(&state.redis_client, &body.select_token)
             .await
             .map_err(AppError::Internal)?
     else {
         return Err(AppError::BadRequest);
     };
-    let taken_at = std::time::Instant::now();
-    // 戻すときは、取り上げてからの経過時間を引いた残りにする（有効期限を延ばさない）
+    // 戻すときは、元の失効時刻のままにする（有効期限を延ばさない）
     let restore = || async {
         if let Err(error) = install_state::restore_select_token(
             &state.redis_client,
             &body.select_token,
             &taken,
-            ttl - taken_at.elapsed().as_millis() as i64,
+            expires_at,
         )
         .await
         {
