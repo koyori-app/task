@@ -3273,6 +3273,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "apalis",
+ "apalis-core",
  "apalis-postgres",
  "chrono",
  "common",
@@ -5507,7 +5508,6 @@ dependencies = [
  "sentry-contexts",
  "sentry-core",
  "sentry-debug-images",
- "sentry-panic",
  "sentry-tower",
  "sentry-tracing",
  "tokio",
@@ -5582,16 +5582,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "386f4ce2364e58f2ca811f388a0427fa13784bbe7aee85f302e901ef4b00fab9"
 dependencies = [
  "findshlibs",
- "sentry-core",
-]
-
-[[package]]
-name = "sentry-panic"
-version = "0.49.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ab095af8f107e893941f857d8e204f5d25404247c34af131c7d199e3021679f"
-dependencies = [
- "sentry-backtrace",
  "sentry-core",
 ]
 

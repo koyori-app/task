@@ -35,6 +35,7 @@ pub mod github;
 pub mod gitlab;
 pub mod http;
 pub mod icon_image;
+pub mod join_error;
 pub mod labels;
 pub mod login_session;
 pub mod mentions;

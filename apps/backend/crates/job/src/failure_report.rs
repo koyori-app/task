@@ -3,6 +3,7 @@
 //! `.enable_tracing()` の `task.failed` は試行のたびに ERROR で出るうえ、エラー文に SMTP の
 //! 応答などジョブの宛先が混ざるので Sentry へ送らない（`backend::observability`）。
 //! 代わりにこのレイヤーが、試行を使い切る最後の失敗を 1 件だけ送る。
+//! ジョブの panic も、`worker::CatchJobPanicLayer` が `Err` に変えるのでここへ届く。
 //!
 //! 失敗した行は `job::RetryDelayLayer` が `run_at` をずらし、`max_attempts` に達するまで取り直される。
 //! 試行のたびにこのレイヤーを通るので、試行の番号で最後の 1 回を見分ける。使い切った後は同じタスクが
@@ -120,10 +121,7 @@ where
         Box::pin(async move {
             let result = match future {
                 Some(future) => future.await,
-                None => Err(BoxDynError::from(
-                    "the last attempt was interrupted; no attempts are left",
-                )
-                .into()),
+                None => Err(BoxDynError::from(crate::worker::JobAttemptsExhausted).into()),
             };
             if result.is_err()
                 && is_final_attempt(attempt.current(), max_attempts)

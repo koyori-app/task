@@ -419,17 +419,18 @@ pub async fn run_sweeper(state: JobState, mut shutdown: watch::Receiver<bool>) {
     loop {
         tokio::select! {
             _ = interval.tick() => {
-                match send_pending_once(&state).await {
-                    Ok(0) => {}
-                    Ok(n) => info!(count = n, "webhook deliveries sent"),
-                    Err(e) => warn!(error = %e, "webhook delivery sweep failed"),
+                // 送信と掃除は別々に受け止める（片方の panic でもう片方を止めない）
+                match crate::supervise::catch_tick("webhook_delivery", send_pending_once(&state)).await {
+                    Some(Ok(0)) | None => {}
+                    Some(Ok(n)) => info!(count = n, "webhook deliveries sent"),
+                    Some(Err(e)) => warn!(error = %e, "webhook delivery sweep failed"),
                 }
                 if last_purge.is_none_or(|at| at.elapsed() >= PURGE_INTERVAL) {
                     last_purge = Some(Instant::now());
-                    match purge_old(&state).await {
-                        Ok(0) => {}
-                        Ok(n) => info!(count = n, "old webhook deliveries purged"),
-                        Err(e) => warn!(error = %e, "webhook delivery purge failed"),
+                    match crate::supervise::catch_tick("webhook_delivery_purge", purge_old(&state)).await {
+                        Some(Ok(0)) | None => {}
+                        Some(Ok(n)) => info!(count = n, "old webhook deliveries purged"),
+                        Some(Err(e)) => warn!(error = %e, "webhook delivery purge failed"),
                     }
                 }
             }

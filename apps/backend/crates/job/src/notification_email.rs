@@ -314,10 +314,10 @@ pub async fn run_sweeper(state: JobState, mut shutdown: watch::Receiver<bool>) {
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
-            _ = interval.tick() => match send_pending_once(&state).await {
-                Ok(0) => {}
-                Ok(n) => info!(count = n, "notification emails sent"),
-                Err(e) => warn!(error = %e, "notification email sweep failed"),
+            _ = interval.tick() => match crate::supervise::catch_tick("notification_email", send_pending_once(&state)).await {
+                Some(Ok(0)) | None => {}
+                Some(Ok(n)) => info!(count = n, "notification emails sent"),
+                Some(Err(e)) => warn!(error = %e, "notification email sweep failed"),
             },
             _ = shutdown.changed() => break,
         }

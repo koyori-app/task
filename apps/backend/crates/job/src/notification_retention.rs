@@ -35,10 +35,10 @@ pub async fn run_sweeper(state: JobState, mut shutdown: watch::Receiver<bool>) {
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
-            _ = interval.tick() => match purge_once(&state).await {
-                Ok(0) => {}
-                Ok(n) => info!(count = n, "old notifications purged"),
-                Err(e) => warn!(error = %e, "notification retention purge failed"),
+            _ = interval.tick() => match crate::supervise::catch_tick("notification_retention", purge_once(&state)).await {
+                Some(Ok(0)) | None => {}
+                Some(Ok(n)) => info!(count = n, "old notifications purged"),
+                Some(Err(e)) => warn!(error = %e, "notification retention purge failed"),
             },
             _ = shutdown.changed() => break,
         }

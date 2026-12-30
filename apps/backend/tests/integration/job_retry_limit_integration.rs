@@ -13,7 +13,6 @@ use std::time::{Duration, Instant};
 
 use apalis::prelude::{BoxDynError, Data, TaskBuilder, TaskId, TaskSink, WorkerBuilder};
 use apalis_postgres::{Config, PostgresStorage};
-use job::failure_report::JobFailureReportLayer;
 use job::{
     JobState, PasswordResetEmailJob, RetryDelayLayer, VerificationEmailJob, password_reset_email,
     verification_email,
@@ -111,13 +110,16 @@ fn captured<T>(what: &'static str, body: impl Future<Output = T>) -> (T, Vec<Eve
 macro_rules! spawn_worker {
     ($app:expr, $queue:expr, $storage:expr, $delays:expr, $process:expr $(, $data:expr)*) => {
         tokio::spawn(
-            WorkerBuilder::new(format!("{}-worker", $queue))
-                .backend(job::worker_backend(&$storage, POLL))
-                $(.data($data))*
-                .layer(RetryDelayLayer::with_delays($app.pg_pool.clone(), $delays))
-                .layer(JobFailureReportLayer::new(QUEUE_LABEL))
-                .build($process)
-                .run(),
+            job::worker::with_job_layers(
+                WorkerBuilder::new(format!("{}-worker", $queue))
+                    .backend(job::worker_backend(&$storage, POLL))
+                    $(.data($data))*,
+                QUEUE_LABEL,
+                RetryDelayLayer::with_delays($app.pg_pool.clone(), $delays),
+                job_state(&$app),
+            )
+            .build($process)
+            .run(),
         )
     };
 }
@@ -550,16 +552,27 @@ async fn a_retry_of_the_same_mail_job_replaces_its_own_token() {
     }
 }
 
-/// 本番のワーカーの組み立て（`server.rs`）が、失敗した行の `run_at` をずらす層で組まれていること。
-/// `.retry(..)` はワーカーの中で待たずに試行を使い切る。ワーカーは起動時に組むので
-/// この試験からは動かせず、組み立ての文面で縛る。
+/// 本番のワーカーの組み立て（`server.rs`）が、7 本とも共通の層（`job::worker::with_job_layers`）と、
+/// 失敗した行の `run_at` をずらす層で組まれていること。層を手で組むと、panic を受け止める層や
+/// 失敗の報告を付け忘れる。`.retry(..)` はワーカーの中で待たずに試行を使い切る。
+/// ワーカーは起動時に組むのでこの試験からは動かせず、組み立ての文面で縛る。
 #[test]
-fn production_workers_use_the_retry_delay() {
+fn production_workers_use_the_shared_layers() {
     let server = include_str!("../../src/server.rs");
+    let count = |needle: &str| server.matches(needle).count();
+    assert_eq!(count("job::worker::with_job_layers("), 7, "ワーカーの数");
     assert_eq!(
-        server.matches(".layer(job::RetryDelayLayer::new(").count(),
+        count("WorkerBuilder::new("),
         7,
-        "ワーカーの数"
+        "共通の層を通らないワーカー"
     );
-    assert_eq!(server.matches(".retry(").count(), 0);
+    assert_eq!(count("job::RetryDelayLayer::new("), 7, "間隔を空ける層");
+    for by_hand in [
+        ".retry(",
+        "JobFailureReportLayer",
+        ".enable_tracing()",
+        "RetryPolicy::retries",
+    ] {
+        assert_eq!(count(by_hand), 0, "層を手で組んでいる: {by_hand}");
+    }
 }
