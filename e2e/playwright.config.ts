@@ -1,6 +1,8 @@
 import { defineConfig, devices } from '@playwright/test';
-import { resolveE2eDatabaseUrl } from './env';
-import { STORAGE_STATE } from './global-setup';
+import { E2E_APP_PORT } from './env';
+import { API_URL, STORAGE_STATE } from './global-setup';
+
+const APP_URL = `http://localhost:${E2E_APP_PORT}`;
 
 const isCI = !!process.env.CI;
 
@@ -15,7 +17,7 @@ const targets = [
 export default defineConfig({
   testDir: './tests',
   use: {
-    baseURL: process.env.BASE_URL ?? 'http://localhost:3000',
+    baseURL: APP_URL,
     trace: isCI ? 'retain-on-failure' : 'on-first-retry',
   },
   reporter: isCI ? [['github'], ['html', { open: 'never' }]] : 'list',
@@ -46,12 +48,11 @@ export default defineConfig({
       // CI: BACKEND_BIN + MIGRATION_BIN skip rebuild; migration runs in start-backend.sh
       command: 'bash scripts/start-backend.sh',
       cwd: '.',
-      url: 'http://localhost:3400/v1/auth/me',
-      reuseExistingServer: !isCI,
+      url: `${API_URL}/v1/auth/me`,
+      // Never reuse: a running backend on 3400 may be connected to the dev DB.
+      reuseExistingServer: false,
       timeout: 120_000,
       env: {
-        DATABASE_URL: resolveE2eDatabaseUrl(),
-        REDIS_URL: process.env.E2E_REDIS_URL ?? 'redis://localhost:6379',
         PERSONAL_TOKEN_SECRET: '00000000000000000000000000000000',
         RECOVERY_CODE_SECRET: '00000000000000000000000000000000',
         TOTP_ENCRYPTION_KEY: '01234567890123456789012345678901',
@@ -60,17 +61,22 @@ export default defineConfig({
         SMTP_USERNAME: 'test',
         SMTP_PASSWORD: 'test',
         SMTP_FROM: 'test@example.com',
-        EMAIL_VERIFICATION_APP_URL: 'http://localhost:3000',
+        EMAIL_VERIFICATION_APP_URL: APP_URL,
         ARGON2_TEST_MODE: 'true',
       },
     },
     {
       command: 'pnpm exec vike build && bun ./dist/server/index.mjs',
       cwd: '../apps/frontend',
-      url: 'http://localhost:3000',
-      reuseExistingServer: !isCI,
+      url: APP_URL,
+      // Never reuse, and pin the API targets over apps/frontend/.env: a dev frontend may proxy to a dev backend.
+      reuseExistingServer: false,
       env: {
-        APP_URL: 'http://localhost:3000',
+        APP_URL,
+        // An inherited PORT would start the frontend where Playwright is not waiting.
+        PORT: String(E2E_APP_PORT),
+        API_BASE: API_URL,
+        VITE_API_BASE: '/api',
       },
     },
   ],
