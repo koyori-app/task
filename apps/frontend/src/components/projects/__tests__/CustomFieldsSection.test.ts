@@ -534,6 +534,53 @@ describe('CustomFieldsSection', () => {
     );
   });
 
+  it('追加(select): 201 件は送信せずエラーを表示し、200 件は送信する', async () => {
+    const lines = (count: number) => Array.from({ length: count }, (_, i) => `v${i}`).join('\n');
+    createMutateAsync.mockResolvedValue({});
+    mountSection();
+    await flushPromises();
+    bodyButton('フィールドを追加').click();
+    await flushPromises();
+    await nameInput().setValue('担当');
+    document.body
+      .querySelector<HTMLButtonElement>('dialog[open] button[aria-label^="型"]')!
+      .click();
+    await flushPromises();
+    [...document.body.querySelectorAll<HTMLElement>('dialog[open] [role="option"]')]
+      .find((option) => option.textContent?.trim() === '選択')!
+      .click();
+    await flushPromises();
+
+    const optionsTextarea = document.body.querySelector<HTMLTextAreaElement>('#optionsText');
+    await new DOMWrapper(optionsTextarea!).setValue(lines(201));
+    await submitDialog();
+    expect(createMutateAsync).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain('選択肢は200件までです');
+
+    await new DOMWrapper(optionsTextarea!).setValue(lines(200));
+    await submitDialog();
+    expect(createMutateAsync.mock.calls[0][0].body.options).toHaveLength(200);
+  });
+
+  it('編集(select): 行を足して 201 件にすると送信せずエラーを表示し、1 行外して 200 件なら送信する', async () => {
+    const options = Array.from({ length: 200 }, (_, i) => ({ label: `v${i}`, value: `v${i}` }));
+    listQueryFn.mockResolvedValue({ fields: [{ ...sampleFields[1], options }] });
+    updateMutateAsync.mockResolvedValue({});
+    await openEditDialog('優先度');
+
+    bodyButton('選択肢を追加').click();
+    await flushPromises();
+    await setOptionLabel(200, 'v200');
+    await submitDialog();
+    expect(updateMutateAsync).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain('選択肢は200件までです');
+
+    ariaButton('選択肢「v0」を外す').click();
+    await flushPromises();
+    await submitDialog();
+    expect(updateMutateAsync.mock.calls[0][0].body.options).toHaveLength(200);
+  });
+
   it('削除: 確認ダイアログを経て DELETE を送る', async () => {
     deleteMutateAsync.mockResolvedValue(undefined);
     mountSection();

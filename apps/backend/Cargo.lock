@@ -2303,7 +2303,7 @@ dependencies = [
  "jsonwebtoken",
  "reqwest",
  "serde",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]

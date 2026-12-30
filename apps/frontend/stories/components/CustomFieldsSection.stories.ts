@@ -363,3 +363,27 @@ export const DeleteFlow: Story = {
     await expect(del!.url).toContain(`/custom-fields/${sampleFields[1].id}`);
   },
 };
+
+export const SelectOptionTooLong: Story = {
+  name: '編集（選択肢が 100 文字を超えると PATCH せずエラー）',
+  beforeEach: mockFetch(),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const page = within(canvasElement.ownerDocument.body);
+    const user = userEvent.setup();
+
+    await canvas.findByRole('list', { name: 'カスタムフィールド一覧' });
+    await user.click(canvas.getByRole('button', { name: '優先度 を編集' }));
+    await user.click(await page.findByRole('button', { name: '選択肢を追加' }));
+    await user.click(page.getByLabelText('選択肢 3 の表示名'));
+    await user.paste('あ'.repeat(101));
+    await user.click(page.getByRole('button', { name: '保存する' }));
+
+    await expect(
+      page.findByText(
+        `選択肢は1つ100文字までです（空行と重複を除いて3件目の「${'あ'.repeat(100)}…」）`,
+      ),
+    ).resolves.toBeInTheDocument();
+    await expect(requestByMethod('PATCH')).toBeFalsy();
+  },
+};
