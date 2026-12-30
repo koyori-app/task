@@ -1140,7 +1140,7 @@ describe('DocumentEditor: 親の要素ごと消えた字', () => {
 });
 
 describe('DocumentEditor: 移した字の取り消し', () => {
-  it.each(['入力から 500 ms を越えて分割が届く', 'IME の確定の後に移す'] as const)(
+  it.each(['打った字の捕捉を区切った後に分割が届く', 'IME の確定の後に移す'] as const)(
     '%s 場合も、1 回の取り消しで消え、やり直すと写した先の段落へ戻る',
     async (when) => {
       const ime = when === 'IME の確定の後に移す';
@@ -1152,7 +1152,7 @@ describe('DocumentEditor: 移した字の取り消し', () => {
       p.lower().commands.insertContentAt(6, 'y');
       if (ime) p.lower().view.dom.dispatchEvent(new CompositionEvent('compositionstart'));
       enterAt(p.upper(), 3);
-      // 打った字と、分割を受けて写しへ移す変更を別の取り消しの単位にする（lib0 は Date.now を読み込み時に握るので、偽の時計では分けられない）
+      // 打った字の捕捉を区切っても、移した字は joinUndo で打った字の単位へ足されることを確かめる（lib0 は Date.now を読み込み時に握るので、偽の時計では 500 ms を越えさせられない）
       yUndoPluginKey.getState(p.lower().state)!.undoManager.stopCapturing();
       await settle();
       if (ime) {
