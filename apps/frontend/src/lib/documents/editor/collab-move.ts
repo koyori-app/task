@@ -1000,8 +1000,9 @@ function joinUndoDeletions(undoManager: Y.UndoManager, restores: Restore[]) {
   type Unit = Y.UndoManager['undoStack'][number];
   const found = new Map<Unit, { from: Y.ID[]; to: Y.ID[] }>();
   for (const { from, to } of restores) {
+    // 字を打った単位は、joinUndo が移した元の字を deletions に足しているので除く
     const unit = undoManager.undoStack.findLast((item) =>
-      from.some((id) => Y.isDeleted(item.deletions, id)),
+      from.some((id) => Y.isDeleted(item.deletions, id) && !Y.isDeleted(item.insertions, id)),
     );
     if (!unit) continue;
     const ids = found.get(unit) ?? { from: [], to: [] };

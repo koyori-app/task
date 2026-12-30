@@ -421,6 +421,36 @@ describe.each([false, true])(
       expect(both(p)).toEqual([cut, cut]);
     });
 
+    it('写しへ移した字を消した取り消しの後に分割が届いても、打った分の取り消しで字は増えない', async () => {
+      const p = await pair('abcd\n', 'none');
+      // 取り消しの単位をまとめる時間（500 ms）を越えさせ、打つ・消すを別の単位にする
+      let now = new Date().getTime();
+      const wait = () => vi.setSystemTime((now += 5_000));
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        p.lower().commands.insertContentAt(5, 'x');
+        wait();
+        enterAt(p.upper(), 3);
+        await settle(p);
+        expect(both(p)).toEqual([
+          ['ab', 'cdx'],
+          ['ab', 'cdx'],
+        ]);
+        p.lower().commands.setTextSelection(8);
+        backspace(p.lower());
+        wait();
+        p.lower().commands.undo();
+        enterAt(p.upper(), 6);
+        await settle(p);
+        p.lower().commands.undo();
+        await settle(p);
+        const after = ['ab', 'c', 'dx'];
+        expect(both(p)).toEqual([after, after]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it('範囲を消した後に分割が届いても、取り消しの単位の削除を組み直すのは単位ごとに 1 回', async () => {
       const p = await pair(`${'あ'.repeat(2_000)}\n`, 'none');
       p.lower().commands.deleteRange({ from: 1_001, to: 2_001 });
