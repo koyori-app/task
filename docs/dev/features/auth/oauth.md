@@ -21,8 +21,8 @@ sidebar:
 |---|---|---|---|---|
 | GitHub | `github` | `github` | OAuth 2.0 | GitHub Apps とは別。`read:user` / `user:email` |
 | GitLab.com | `gitlab` | `gitlab` | OAuth 2.0 | `read_user` |
-| GitLab self-hosted | `gitlab_selfhosted` | `gitlab_selfhosted` | OAuth 2.0 | `read_user`。利用者がインスタンス URL を入力する |
-| Forgejo | `forgejo` | `forgejo` | OAuth 2.0 | スコープは無い。利用者がインスタンス URL を入力する |
+| GitLab self-hosted | `gitlab_selfhosted` | `gitlab_selfhosted` | OAuth 2.0 | `read_user`。運用者が許した instance から選ぶ |
+| Forgejo | `forgejo` | `forgejo` | OAuth 2.0 | スコープは無い。運用者が許した instance から選ぶ |
 | Google | `google` | `google` | OIDC | `openid email profile` |
 | 汎用 OIDC | `oidc:{issuer}` | `oidc` | OIDC Discovery | `openid email profile`。Okta・Entra ID・Keycloak などを想定する。設定できる issuer は 1 つだけである |
 | GitHub（PR 承認用） | `github_app` | `github_app` | GitHub App のユーザー認可 | サインインには使わない連携専用 |
@@ -39,9 +39,11 @@ sidebar:
 | `OAUTH_GITLAB_SELFHOSTED_INSTANCE_URLS` | 受け付ける instance のカンマ区切り。例は `https://gitlab.example.com,https://gitlab.example.org`。空・未設定なら `gitlab_selfhosted` は無効になる |
 | `OAUTH_GITLAB_SELFHOSTED_CLIENT_ID` / `OAUTH_GITLAB_SELFHOSTED_CLIENT_SECRET` | 一覧の全ての instance に使う既定の資格情報 |
 | `OAUTH_GITLAB_SELFHOSTED_INSTANCE_CREDENTIALS` | instance ごとの資格情報（任意）。鍵は一覧と同じ URL で、例は `{"https://gitlab.example.org":{"client_id":"...","client_secret":"..."}}` |
+| `OAUTH_GITLAB_SELFHOSTED_INSTANCE_NAMES` | instance ごとの表示名（任意）。鍵は一覧と同じ URL で、例は `{"https://gitlab.example.com":"社内 GitLab"}` |
 | `OAUTH_FORGEJO_INSTANCE_URLS` | 受け付ける Forgejo の instance のカンマ区切り。サブパスに置いた instance（`https://example.org/git`）も書ける。空・未設定なら `forgejo` は無効になる |
 | `OAUTH_FORGEJO_CLIENT_ID` / `OAUTH_FORGEJO_CLIENT_SECRET` | 一覧の全ての Forgejo の instance に使う既定の資格情報 |
 | `OAUTH_FORGEJO_INSTANCE_CREDENTIALS` | Forgejo の instance ごとの資格情報（任意）。形は `OAUTH_GITLAB_SELFHOSTED_INSTANCE_CREDENTIALS` と同じである |
+| `OAUTH_FORGEJO_INSTANCE_NAMES` | Forgejo の instance ごとの表示名（任意）。形は `OAUTH_GITLAB_SELFHOSTED_INSTANCE_NAMES` と同じである |
 | `GITLAB_INSTANCE_URLS` | GitLab 連携（project との連携。ログインとは別の設定）を許す instance のカンマ区切り。https だけで、http の URL は起動時に断る。gitlab.com も一覧に書く。空・未設定なら GitLab 連携は無効 |
 | `GITLAB_CLIENT_ID` / `GITLAB_CLIENT_SECRET` | GitLab 連携で使う OAuth app の既定の資格情報（一覧の全ての instance に使う） |
 | `GITLAB_BOT_TOKEN` | GitLab 連携の同期・要約に使う bot のアクセストークンの既定 |
@@ -92,6 +94,10 @@ self-hosted は GitLab.com と違い、OAuth エンドポイントがインス�
 
 client の資格情報は既定で `OAUTH_GITLAB_SELFHOSTED_CLIENT_ID` / `OAUTH_GITLAB_SELFHOSTED_CLIENT_SECRET` を一覧の全ての instance に使い、`OAUTH_GITLAB_SELFHOSTED_INSTANCE_CREDENTIALS` で instance ごとに上書きできる。資格情報の無い instance や、一覧に無い instance の資格情報は設定の誤りとして起動を止める。
 
+画面に出す名前は `OAUTH_GITLAB_SELFHOSTED_INSTANCE_NAMES` で instance ごとに決める。設定の無い instance は、URL から scheme を除いたもの（`gitlab.example.org`）が名前になる。空の名前、同じ instance を指す 2 つ目の名前（鍵の綴りが違っても、形を揃えて同じ URL になるもの）、一覧に無い instance の名前は、設定の誤りとして起動を止める。
+
+`GET /v1/auth/oauth/providers` は、許可の一覧の instance ごとに 1 件を `instance_url` と `display_name` つきで返す。画面はその名前のボタンを出し、開始するときに `instance_url` をそのまま渡す。利用者に URL は入力させない。
+
 ```mermaid
 sequenceDiagram
     actor U as 利用者
@@ -125,6 +131,7 @@ self-hosted の利用には、対象インスタンスに管理者がシステ�
 `forgejo` は [GitLab self-hosted](#gitlab-self-hosted) と同じ規則で instance を扱う。受け付ける instance は運用者が `OAUTH_FORGEJO_INSTANCE_URLS` で決め、URL は比べる前に同じ形へ揃え、一覧に無い instance には何も送らない。違いは次のとおりである。
 
 - instance をサブパスに置ける。一覧の URL と `instance_url` はパスまで含めて完全一致で比べる
+- 表示名は `OAUTH_FORGEJO_INSTANCE_NAMES` で決める
 - 同じ一覧をプロジェクトのリポジトリ連携にも使う（[GitHub App 基盤の Forgejo の連携](/dev/features/tasks/github-app#forgejo-の連携)）
 - Forgejo の OAuth2 アプリには、スコープの無いトークンしか発行させられない。`/api/v1/user` だけを読む
 - アクセストークンとリフレッシュトークンを、サインイン・連携の追加・再認証のたびに暗号化して保存し直す。PR の承認と変更要求を本人の名義で出すために使う
@@ -134,7 +141,7 @@ Forgejo の OAuth2 アプリの Redirect URI には、`{APP_BASE_URL}/v1/auth/oa
 
 ### 本番（Dokploy）の設定
 
-`list_providers` は `is_provider_configured` で client id と secret が両方入っているプロバイダーだけを返す。`OAuthButtons.vue` はサインインに使えるプロバイダーが 1 件以上あるときだけ描画する。未設定だとボタンも「または」の区切り線も出ず、エラーにはならない。
+`list_providers` は `is_provider_configured` で client id と secret が両方入っているプロバイダーだけを返す。self-hosted と Forgejo は instance ごとに 1 件になり、`instance_url` と `display_name` が付く。ほかのプロバイダーでは両方とも `null` である。`OAuthButtons.vue` はサインインに使えるプロバイダーが 1 件以上あるときだけ描画する。未設定だとボタンも「または」の区切り線も出ず、エラーにはならない。
 
 本番の設定で使う値は次のとおりである。
 
@@ -305,7 +312,7 @@ flowchart TD
 | トークンの漏洩 | `access_token` / `refresh_token` は AES-256-GCM で暗号化して保存する。鍵は `OAUTH_ENCRYPTION_KEY` から HKDF で導出する。API の応答では返さない |
 | メールの偽装 | プロバイダーのメールが一致しても自動マージしない。セッションなしのときは `409` を返す |
 | オープンリダイレクト | `redirect_after` を相対パスに限り、組み立て時に同一 origin を確かめる |
-| SSRF | self-hosted と Forgejo は運用者の許可の一覧に限り、URL 検証も通す。汎用 OIDC の issuer も同じ URL 検証を通す。Forgejo への通信（トークンの交換・利用者の情報）はリダイレクトを追わない |
+| SSRF | self-hosted と Forgejo は運用者の許可の一覧に限り、URL 検証も通す。汎用 OIDC の issuer も同じ URL 検証を通す。self-hosted と Forgejo への通信（トークンの交換・利用者の情報、Forgejo だけにあるトークンの更新）はリダイレクトを追わない |
 | Forgejo のトークンの漏洩 | Forgejo のトークンにはスコープが無く、漏れるとそのアカウントで何でもできる。保存は暗号化した形だけで、使うのは PR の承認と変更要求の投稿だけである。保存をやめたい利用者は連携を解除する。ただし最後の認証手段なら解除できない |
 | `provider_user_id` の衝突 | 接続は `provider` を含む複合 UNIQUE で識別するので、プロバイダーをまたいで ID が同じでも別の接続になる |
 | 最後の認証手段の削除 | 解除前にパスワード・ログイン用の連携の件数・パスキーの件数を確かめる |
@@ -336,7 +343,7 @@ flowchart TD
 
 | メソッド | パス | 説明 |
 |---|---|---|
-| GET | `/v1/auth/oauth/providers` | 有効なプロバイダーの一覧 |
+| GET | `/v1/auth/oauth/providers` | 有効なプロバイダーの一覧。self-hosted と Forgejo は instance ごとに 1 件 |
 | GET | `/v1/auth/oauth/{provider}` | 認可 URL へリダイレクトする |
 | GET | `/v1/auth/oauth/{provider}/callback` | コールバックを処理する |
 | GET | `/v1/auth/oauth/connections` | 連携済みプロバイダーの一覧 |
@@ -360,7 +367,7 @@ flowchart TD
 
 ## 画面
 
-サインイン画面はメールアドレスとパスワードの欄の下に、区切り線「または」と OAuth のボタンを並べる（`OAuthButtons`）。ボタンの文言は「{プロバイダー名} で続ける」で、self-hosted と Forgejo にはインスタンス URL の入力欄が付く。プロバイダーのエラーで戻ると（`?oauth_error=`）、「外部プロバイダーでの認証に失敗しました。もう一度お試しください。」を表示する。
+サインイン画面はメールアドレスとパスワードの欄の下に、区切り線「または」と OAuth のボタンを並べる（`OAuthButtons`）。ボタンにはプロバイダーのアイコンを付け、文言は「{プロバイダー名} で続ける」とする。self-hosted と Forgejo は、運用者が許した instance ごとに表示名のボタンを出す。プロバイダーのエラーで戻ると（`?oauth_error=`）、「外部プロバイダーでの認証に失敗しました。もう一度お試しください。」を表示する。
 
 連携の一覧・追加・解除は `/settings/security` にまとめる。画面の定義元は[アカウント設定の画面](/dev/features/account-settings#画面)である。連携の追加は既存の開始 URL（`GET /v1/auth/oauth/{provider}`）をそのまま使い、`redirect_after` にこの画面を指定して戻す。
 
@@ -401,3 +408,4 @@ flowchart TD
 | 2026-12-03 | 連携の追加のコールバックはセッションを作り直さず、半認証のセッションでは連携を足さない | 作り直すと、TOTP が有効な利用者の完全認証のセッションが半認証に落ちる |
 | 2026-12-07 | `forgejo` のトークンはサインインの時点から保存する（TASK-667） | `gitlab_selfhosted` と同じ扱いにし、OAuth の処理に Forgejo だけの分岐を作らない |
 | 2026-12-10 | `provider_login` を `(provider, instance_url, provider_login)` の部分 UNIQUE で守り、付け替えはアドバイザリロックで直列にする（TASK-699） | 起動時の schema sync をやめたので、エンティティに表せない UNIQUE を DB に置ける |
+| 2026-12-27 | self-hosted と Forgejo の instance の表示名を、URL を鍵にした JSON の環境変数で持つ。種別は環境変数の系統で決め、画面は URL を入力させない（TASK-926） | 受け付ける instance は運用者が決めているので、利用者に URL を打たせる必要が無い。連携は URL で識別しているので、URL を鍵にすれば既存の連携と設定がそのまま動く |

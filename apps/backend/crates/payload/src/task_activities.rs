@@ -60,6 +60,14 @@ pub enum ActivityEvent {
         #[schema(value_type = String, format = "uuid")]
         user_id: Uuid,
     },
+    /// 「メンバーのみ」の切り替え。公開読み取りの履歴には返さない
+    VisibilityChanged {
+        members_only: bool,
+        /// コメントの切り替えのときだけ付く
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schema(value_type = Option<String>, format = "uuid")]
+        comment_id: Option<Uuid>,
+    },
     AssigneeCompleted {
         #[schema(value_type = String, format = "uuid")]
         user_id: Uuid,
@@ -223,9 +231,10 @@ mod tests {
             ForgePullRequestMerged(_) => 25,
             ForgePullRequestUnlinked(_) => 26,
             ForgeMergeEffectsAcknowledged(_) => 27,
+            VisibilityChanged { .. } => 28,
         }
     }
-    const KINDS: usize = 28;
+    const KINDS: usize = 29;
 
     /// 期待値は、型を付ける前の `json!` が書いていた形。既存の行と画面がこの形を読む。
     fn cases() -> Vec<(ActivityEvent, &'static str, Value)> {
@@ -325,6 +334,22 @@ mod tests {
                 },
                 "assignee_added",
                 json!({ "user_id": ID }),
+            ),
+            (
+                VisibilityChanged {
+                    members_only: false,
+                    comment_id: None,
+                },
+                "visibility_changed",
+                json!({ "members_only": false }),
+            ),
+            (
+                VisibilityChanged {
+                    members_only: true,
+                    comment_id: Some(id),
+                },
+                "visibility_changed",
+                json!({ "members_only": true, "comment_id": ID }),
             ),
             (
                 AssigneeRemoved { user_id: id },

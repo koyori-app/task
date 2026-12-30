@@ -49,19 +49,36 @@ const allProviders = [
   {
     provider: 'github',
     connection_provider: 'github',
-    requires_instance_url: false,
+    instance_url: null,
+    display_name: null,
     sign_in: true,
   },
   {
     provider: 'google',
     connection_provider: 'google',
-    requires_instance_url: false,
+    instance_url: null,
+    display_name: null,
     sign_in: true,
   },
   {
     provider: 'gitlab_selfhosted',
     connection_provider: 'gitlab_selfhosted',
-    requires_instance_url: true,
+    instance_url: INSTANCE_URL,
+    display_name: '社内 GitLab',
+    sign_in: true,
+  },
+  {
+    provider: 'gitlab_selfhosted',
+    connection_provider: 'gitlab_selfhosted',
+    instance_url: 'https://gitlab.example.org',
+    display_name: 'gitlab.example.org',
+    sign_in: true,
+  },
+  {
+    provider: 'forgejo',
+    connection_provider: 'forgejo',
+    instance_url: 'https://example.org/git',
+    display_name: 'Koyori Forgejo',
     sign_in: true,
   },
 ];
@@ -172,6 +189,10 @@ export const Default: Story = {
     await expect(canvas.findByText('GitHub')).resolves.toBeInTheDocument();
     await expect(canvas.findByText(INSTANCE_URL)).resolves.toBeInTheDocument();
     await expect(canvas.findByText('追加できる連携')).resolves.toBeInTheDocument();
+    // 連携済みの instance は表示名で出し、未連携の instance だけを候補に出す。URL は入力させない
+    await expect(canvas.findByText('社内 GitLab')).resolves.toBeInTheDocument();
+    await expect(canvas.findByText('Koyori Forgejo')).resolves.toBeInTheDocument();
+    await expect(canvas.queryByRole('textbox')).not.toBeInTheDocument();
   },
 };
 

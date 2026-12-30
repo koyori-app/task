@@ -839,3 +839,56 @@ async fn reply_parent_checks() {
         assert_eq!(res.status(), expected, "{parent_id}");
     }
 }
+
+/// 本文は 1〜65,536 文字で、空白だけは不可。通った本文は前後の空白も含めてそのまま保存する
+#[tokio::test]
+async fn comment_body_is_limited_and_not_blank() {
+    let mut app = TestApp::new().await;
+    let (tp, task_id, _) = setup_task(&mut app).await;
+    let comments = format!(
+        "/v1/tenants/{}/projects/{}/tasks/{task_id}/comments",
+        tp.tenant_id, tp.project_id
+    );
+    let created = app
+        .post_json_with_session(&comments, serde_json::json!({ "body": "元の本文" }))
+        .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created: Value = created.json().await.expect("comment json");
+    let comment = format!("{comments}/{}", created["id"].as_str().expect("id"));
+
+    // 理由には送った本文を入れず、上限を示す（本文が長くても `bad-request` に置き換わらない）
+    let too_long = "body: 1〜65,536 文字で指定してください";
+    let blank = "body: 空白だけの本文は指定できません";
+    for (body, message) in [
+        ("あ".repeat(65_537), too_long),
+        (" ".to_owned(), blank),
+        ("\n\t ".to_owned(), blank),
+    ] {
+        let len = body.chars().count();
+        let payload = serde_json::json!({ "body": body });
+        let post = app.post_json_with_session(&comments, payload.clone()).await;
+        assert_eq!(post.status(), StatusCode::BAD_REQUEST, "作成 {len} 文字");
+        let post: Value = post.json().await.expect("error json");
+        assert_eq!(post["message"], message);
+        let put = app.put_json_with_session(&comment, payload).await;
+        assert_eq!(put.status(), StatusCode::BAD_REQUEST, "編集 {len} 文字");
+        let put: Value = put.json().await.expect("error json");
+        assert_eq!(put["message"], message);
+    }
+
+    for body in [
+        "あ".repeat(65_536),
+        "😀".repeat(65_536),
+        "  前後に空白\n".to_owned(),
+    ] {
+        let payload = serde_json::json!({ "body": body });
+        let post = app.post_json_with_session(&comments, payload.clone()).await;
+        assert_eq!(post.status(), StatusCode::CREATED);
+        let post: Value = post.json().await.expect("comment json");
+        assert!(post["body"] == body.as_str(), "作成で本文を変えない");
+        let put = app.put_json_with_session(&comment, payload).await;
+        assert_eq!(put.status(), StatusCode::OK);
+        let put: Value = put.json().await.expect("comment json");
+        assert!(put["body"] == body.as_str(), "編集で本文を変えない");
+    }
+}

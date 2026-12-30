@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 
 use auth_core::provider::ProviderConfig;
-use common::settings::ForgejoSettings;
 pub use common::settings::canonical_instance_url;
+use common::settings::{ForgejoSettings, default_instance_name, parse_instance_names};
 use serde::Deserialize;
 
 #[derive(Clone, Debug)]
@@ -39,6 +39,8 @@ pub struct OAuthSettings {
 pub struct GitlabSelfHostedInstance {
     /// 正規化した instance の URL（[`canonical_instance_url`]）
     pub url: String,
+    /// 画面に出す名前（`OAUTH_GITLAB_SELFHOSTED_INSTANCE_NAMES`。未設定なら URL から scheme を除いたもの）
+    pub name: String,
     pub credentials: ProviderConfig,
 }
 
@@ -47,6 +49,8 @@ pub struct GitlabSelfHostedInstance {
 pub struct ForgejoInstance {
     /// 正規化した instance の URL（[`canonical_instance_url`]）。パスを持てる
     pub url: String,
+    /// 画面に出す名前（`OAUTH_FORGEJO_INSTANCE_NAMES`。未設定なら URL から scheme を除いたもの）
+    pub name: String,
     pub credentials: ProviderConfig,
 }
 
@@ -100,6 +104,7 @@ impl OAuthSettings {
             env_var("OAUTH_GITLAB_SELFHOSTED_INSTANCE_URLS").as_deref(),
             gitlab_selfhosted_shared,
             env_var("OAUTH_GITLAB_SELFHOSTED_INSTANCE_CREDENTIALS").as_deref(),
+            env_var("OAUTH_GITLAB_SELFHOSTED_INSTANCE_NAMES").as_deref(),
         )?;
         if gitlab_selfhosted_instances.is_empty() && has_shared_selfhosted {
             tracing::warn!(
@@ -197,6 +202,23 @@ impl OAuthSettings {
             "gitlab_selfhosted" => self.gitlab_selfhosted_instance(raw).map(|i| i.url.as_str()),
             FORGEJO_PROVIDER => self.forgejo_instance(raw).map(|i| i.url.as_str()),
             _ => None,
+        }
+    }
+
+    /// self-hosted のプロバイダーが許す instance の `(URL, 表示名)` を設定の順で返す。他のプロバイダーは空。
+    pub fn self_hosted_instances(&self, provider_slug: &str) -> Vec<(&str, &str)> {
+        match provider_slug {
+            "gitlab_selfhosted" => self
+                .gitlab_selfhosted_instances
+                .iter()
+                .map(|i| (i.url.as_str(), i.name.as_str()))
+                .collect(),
+            FORGEJO_PROVIDER => self
+                .forgejo_instances
+                .iter()
+                .map(|i| (i.url.as_str(), i.name.as_str()))
+                .collect(),
+            _ => Vec::new(),
         }
     }
 
@@ -314,12 +336,15 @@ fn pair_config(client_id: Option<String>, client_secret: Option<String>) -> Opti
 /// - `shared`: `OAUTH_GITLAB_SELFHOSTED_CLIENT_ID` / `_SECRET`。一覧の全ての instance の既定
 /// - `per_instance`: `OAUTH_GITLAB_SELFHOSTED_INSTANCE_CREDENTIALS`（JSON の
 ///   `{"<url>": {"client_id": "…", "client_secret": "…"}}`）。その instance だけ既定に代える
+/// - `names`: `OAUTH_GITLAB_SELFHOSTED_INSTANCE_NAMES`（JSON の `{"<url>": "表示名"}`）
 ///
-/// 資格情報の無い instance や、一覧に無い instance の資格情報は設定の誤りとして起動を止める。
+/// 資格情報の無い instance や、一覧に無い instance の資格情報・表示名、空の表示名、
+/// 同じ instance への 2 つ目の表示名は設定の誤りとして起動を止める。
 pub fn parse_gitlab_selfhosted_instances(
     urls: Option<&str>,
     shared: Option<ProviderConfig>,
     per_instance: Option<&str>,
+    names: Option<&str>,
 ) -> Result<Vec<GitlabSelfHostedInstance>, anyhow::Error> {
     let mut overrides: HashMap<String, ProviderConfig> = HashMap::new();
     if let Some(raw) = per_instance {
@@ -340,6 +365,8 @@ pub fn parse_gitlab_selfhosted_instances(
         }
     }
 
+    let mut names = parse_instance_names("OAUTH_GITLAB_SELFHOSTED_INSTANCE_NAMES", names)?;
+
     let mut instances: Vec<GitlabSelfHostedInstance> = Vec::new();
     for raw in urls
         .unwrap_or_default()
@@ -359,12 +386,24 @@ pub fn parse_gitlab_selfhosted_instances(
                     "no OAuth client credentials for GitLab self-hosted instance {url}: set OAUTH_GITLAB_SELFHOSTED_CLIENT_ID/SECRET or OAUTH_GITLAB_SELFHOSTED_INSTANCE_CREDENTIALS"
                 )
             })?;
-        instances.push(GitlabSelfHostedInstance { url, credentials });
+        let name = names
+            .remove(&url)
+            .unwrap_or_else(|| default_instance_name(&url));
+        instances.push(GitlabSelfHostedInstance {
+            url,
+            name,
+            credentials,
+        });
     }
 
     if let Some(url) = overrides.keys().next() {
         anyhow::bail!(
             "OAUTH_GITLAB_SELFHOSTED_INSTANCE_CREDENTIALS lists {url}, which is not in OAUTH_GITLAB_SELFHOSTED_INSTANCE_URLS"
+        );
+    }
+    if let Some(url) = names.keys().next() {
+        anyhow::bail!(
+            "OAUTH_GITLAB_SELFHOSTED_INSTANCE_NAMES lists {url}, which is not in OAUTH_GITLAB_SELFHOSTED_INSTANCE_URLS"
         );
     }
     Ok(instances)
@@ -386,6 +425,7 @@ pub fn forgejo_instances(
             })?;
             Ok(ForgejoInstance {
                 url: instance.url.clone(),
+                name: instance.name.clone(),
                 credentials: ProviderConfig {
                     client_id: instance.client_id.clone(),
                     client_secret: instance.client_secret.clone(),
@@ -480,6 +520,7 @@ mod tests {
                 Some("https://gitlab.example.com"),
                 Some(config("shared")),
                 None,
+                None,
             )
             .unwrap(),
             google: None,
@@ -487,6 +528,7 @@ mod tests {
             discord: Some(config("discord")),
             forgejo_instances: vec![ForgejoInstance {
                 url: "https://code.example.com/git".to_string(),
+                name: "Koyori Forgejo".to_string(),
                 credentials: config("forgejo"),
             }],
             #[cfg(feature = "test-support")]
@@ -545,6 +587,75 @@ mod tests {
         assert_eq!(settings.reauth_provider_slug("github", None), None);
     }
 
+    #[test]
+    fn self_hosted_instances_list_urls_and_names_in_order() {
+        let instances = parse_gitlab_selfhosted_instances(
+            Some("https://gitlab.example.com,https://gitlab.example.org"),
+            Some(config("shared")),
+            None,
+            // 鍵の綴りが違っても、正規化して一覧の instance に当たる
+            Some(r#"{"https://GitLab.example.com/": " 社内 GitLab "}"#),
+        )
+        .unwrap();
+        let settings = OAuthSettings {
+            app_base_url: String::new(),
+            encryption_key: String::new(),
+            default_redirect_path: String::new(),
+            github: Some(config("github")),
+            gitlab: None,
+            gitlab_selfhosted_instances: instances,
+            google: None,
+            oidc: None,
+            github_app: None,
+            discord: None,
+            forgejo_instances: vec![ForgejoInstance {
+                url: "https://code.example.com/git".to_string(),
+                name: "Koyori Forgejo".to_string(),
+                credentials: config("forgejo"),
+            }],
+            #[cfg(feature = "test-support")]
+            discord_test_endpoints: None,
+        };
+        assert_eq!(
+            settings.self_hosted_instances("gitlab_selfhosted"),
+            [
+                ("https://gitlab.example.com", "社内 GitLab"),
+                ("https://gitlab.example.org", "gitlab.example.org"),
+            ]
+        );
+        assert_eq!(
+            settings.self_hosted_instances("forgejo"),
+            [("https://code.example.com/git", "Koyori Forgejo")]
+        );
+        assert!(settings.self_hosted_instances("github").is_empty());
+    }
+
+    #[test]
+    fn selfhosted_instances_reject_wrong_names() {
+        for names in [
+            r#"{"https://a.example.com": "  "}"#,
+            r#"{"https://c.example.com": "C"}"#,
+            // 正規化すると同じ URL になる鍵（綴り違い、同じ綴り、片方が空）
+            r#"{"https://a.example.com": "A", "https://A.example.com/": "B"}"#,
+            r#"{"https://a.example.com": "A", "https://a.example.com": "B"}"#,
+            r#"{"https://a.example.com": "", "https://a.example.com": "A"}"#,
+            "not json",
+        ] {
+            let err = parse_gitlab_selfhosted_instances(
+                Some("https://a.example.com"),
+                Some(config("shared")),
+                None,
+                Some(names),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("OAUTH_GITLAB_SELFHOSTED_INSTANCE_NAMES"),
+                "{names}: {err}"
+            );
+        }
+    }
+
     fn config(id: &str) -> ProviderConfig {
         ProviderConfig {
             client_id: id.to_string(),
@@ -592,12 +703,12 @@ mod tests {
     #[test]
     fn selfhosted_instances_are_empty_without_a_list() {
         assert!(
-            parse_gitlab_selfhosted_instances(None, Some(config("shared")), None)
+            parse_gitlab_selfhosted_instances(None, Some(config("shared")), None, None)
                 .unwrap()
                 .is_empty()
         );
         assert!(
-            parse_gitlab_selfhosted_instances(Some(" , "), Some(config("shared")), None)
+            parse_gitlab_selfhosted_instances(Some(" , "), Some(config("shared")), None, None)
                 .unwrap()
                 .is_empty()
         );
@@ -609,6 +720,7 @@ mod tests {
             Some("https://a.example.com, https://B.example.com/ ,https://a.example.com/"),
             Some(config("shared")),
             Some(r#"{"https://b.example.com": {"client_id": "b", "client_secret": "b-secret"}}"#),
+            None,
         )
         .unwrap();
         let pairs: Vec<(&str, &str)> = instances
@@ -628,7 +740,8 @@ mod tests {
     fn selfhosted_instances_reject_inconsistent_configuration() {
         // 資格情報の無い instance
         assert!(
-            parse_gitlab_selfhosted_instances(Some("https://a.example.com"), None, None).is_err()
+            parse_gitlab_selfhosted_instances(Some("https://a.example.com"), None, None, None)
+                .is_err()
         );
         // 一覧に無い instance の資格情報
         assert!(
@@ -636,6 +749,7 @@ mod tests {
                 Some("https://a.example.com"),
                 Some(config("shared")),
                 Some(r#"{"https://c.example.com": {"client_id": "c", "client_secret": "s"}}"#),
+                None,
             )
             .is_err()
         );
@@ -645,6 +759,7 @@ mod tests {
                 Some("https://a.example.com"),
                 Some(config("shared")),
                 Some("not json"),
+                None,
             )
             .is_err()
         );
@@ -661,6 +776,7 @@ mod tests {
             gitlab_selfhosted_instances: parse_gitlab_selfhosted_instances(
                 Some("https://gitlab.example.com"),
                 Some(config("shared")),
+                None,
                 None,
             )
             .unwrap(),

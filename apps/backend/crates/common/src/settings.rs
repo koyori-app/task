@@ -35,6 +35,8 @@ pub struct GithubAppSettings {
 pub struct ForgejoInstanceSettings {
     /// 正規化したインスタンスの URL（[`canonical_instance_url`]）。パスを持てる
     pub url: String,
+    /// 画面に出す名前（`OAUTH_FORGEJO_INSTANCE_NAMES`。未設定なら [`default_instance_name`]）
+    pub name: String,
     /// このインスタンスに登録した OAuth2 アプリ
     pub client_id: String,
     pub client_secret: String,
@@ -47,6 +49,7 @@ impl std::fmt::Debug for ForgejoInstanceSettings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ForgejoInstanceSettings")
             .field("url", &self.url)
+            .field("name", &self.name)
             .field("client_id", &self.client_id)
             .finish_non_exhaustive()
     }
@@ -157,7 +160,13 @@ pub struct Settings {
     pub sentry_traces_sample_rate: Option<f32>,
     /// 実行環境の名前（`RUST_ENV`。例: `production`）。Sentry の environment に渡す。
     pub rust_env: Option<String>,
+    /// 公開の origin。[`load_settings`] が末尾の `/` を落とすので、CORS・CSRF・OAuth・MCP は
+    /// ブラウザーが `Origin` に送る形と同じ文字列を読む。
     #[serde(default = "default_allow_origin")]
+    #[validate(custom(
+        function = "validate_allow_origin",
+        message = "allow_origin must be an origin such as https://app.example.com (http or https, no path, query, credentials or default port)"
+    ))]
     pub allow_origin: String,
     /// HTTP サーバーの bind アドレス（例: `127.0.0.1:3400`）
     #[serde(default = "default_listen_addr")]
@@ -625,6 +634,8 @@ pub fn load_settings() -> Result<Settings, anyhow::Error> {
         .try_deserialize()
         .map_err(|e| anyhow::anyhow!("failed to deserialize settings: {e}"))?;
 
+    // GitLab・Forgejo の Webhook の既定 URL もこの値から作るので、先に揃える
+    settings.allow_origin = normalized_origin(&settings.allow_origin);
     settings.github_app = github_app;
     settings.forgejo = load_forgejo_settings(&settings)?;
     settings.gitlab = load_gitlab_settings(&settings)?;
@@ -670,6 +681,67 @@ pub fn canonical_instance_url(raw: &str) -> Result<String, anyhow::Error> {
     Ok(format!("{scheme}://{host}{port}{path}"))
 }
 
+/// 表示名を設定していないインスタンスの名前。正規化した URL から scheme を除いたもの。
+pub fn default_instance_name(url: &str) -> String {
+    url.split_once("://")
+        .map_or(url, |(_, rest)| rest)
+        .to_string()
+}
+
+/// JSON の object を、重なった鍵も落とさずに書いた順で読む。
+struct JsonEntries(Vec<(String, String)>);
+
+impl<'de> Deserialize<'de> for JsonEntries {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Entries;
+        impl<'de> serde::de::Visitor<'de> for Entries {
+            type Value = JsonEntries;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object of strings")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<JsonEntries, A::Error> {
+                let mut entries = Vec::new();
+                while let Some(entry) = map.next_entry()? {
+                    entries.push(entry);
+                }
+                Ok(JsonEntries(entries))
+            }
+        }
+        deserializer.deserialize_map(Entries)
+    }
+}
+
+/// インスタンスの表示名（URL を鍵にした JSON）を、正規化した URL を鍵にして読む。
+/// 空の名前と、同じ URL を指す 2 つ目の鍵は設定の誤りとして返す。
+pub fn parse_instance_names(
+    env_name: &str,
+    raw: Option<&str>,
+) -> Result<HashMap<String, String>, anyhow::Error> {
+    let Some(raw) = raw else {
+        return Ok(HashMap::new());
+    };
+    let JsonEntries(entries) = serde_json::from_str(raw).map_err(|_| {
+        anyhow::anyhow!("{env_name} must be a JSON object of instance URL to display name")
+    })?;
+    let mut names = HashMap::new();
+    for (url, name) in entries {
+        let url = canonical_instance_url(&url)?;
+        let name = name.trim();
+        if name.is_empty() {
+            anyhow::bail!("{env_name}: name for {url} must not be empty");
+        }
+        if names.insert(url.clone(), name.to_string()).is_some() {
+            anyhow::bail!("{env_name} lists {url} more than once");
+        }
+    }
+    Ok(names)
+}
+
 #[derive(Deserialize)]
 struct ClientCredentials {
     client_id: String,
@@ -698,6 +770,7 @@ fn parse_instance_overrides<T: serde::de::DeserializeOwned>(
 #[derive(Default)]
 pub struct ForgejoEnv<'a> {
     pub instance_urls: Option<&'a str>,
+    pub instance_names: Option<&'a str>,
     pub client_id: Option<&'a str>,
     pub client_secret: Option<&'a str>,
     pub instance_credentials: Option<&'a str>,
@@ -711,6 +784,7 @@ pub struct ForgejoEnv<'a> {
 /// `FORGEJO_BOT_TOKEN`）を、URL ごとの JSON（`OAUTH_FORGEJO_INSTANCE_CREDENTIALS`、
 /// `FORGEJO_INSTANCE_BOT_TOKENS`）で上書きできる。どちらかが欠けたインスタンスや、
 /// 一覧に無いインスタンスの上書きは設定の誤りとして起動を止める。
+/// 表示名（`OAUTH_FORGEJO_INSTANCE_NAMES`）も URL ごとの JSON で、空の名前・重なった URL・一覧に無い URL は止める。
 pub fn parse_forgejo_instances(
     env: &ForgejoEnv<'_>,
 ) -> Result<Vec<ForgejoInstanceSettings>, anyhow::Error> {
@@ -724,6 +798,7 @@ pub fn parse_forgejo_instances(
         env.instance_bot_tokens,
         canonical_instance_url,
     )?;
+    let mut names = parse_instance_names("OAUTH_FORGEJO_INSTANCE_NAMES", env.instance_names)?;
     let shared_credentials = env.client_id.zip(env.client_secret);
 
     let mut instances: Vec<ForgejoInstanceSettings> = Vec::new();
@@ -757,8 +832,12 @@ pub fn parse_forgejo_instances(
                     "no bot token for Forgejo instance {url}: set FORGEJO_BOT_TOKEN or FORGEJO_INSTANCE_BOT_TOKENS"
                 )
             })?;
+        let name = names
+            .remove(&url)
+            .unwrap_or_else(|| default_instance_name(&url));
         instances.push(ForgejoInstanceSettings {
             url,
+            name,
             client_id,
             client_secret,
             bot_token,
@@ -770,12 +849,18 @@ pub fn parse_forgejo_instances(
             "Forgejo instance {url} has credentials but is not in OAUTH_FORGEJO_INSTANCE_URLS"
         );
     }
+    if let Some(url) = names.keys().next() {
+        anyhow::bail!(
+            "OAUTH_FORGEJO_INSTANCE_NAMES lists {url}, which is not in OAUTH_FORGEJO_INSTANCE_URLS"
+        );
+    }
     Ok(instances)
 }
 
 /// 環境変数から Forgejo 連携の設定を読む。許可したインスタンスが無ければ `None`。
 fn load_forgejo_settings(settings: &Settings) -> Result<Option<ForgejoSettings>, anyhow::Error> {
     let instance_urls = env_var("OAUTH_FORGEJO_INSTANCE_URLS");
+    let instance_names = env_var("OAUTH_FORGEJO_INSTANCE_NAMES");
     let client_id = env_var("OAUTH_FORGEJO_CLIENT_ID");
     let client_secret = env_var("OAUTH_FORGEJO_CLIENT_SECRET");
     let instance_credentials = env_var("OAUTH_FORGEJO_INSTANCE_CREDENTIALS");
@@ -783,6 +868,7 @@ fn load_forgejo_settings(settings: &Settings) -> Result<Option<ForgejoSettings>,
     let instance_bot_tokens = env_var("FORGEJO_INSTANCE_BOT_TOKENS");
     let instances = parse_forgejo_instances(&ForgejoEnv {
         instance_urls: instance_urls.as_deref(),
+        instance_names: instance_names.as_deref(),
         client_id: client_id.as_deref(),
         client_secret: client_secret.as_deref(),
         instance_credentials: instance_credentials.as_deref(),
@@ -811,6 +897,24 @@ fn load_forgejo_settings(settings: &Settings) -> Result<Option<ForgejoSettings>,
             .to_string(),
         webhook_url,
     }))
+}
+
+/// 前後の空白と末尾の `/` を落とす。
+fn normalized_origin(raw: &str) -> String {
+    raw.trim().trim_end_matches('/').to_string()
+}
+
+/// `scheme://host[:port]` だけを通す。直列化した origin と比べるので、パス・クエリ・
+/// 資格情報・既定のポート・大文字の host もここで落ちる。
+fn validate_allow_origin(raw: &str) -> Result<(), validator::ValidationError> {
+    let parsed = url::Url::parse(raw).map_err(|_| validator::ValidationError::new("url"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(validator::ValidationError::new("http_or_https"));
+    }
+    if parsed.origin().ascii_serialization() != raw {
+        return Err(validator::ValidationError::new("origin_only"));
+    }
+    Ok(())
 }
 
 /// 絶対 URL の http(s) ベースのみ許可（`http:/host` のような scheme 直後1スラッシュは拒否）。
@@ -860,7 +964,7 @@ mod tests {
             sentry_dsn: None,
             sentry_traces_sample_rate: None,
             rust_env: None,
-            allow_origin: String::new(),
+            allow_origin: "http://localhost:3000".into(),
             listen_addr: default_listen_addr(),
             smtp_host: String::new(),
             smtp_port: 0,
@@ -955,6 +1059,41 @@ mod tests {
         assert_eq!(settings.public_origin(), "https://app.example.com");
         settings.allow_origin = "https://app.example.com".into();
         assert_eq!(settings.public_origin(), "https://app.example.com");
+    }
+
+    #[test]
+    fn allow_origin_must_be_a_bare_origin() {
+        let valid = |origin: &str| {
+            let mut settings = base_settings("http://localhost:3000");
+            settings.allow_origin = origin.into();
+            settings.validate().is_ok()
+        };
+        for origin in [
+            "https://app.example.com",
+            "http://localhost:3000",
+            "https://app.example.com:8443",
+        ] {
+            assert!(valid(origin), "{origin}");
+        }
+        for origin in [
+            "https://app.example.com/",
+            "https://app.example.com/app",
+            "https://app.example.com?x=1",
+            "https://app.example.com#x",
+            "https://user@app.example.com",
+            "https://app.example.com:443",
+            "HTTPS://APP.EXAMPLE.COM",
+            "ftp://app.example.com",
+            "app.example.com",
+            "",
+        ] {
+            assert!(!valid(origin), "{origin:?}");
+        }
+        for raw in ["https://app.example.com/", " https://app.example.com/ "] {
+            let origin = normalized_origin(raw);
+            assert_eq!(origin, "https://app.example.com");
+            assert!(valid(&origin));
+        }
     }
 
     fn test_github_app_settings() -> GithubAppSettings {
@@ -1096,6 +1235,48 @@ mod tests {
         let mut env = forgejo_env("https://a.example.com");
         env.instance_credentials = Some("not json");
         assert!(parse_forgejo_instances(&env).is_err());
+    }
+
+    #[test]
+    fn default_instance_name_drops_only_the_scheme() {
+        assert_eq!(
+            default_instance_name("https://example.org/git"),
+            "example.org/git"
+        );
+        assert_eq!(
+            default_instance_name("http://localhost:3000"),
+            "localhost:3000"
+        );
+    }
+
+    #[test]
+    fn forgejo_instances_take_names_or_fall_back_to_the_url() {
+        let mut env = forgejo_env("https://code.example.com,https://example.org/git");
+        env.instance_names = Some(r#"{"https://Code.example.com/": " Koyori Forgejo "}"#);
+        let instances = parse_forgejo_instances(&env).unwrap();
+        let names: Vec<&str> = instances.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["Koyori Forgejo", "example.org/git"]);
+    }
+
+    #[test]
+    fn forgejo_instances_reject_wrong_names() {
+        for names in [
+            r#"{"https://a.example.com": "  "}"#,
+            r#"{"https://c.example.com": "C"}"#,
+            // 正規化すると同じ URL になる鍵（綴り違い、同じ綴り、片方が空）
+            r#"{"https://a.example.com": "A", "https://A.example.com/": "B"}"#,
+            r#"{"https://a.example.com": "A", "https://a.example.com": "B"}"#,
+            r#"{"https://a.example.com": "", "https://a.example.com": "A"}"#,
+            "not json",
+        ] {
+            let mut env = forgejo_env("https://a.example.com");
+            env.instance_names = Some(names);
+            let err = parse_forgejo_instances(&env).unwrap_err().to_string();
+            assert!(
+                err.contains("OAUTH_FORGEJO_INSTANCE_NAMES"),
+                "{names}: {err}"
+            );
+        }
     }
 
     #[test]

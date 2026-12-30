@@ -1,7 +1,10 @@
 use backend::{AppState, server::run, utils::smtp::SmtpClient};
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    backend::observability::run_with_panic_hook(run_server())?
+}
+
+async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     let settings = backend::settings::load_settings()?;
     backend::utils::drive::reject_legacy_quota_env().map_err(std::io::Error::other)?;
     let _guard = backend::observability::client_options(&settings)?.map(sentry::init);

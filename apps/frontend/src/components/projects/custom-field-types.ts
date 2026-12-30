@@ -8,10 +8,15 @@ import {
   PhTextAa,
 } from '@phosphor-icons/vue';
 import type { components } from '@/generated/api';
+import { codePointLength } from '@/lib/code-points';
 
 export type CustomFieldType = components['schemas']['CustomFieldType'];
 
 export type CustomFieldSelectOption = { label: string; value: string };
+
+// backend の SELECT_OPTIONS_MAX / SELECT_OPTION_TEXT_MAX（payload/src/custom_fields.rs）と同じ値
+const SELECT_OPTIONS_MAX = 200;
+const SELECT_OPTION_TEXT_MAX = 100;
 
 type FieldTypeMeta = { label: string; icon: Component };
 
@@ -53,6 +58,27 @@ export function parseSelectOptions(text: string): CustomFieldSelectOption[] {
   return options;
 }
 
+/**
+ * 送る前に分かる選択肢の誤り（空・件数・長さ）。無ければ null。
+ * 文字数は backend と同じコードポイント単位で数える。
+ */
+export function selectOptionsError(options: CustomFieldSelectOption[]): string | null {
+  if (options.length === 0) return '選択肢を1行に1つ以上入力してください';
+  if (options.length > SELECT_OPTIONS_MAX) {
+    return `選択肢は${SELECT_OPTIONS_MAX}件までです`;
+  }
+  for (const [index, { label, value }] of options.entries()) {
+    if (codePointLength(value) > SELECT_OPTION_TEXT_MAX) {
+      return `選択肢は1つ${SELECT_OPTION_TEXT_MAX}文字までです（空行と重複を除いて${index + 1}件目の「${Array.from(value).slice(0, SELECT_OPTION_TEXT_MAX).join('')}…」）`;
+    }
+    // 表示名だけが長い選択肢は、value を保ったまま表示名を縮めれば直る。外させるとタスクの値が切れる
+    if (codePointLength(label) > SELECT_OPTION_TEXT_MAX) {
+      return `選択肢「${value}」の表示名が${SELECT_OPTION_TEXT_MAX}文字を超えています。値はそのままで、表示名を${SELECT_OPTION_TEXT_MAX}文字以内に縮めてください`;
+    }
+  }
+  return null;
+}
+
 /** 編集フォームの選択肢の 1 行。`value` が `null` の行は新しく足した選択肢 */
 export type SelectOptionRow = { value: string | null; label: string };
 
@@ -72,7 +98,7 @@ export function toSelectOptionRows(options: unknown): SelectOptionRow[] {
 
 /**
  * 編集フォームの行を options へ変換する。タスクは `value` を持つので、既存の行の `value` は変えない。
- * backend は空の label と重複 value を本文なしの 400 にするため、送る前にここで止める。
+ * backend は空の label・重複 value・件数と長さの上限を越えた選択肢を 400 にするため、送る前にここで止める。
  * label は前後の空白を除く。ただし `originalRows` から変わっていない行は、空白も含めて元のまま残す。
  */
 export function buildSelectOptions(
@@ -104,7 +130,8 @@ export function buildSelectOptions(
     labelByValue.set(label, label);
     options.push({ label, value: label });
   }
-  return options.length > 0 ? { options } : { error: '選択肢を1行に1つ以上入力してください' };
+  const error = selectOptionsError(options);
+  return error ? { error } : { options };
 }
 
 /** 行を 1 つ上か下へ動かした新しい配列を返す。動かせない端なら元の配列をそのまま返す */

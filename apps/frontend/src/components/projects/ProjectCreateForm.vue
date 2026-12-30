@@ -34,12 +34,23 @@ onMounted(() => {
   (nameInputRef.value?.$el as HTMLElement | undefined)?.querySelector('input')?.focus();
 });
 
-const nonBlankName = type('string').narrow((name) => name.trim().length >= 1);
+// backend の CreateProjectRequest と同じ上限（文字数）。
+// validator crate はコードポイント単位で数えるので、String.length ではなく Array.from で数える
+const NAME_MAX = 255;
+const DESCRIPTION_MAX = 10_000;
+
+const limitedName = type('string').narrow((name) => {
+  const length = Array.from(name.trim()).length;
+  return length >= 1 && length <= NAME_MAX;
+});
+const limitedDescription = type('string').narrow(
+  (description) => Array.from(description.trim()).length <= DESCRIPTION_MAX,
+);
 
 const schema = type({
-  name: nonBlankName,
+  name: limitedName,
   key: PROJECT_KEY_PATTERN,
-  description: 'string',
+  description: limitedDescription,
 });
 
 const createMutation = apiClient.useMutation('post', LIST_PROJECTS_PATH);
@@ -106,7 +117,9 @@ function onCancel() {
                   description="サイドバーとパンくずに表示されます。"
                   :error="
                     field.state.meta.isTouched && field.state.meta.errors.length
-                      ? '名前は必須です'
+                      ? field.state.value.trim()
+                        ? `名前は ${NAME_MAX} 文字以内で入力してください`
+                        : '名前は必須です'
                       : ''
                   "
                 >
@@ -161,7 +174,15 @@ function onCancel() {
 
         <form.Field name="description">
           <template #default="{ field }">
-            <Field :id="field.name" label="説明">
+            <Field
+              :id="field.name"
+              label="説明"
+              :error="
+                field.state.meta.errors.length
+                  ? `説明は ${DESCRIPTION_MAX.toLocaleString('ja-JP')} 文字以内で入力してください`
+                  : ''
+              "
+            >
               <Textarea
                 :rows="3"
                 placeholder="このプロジェクトは何のためのものですか？"

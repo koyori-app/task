@@ -40,9 +40,17 @@ pub struct CreateLabelRequest {
     #[validate(length(min = 1, max = 100))]
     pub name: String,
     #[serde(default)]
+    #[validate(length(max = 1_000))]
+    #[schema(max_length = 1_000)]
     pub description: String,
     #[validate(regex(path = "common::validation::COLOR_REGEX"))]
     pub color: String,
+    #[validate(
+        length(max = crate::users::IMAGE_URL_MAX_LEN),
+        custom(function = "crate::users::validate_https_url")
+    )]
+    #[schema(max_length = 2048)]
+    // utoipa はリテラルしか受けない。IMAGE_URL_MAX_LEN と同じ値
     pub icon_url: Option<String>,
     #[validate(custom(function = "crate::reactions::validate_emoji"))]
     pub icon_emoji: Option<String>,
@@ -52,9 +60,17 @@ pub struct CreateLabelRequest {
 pub struct UpdateLabelRequest {
     #[validate(length(min = 1, max = 100))]
     pub name: Option<String>,
+    #[validate(length(max = 1_000))]
+    #[schema(max_length = 1_000)]
     pub description: Option<String>,
     #[validate(regex(path = "common::validation::COLOR_REGEX"))]
     pub color: Option<String>,
+    #[validate(
+        length(max = crate::users::IMAGE_URL_MAX_LEN),
+        custom(function = "crate::users::validate_https_url")
+    )]
+    #[schema(max_length = 2048)]
+    // utoipa はリテラルしか受けない。IMAGE_URL_MAX_LEN と同じ値
     pub icon_url: Option<String>,
     #[serde(default)]
     pub clear_icon_url: bool,
@@ -77,6 +93,8 @@ pub struct LabelExportItem {
     pub name: String,
     #[validate(regex(path = "common::validation::COLOR_REGEX"))]
     pub color: String,
+    #[validate(length(max = 1_000))]
+    #[schema(max_length = 1_000)]
     pub description: String,
     /// 欄が無ければ（絵文字を足す前に書き出したファイル）、`overwrite` でも今の絵文字を残す。
     /// `null` なら絵文字を外す

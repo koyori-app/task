@@ -765,7 +765,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 [[package]]
 name = "auth-core"
 version = "0.1.0"
-source = "git+https://github.com/koyori-app/auth-core.git?rev=a4ee391069238ef966e21ac5bb0259769d359552#a4ee391069238ef966e21ac5bb0259769d359552"
+source = "git+https://github.com/koyori-app/auth-core.git?rev=b164130e1cfd83790082f3300fa963d42c635011#b164130e1cfd83790082f3300fa963d42c635011"
 dependencies = [
  "aes-gcm 0.11.1",
  "anyhow",
@@ -787,7 +787,7 @@ dependencies = [
 [[package]]
 name = "auth-core-discord"
 version = "0.1.0"
-source = "git+https://github.com/koyori-app/auth-core.git?rev=a4ee391069238ef966e21ac5bb0259769d359552#a4ee391069238ef966e21ac5bb0259769d359552"
+source = "git+https://github.com/koyori-app/auth-core.git?rev=b164130e1cfd83790082f3300fa963d42c635011#b164130e1cfd83790082f3300fa963d42c635011"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -799,7 +799,7 @@ dependencies = [
 [[package]]
 name = "auth-core-forgejo"
 version = "0.1.0"
-source = "git+https://github.com/koyori-app/auth-core.git?rev=a4ee391069238ef966e21ac5bb0259769d359552#a4ee391069238ef966e21ac5bb0259769d359552"
+source = "git+https://github.com/koyori-app/auth-core.git?rev=b164130e1cfd83790082f3300fa963d42c635011#b164130e1cfd83790082f3300fa963d42c635011"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -811,7 +811,7 @@ dependencies = [
 [[package]]
 name = "auth-core-github"
 version = "0.1.0"
-source = "git+https://github.com/koyori-app/auth-core.git?rev=a4ee391069238ef966e21ac5bb0259769d359552#a4ee391069238ef966e21ac5bb0259769d359552"
+source = "git+https://github.com/koyori-app/auth-core.git?rev=b164130e1cfd83790082f3300fa963d42c635011#b164130e1cfd83790082f3300fa963d42c635011"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -823,7 +823,7 @@ dependencies = [
 [[package]]
 name = "auth-core-gitlab"
 version = "0.1.0"
-source = "git+https://github.com/koyori-app/auth-core.git?rev=a4ee391069238ef966e21ac5bb0259769d359552#a4ee391069238ef966e21ac5bb0259769d359552"
+source = "git+https://github.com/koyori-app/auth-core.git?rev=b164130e1cfd83790082f3300fa963d42c635011#b164130e1cfd83790082f3300fa963d42c635011"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2121,7 +2121,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2268,7 +2268,7 @@ checksum = "00b0228411908ca8685dba7fc2cdd70ec9990a6e753e89b6ac91a84c40fbaf4b"
 [[package]]
 name = "forge-core"
 version = "0.1.0"
-source = "git+https://github.com/koyori-app/auth-core.git?rev=a4ee391069238ef966e21ac5bb0259769d359552#a4ee391069238ef966e21ac5bb0259769d359552"
+source = "git+https://github.com/koyori-app/auth-core.git?rev=b164130e1cfd83790082f3300fa963d42c635011#b164130e1cfd83790082f3300fa963d42c635011"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2277,7 +2277,7 @@ dependencies = [
 [[package]]
 name = "forge-forgejo"
 version = "0.1.0"
-source = "git+https://github.com/koyori-app/auth-core.git?rev=a4ee391069238ef966e21ac5bb0259769d359552#a4ee391069238ef966e21ac5bb0259769d359552"
+source = "git+https://github.com/koyori-app/auth-core.git?rev=b164130e1cfd83790082f3300fa963d42c635011#b164130e1cfd83790082f3300fa963d42c635011"
 dependencies = [
  "chrono",
  "forge-core",
@@ -2294,7 +2294,7 @@ dependencies = [
 [[package]]
 name = "forge-github"
 version = "0.1.0"
-source = "git+https://github.com/koyori-app/auth-core.git?rev=a4ee391069238ef966e21ac5bb0259769d359552#a4ee391069238ef966e21ac5bb0259769d359552"
+source = "git+https://github.com/koyori-app/auth-core.git?rev=b164130e1cfd83790082f3300fa963d42c635011#b164130e1cfd83790082f3300fa963d42c635011"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2303,12 +2303,13 @@ dependencies = [
  "jsonwebtoken",
  "reqwest",
  "serde",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
 name = "forge-gitlab"
 version = "0.1.0"
-source = "git+https://github.com/koyori-app/auth-core.git?rev=a4ee391069238ef966e21ac5bb0259769d359552#a4ee391069238ef966e21ac5bb0259769d359552"
+source = "git+https://github.com/koyori-app/auth-core.git?rev=b164130e1cfd83790082f3300fa963d42c635011#b164130e1cfd83790082f3300fa963d42c635011"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -3272,6 +3273,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "apalis",
+ "apalis-core",
  "apalis-postgres",
  "chrono",
  "common",
@@ -4676,7 +4678,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4969,9 +4971,9 @@ dependencies = [
 
 [[package]]
 name = "rmcp"
-version = "3.14.0"
+version = "3.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a06d302d2b11ffd3eba944bad952c2acf98cc0b94bbe4f892fec3400bacd109b"
+checksum = "1926ae6175835d2965f93664808b54539fee7e5a9a788369c3d23e7424627739"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -4991,7 +4993,6 @@ dependencies = [
  "schemars 1.2.3",
  "serde",
  "serde_json",
- "sha2 0.11.3",
  "sse-stream",
  "thiserror 2.0.24",
  "tokio",
@@ -5006,9 +5007,9 @@ dependencies = [
 
 [[package]]
 name = "rmcp-macros"
-version = "3.15.0"
+version = "3.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2db4246be2b9c4c8bfd529716053cdd6de80d682c3b0a9bd5624d74022d05d7b"
+checksum = "d8e03f27f6bbaefe16982bb28f011670157ab4272afc718a037d1c73535cdd6f"
 dependencies = [
  "darling 0.24.1",
  "proc-macro2",
@@ -5132,7 +5133,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5191,7 +5192,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5507,7 +5508,6 @@ dependencies = [
  "sentry-contexts",
  "sentry-core",
  "sentry-debug-images",
- "sentry-panic",
  "sentry-tower",
  "sentry-tracing",
  "tokio",
@@ -5582,16 +5582,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "386f4ce2364e58f2ca811f388a0427fa13784bbe7aee85f302e901ef4b00fab9"
 dependencies = [
  "findshlibs",
- "sentry-core",
-]
-
-[[package]]
-name = "sentry-panic"
-version = "0.49.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ab095af8f107e893941f857d8e204f5d25404247c34af131c7d199e3021679f"
-dependencies = [
- "sentry-backtrace",
  "sentry-core",
 ]
 
@@ -6442,10 +6432,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.2",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7588,7 +7578,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

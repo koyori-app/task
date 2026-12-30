@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use apalis::prelude::{BoxDynError, Data, TaskSink};
-use apalis_postgres::{Config, PgPool, PostgresStorage};
+use apalis_postgres::{PgPool, PostgresStorage};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -35,7 +35,7 @@ pub enum GithubIssueSyncJob {
 pub type GithubIssueSyncStorage = crate::JobStorage<GithubIssueSyncJob>;
 
 pub fn build_storage(pool: &PgPool, _settings: &Settings) -> PostgresStorage<GithubIssueSyncJob> {
-    PostgresStorage::new(pool).with_config(Config::default().queue(QUEUE_NAME))
+    PostgresStorage::new(pool).with_config(crate::storage_config(QUEUE_NAME))
 }
 
 /// ワーカーが使う backend。INSERT の通知（LISTEN）と、取りこぼしを拾う定期の poll を併用する。
@@ -148,20 +148,21 @@ pub async fn process(job: GithubIssueSyncJob, state: Data<JobState>) -> Result<(
             project_id,
             lock_token,
         } => {
-            let result = import_project(&state, project_id).await;
-            // 成否によらず取り込み枠を返す（失敗のまま塞ぐと、ユーザー自身の
+            // 成否と panic によらず取り込み枠を返す（失敗のまま塞ぐと、ユーザー自身の
             // やり直しまで TTL のあいだ弾かれる）
-            if let Some(lock_token) = lock_token
-                && let Err(e) = service::github::release_import_slot(
-                    &state.redis_client,
-                    project_id,
-                    &lock_token,
-                )
-                .await
-            {
-                tracing::warn!(error = %e, %project_id, "release github import lock failed");
-            }
-            let imported = result?;
+            let imported = crate::worker::finally_unwind(import_project(&state, project_id), async {
+                if let Some(lock_token) = lock_token
+                    && let Err(e) = service::github::release_import_slot(
+                        &state.redis_client,
+                        project_id,
+                        &lock_token,
+                    )
+                    .await
+                {
+                    tracing::warn!(error = %e, %project_id, "release github import lock failed");
+                }
+            })
+            .await?;
             tracing::info!(%project_id, imported, "github issue import finished");
         }
         GithubIssueSyncJob::Push { task_id } => {

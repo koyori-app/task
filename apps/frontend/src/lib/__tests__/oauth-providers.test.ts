@@ -1,10 +1,12 @@
+import { PhGitFork, PhKey } from '@phosphor-icons/vue';
 import { describe, expect, it } from 'vitest';
 
 import {
   connectionProviderLabel,
   connectionProviderSlug,
-  instanceUrlPlaceholder,
   isKnownProvider,
+  providerIcon,
+  providerItemLabel,
   providerLabel,
 } from '@/lib/oauth-providers';
 
@@ -16,9 +18,17 @@ describe('oauth-providers', () => {
     expect(isKnownProvider('forgejo')).toBe(true);
   });
 
-  it('インスタンス URL の入力例はプロバイダーに合わせる', () => {
-    expect(instanceUrlPlaceholder('forgejo')).toBe('https://forgejo.example.com');
-    expect(instanceUrlPlaceholder('gitlab_selfhosted')).toBe('https://gitlab.example.com');
+  it('入口の名前は、表示名があればそれを、無ければ固定の名前を使う', () => {
+    expect(providerItemLabel({ provider: 'forgejo', display_name: 'Koyori Forgejo' })).toBe(
+      'Koyori Forgejo',
+    );
+    expect(providerItemLabel({ provider: 'github', display_name: null })).toBe('GitHub');
+  });
+
+  it('アイコンは種別で決め、知らないプロバイダーには既定のものを使う', () => {
+    expect(providerIcon('forgejo')).toBe(PhGitFork);
+    expect(providerIcon('unknown_provider')).toBe(PhKey);
+    expect(providerIcon('constructor')).toBe(PhKey);
   });
 
   it('知らないプロバイダーはそのままの文字列を返す', () => {

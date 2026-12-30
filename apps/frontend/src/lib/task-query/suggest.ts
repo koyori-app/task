@@ -38,7 +38,7 @@ export const KEY_HELP: Record<TaskQueryKey, [string, string]> = {
   priority: ['優先度', 'priority:high'],
   due: ['期限', 'due:<7d'],
   no: ['未設定', 'no:assignee'],
-  is: ['タスクの種類', 'is:subtask'],
+  is: ['タスクの種類・作成のしかた（automated は画面以外で作成）', 'is:subtask'],
   in: ['探す場所', 'in:comment'],
   author: ['作成者', 'author:@me'],
   sort: ['並び順', 'sort:priority'],
@@ -96,7 +96,7 @@ const fixed: Partial<Record<TaskQueryKey, string[]>> = {
   priority: ['critical_fire', 'critical', 'high', 'medium', 'low', 'trivial'],
   due: ['overdue', '<1d', '<7d', '<30d'],
   no: ['assignee', 'label'],
-  is: ['blocked', 'blocking', 'archived', 'subtask'],
+  is: ['blocked', 'blocking', 'automated', 'archived', 'subtask'],
   in: ['title', 'comment'],
   sort: ['created', 'updated', 'key', 'status', 'title', 'assignee', 'priority', 'due'],
 };

@@ -129,6 +129,12 @@ export function activityText(item: ActivityItem): string {
       return 'タスクをアーカイブしました';
     case 'unarchived':
       return 'タスクのアーカイブを解除しました';
+    case 'visibility_changed': {
+      const target = typeof item.payload?.comment_id === 'string' ? 'コメント' : 'タスク';
+      return item.payload?.members_only === true
+        ? `${target}をメンバーのみにしました`
+        : `${target}のメンバーのみを解除しました`;
+    }
     case 'forge_merge_effects_acknowledged': {
       const number = issueNumber(item.payload?.number);
       const pr = number ? `PR #${number}` : 'PR';

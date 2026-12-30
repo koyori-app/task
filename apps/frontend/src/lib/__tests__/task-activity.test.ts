@@ -86,6 +86,15 @@ describe('activityText', () => {
   });
 
   it.each([
+    [{ members_only: true }, 'タスクをメンバーのみにしました'],
+    [{ members_only: false }, 'タスクのメンバーのみを解除しました'],
+    [{ members_only: true, comment_id: 'c1' }, 'コメントをメンバーのみにしました'],
+    [{ members_only: false, comment_id: 'c1' }, 'コメントのメンバーのみを解除しました'],
+  ])('表示制限の変更 %j を表示する', (payload, expected) => {
+    expect(text('visibility_changed', payload)).toBe(expected);
+  });
+
+  it.each([
     ['label_added', { label_id: 'label-1', name: 'バグ' }, 'ラベル「バグ」を追加しました'],
     ['label_removed', { label_id: 'label-1', name: 'バグ' }, 'ラベル「バグ」を外しました'],
     ['label_added', {}, 'ラベルを追加しました'],

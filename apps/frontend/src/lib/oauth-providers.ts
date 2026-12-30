@@ -5,6 +5,16 @@
  * 片方だけ直すと同じプロバイダーが画面ごとに違う名前で出たり、戻り先の指定が
  * 食い違ったりするため、ラベルとパラメータの組み立てをここに集める。
  */
+import {
+  PhDiscordLogo,
+  PhGitFork,
+  PhGithubLogo,
+  PhGitlabLogoSimple,
+  PhGoogleLogo,
+  PhKey,
+  PhShieldCheck,
+} from '@phosphor-icons/vue';
+import type { Component } from 'vue';
 
 const PROVIDER_LABELS: Record<string, string> = {
   github: 'GitHub',
@@ -23,6 +33,28 @@ export function providerLabel(provider: string): string {
   return Object.hasOwn(PROVIDER_LABELS, provider) ? PROVIDER_LABELS[provider] : provider;
 }
 
+/** `/oauth/providers` の 1 件の名前。self-hosted の instance は運用者が設定した表示名で出す。 */
+export function providerItemLabel(item: {
+  provider: string;
+  display_name?: string | null;
+}): string {
+  return item.display_name ?? providerLabel(item.provider);
+}
+
+const PROVIDER_ICONS: Record<string, Component> = {
+  github: PhGithubLogo,
+  gitlab: PhGitlabLogoSimple,
+  gitlab_selfhosted: PhGitlabLogoSimple,
+  forgejo: PhGitFork,
+  google: PhGoogleLogo,
+  oidc: PhShieldCheck,
+  discord: PhDiscordLogo,
+};
+
+export function providerIcon(provider: string): Component {
+  return Object.hasOwn(PROVIDER_ICONS, provider) ? PROVIDER_ICONS[provider] : PhKey;
+}
+
 /**
  * 知っているプロバイダーか。
  *
@@ -33,11 +65,6 @@ export function providerLabel(provider: string): string {
  */
 export function isKnownProvider(value: string): boolean {
   return Object.hasOwn(PROVIDER_LABELS, value);
-}
-
-/** インスタンス URL の入力欄の例（`requires_instance_url` のプロバイダー）。 */
-export function instanceUrlPlaceholder(provider: string): string {
-  return provider === 'forgejo' ? 'https://forgejo.example.com' : 'https://gitlab.example.com';
 }
 
 /** 連携一覧の識別子を開始用 slug に変換する。 */
@@ -61,7 +88,7 @@ export type OAuthStartOptions = {
   redirectAfter: string;
   /** プロバイダーがエラーを返したときの戻り先。backend がここへ `?oauth_error=` を付けて返す。 */
   errorRedirectAfter: string;
-  /** `requires_instance_url` のプロバイダーだけ渡す。 */
+  /** プロバイダーの一覧が `instance_url` を返す入口だけ渡す。 */
   instanceUrl?: string;
   /** 既に結んだ連携で本人確認する（連携は足さない）。 */
   reauth?: boolean;

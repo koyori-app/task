@@ -17,7 +17,7 @@ use payload::users::UserResponse;
 use service::auth::generate_email_verification_token;
 use service::email::normalize_email;
 use service::password_reset;
-use service::password_reset_delivery;
+use service::password_reset_email_delivery;
 use uuid::Uuid;
 
 // 本体は service にある。統合テストがこのパスで使う
@@ -185,9 +185,6 @@ pub async fn delete_user(
     client_ip: ClientIp,
 ) -> Result<StatusCode, AppError> {
     let user = service::admin_users::delete_user(&state.db, admin.user_id, id).await?;
-    if let Some(key) = &user.avatar_storage_key {
-        service::avatar::delete_avatar_object(state.storage.as_ref(), key).await;
-    }
 
     record_audit(
         &state.db,
@@ -201,6 +198,8 @@ pub async fn delete_user(
         &client_ip,
     )
     .await?;
+    // 削除は確定済み。画像を消せなければ 500 を返し、強制削除をやり直せば削除待ちのキーを消し直す
+    service::admin_users::purge_deleted_avatars(&state.db, state.storage.as_ref(), id).await?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -288,7 +287,7 @@ pub async fn password_reset(
         .await
         .map_err(AppError::Internal)?;
 
-    password_reset_delivery::send_password_reset_email(
+    password_reset_email_delivery::send_password_reset_email(
         &state.smtp_client,
         &send_to,
         &state.settings,

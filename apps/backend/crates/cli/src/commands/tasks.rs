@@ -43,7 +43,7 @@ use crate::text_input::{read_stdin, resolve_body};
 
 /// `--json <項目>` で選べる、一覧の項目の名前。CLI が足す 3 つ（`key`・`url`・`status`）に、
 /// `TaskResponse` の直列化の順を続ける。型が増減したら下のテストが落ちる。
-const TASK_LIST_FIELDS: [&str; 31] = [
+const TASK_LIST_FIELDS: [&str; 32] = [
     "key",
     "url",
     "status",
@@ -66,6 +66,7 @@ const TASK_LIST_FIELDS: [&str; 31] = [
     "estimated_minutes",
     "is_archived",
     "created_by",
+    "created_via",
     "assignees",
     "labels",
     "task_type",

@@ -94,6 +94,85 @@ async fn oauth_callback_rejects_instance_not_in_allowlist() {
     );
 }
 
+/// 許可した instance が一覧の外へ転送しても、転送先へ client secret やトークンを送らない。
+#[tokio::test]
+async fn oauth_callback_does_not_follow_redirects_out_of_the_allowlist() {
+    let app = TestApp::new().await;
+    let user = mock_user("redirected");
+    app.set_mock_user(user.clone());
+    let elsewhere = MockOAuthHandle::start(user).await;
+
+    for path in ["/oauth/token", "/api/v4/user"] {
+        app.mock.set_redirect(Some((path, &elsewhere.base_url)));
+        let before = app.mock.hits.backchannel();
+        let callback = app.follow_oauth_start(app.oauth_start(false).await).await;
+        assert_eq!(
+            callback.status(),
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "{path}"
+        );
+        assert!(app.mock.hits.backchannel() > before, "{path}");
+        assert_eq!(elsewhere.hits.backchannel(), 0, "{path}");
+        assert!(me_id(&app).await.is_none(), "{path}");
+    }
+
+    // 対照: 転送しなければ、同じ instance でサインインできる
+    app.mock.set_redirect(None);
+    let callback = app.follow_oauth_start(app.oauth_start(false).await).await;
+    assert!(
+        is_redirect(callback.status()),
+        "status: {}",
+        callback.status()
+    );
+    let user_id = me_id(&app).await.expect("signed in");
+    app.cleanup_user(user_id).await;
+}
+
+/// 連携一覧がログイン名を補完する問い合わせも、転送を追わない。
+#[tokio::test]
+async fn oauth_connections_backfill_does_not_follow_redirects() {
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, sea_query::Expr};
+    let app = TestApp::new().await;
+    let user = mock_user("backfill_redirected");
+    let login = user.username.to_lowercase();
+    app.set_mock_user(user.clone());
+    let elsewhere = MockOAuthHandle::start(user).await;
+    app.follow_oauth_start(app.oauth_start(false).await).await;
+    let user_id = me_id(&app).await.expect("signed in");
+    entity::oauth_connections::Entity::update_many()
+        .col_expr(
+            entity::oauth_connections::Column::ProviderLogin,
+            Expr::value(Option::<String>::None),
+        )
+        .filter(entity::oauth_connections::Column::UserId.eq(user_id))
+        .exec(&app.state.db)
+        .await
+        .expect("clear provider login");
+
+    let listed_login = async || {
+        let body: serde_json::Value = app
+            .get("/v1/auth/oauth/connections")
+            .await
+            .json()
+            .await
+            .expect("connections json");
+        body["connections"][0]["provider_login"]
+            .as_str()
+            .map(str::to_string)
+    };
+    app.mock
+        .set_redirect(Some(("/api/v4/user", &elsewhere.base_url)));
+    let before = app.mock.hits.backchannel();
+    assert_eq!(listed_login().await, None);
+    assert!(app.mock.hits.backchannel() > before);
+    assert_eq!(elsewhere.hits.backchannel(), 0);
+
+    // 対照: 転送しなければ補完できる
+    app.mock.set_redirect(None);
+    assert_eq!(listed_login().await, Some(login));
+    app.cleanup_user(user_id).await;
+}
+
 #[tokio::test]
 async fn oauth_start_accepts_allowlisted_instance_in_another_spelling() {
     let app = TestApp::new().await;

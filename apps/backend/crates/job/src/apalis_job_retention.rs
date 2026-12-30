@@ -67,10 +67,10 @@ pub async fn run_sweeper(state: JobState, mut shutdown: watch::Receiver<bool>) {
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
-            _ = interval.tick() => match purge_once(&state.db).await {
-                Ok(0) => {}
-                Ok(n) => info!(count = n, "ended apalis jobs purged"),
-                Err(e) => warn!(error = %e, "apalis job retention purge failed"),
+            _ = interval.tick() => match crate::supervise::catch_tick("apalis_job_retention", purge_once(&state.db)).await {
+                Some(Ok(0)) | None => {}
+                Some(Ok(n)) => info!(count = n, "ended apalis jobs purged"),
+                Some(Err(e)) => warn!(error = %e, "apalis job retention purge failed"),
             },
             _ = shutdown.changed() => break,
         }

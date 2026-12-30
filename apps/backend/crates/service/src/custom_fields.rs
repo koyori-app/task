@@ -6,7 +6,7 @@ use common::ids::ProjectId;
 use entity::{project_custom_fields, task_custom_field_values, tasks};
 use payload::custom_fields::{
     CreateCustomFieldRequest, CustomFieldDefinitionSummary, CustomFieldValueInput,
-    TaskCustomFieldValueResponse, UpdateCustomFieldRequest,
+    MAX_CUSTOM_FIELD_URL_LEN, SelectOption, TaskCustomFieldValueResponse, UpdateCustomFieldRequest,
 };
 use sea_orm::sea_query::{Expr, LockType, Query};
 use sea_orm::{
@@ -21,29 +21,20 @@ use std::collections::{HashMap, HashSet};
 /// （`custom-field-types.ts` の `OPTION_IN_USE_PREFIX`）
 const OPTION_IN_USE_MESSAGE: &str = "使用中の選択肢は外せません";
 
-pub fn validate_select_options(options: &Option<Value>) -> Result<(), AppError> {
-    let Some(options) = options else {
-        return Err(AppError::BadRequest);
-    };
-    let arr = options.as_array().ok_or(AppError::BadRequest)?;
-    if arr.is_empty() {
+/// 件数と長さの上限は payload の `Validate` が先に見る。
+pub fn validate_select_options(options: Option<&[SelectOption]>) -> Result<(), AppError> {
+    let options = options.ok_or(AppError::BadRequest)?;
+    if options.is_empty() {
         return Err(AppError::BadRequest);
     }
     let mut seen_values = HashSet::new();
-    for item in arr {
-        let obj = item.as_object().ok_or(AppError::BadRequest)?;
-        let label = obj.get("label").and_then(|v| v.as_str());
-        let value = obj.get("value").and_then(|v| v.as_str());
-        if label.map(|s| s.trim().is_empty()).unwrap_or(true)
-            || value.map(|s| s.trim().is_empty()).unwrap_or(true)
-        {
-            return Err(AppError::BadRequest);
-        }
+    for SelectOption { label, value } in options {
         // value に前後の空白があると lookup 時に不一致が起きるため拒否
-        if value.map(|s| s != s.trim()).unwrap_or(false) {
-            return Err(AppError::BadRequest);
-        }
-        if !seen_values.insert(value.unwrap()) {
+        if label.trim().is_empty()
+            || value.trim().is_empty()
+            || value != value.trim()
+            || !seen_values.insert(value)
+        {
             return Err(AppError::BadRequest);
         }
     }
@@ -86,6 +77,11 @@ pub fn validate_custom_field_value(
                 .map_err(|_| AppError::BadRequest)
         }
         project_custom_fields::CustomFieldType::Url => {
+            if value.chars().count() > MAX_CUSTOM_FIELD_URL_LEN {
+                return Err(AppError::BadRequestDetail(
+                    "custom_field_values: url 型の値は 2,048 文字以内で指定してください".into(),
+                ));
+            }
             let parsed = url::Url::parse(value).map_err(|_| AppError::BadRequest)?;
             if matches!(parsed.scheme(), "http" | "https") {
                 Ok(())
@@ -326,10 +322,15 @@ pub async fn create_custom_field<C: DbConn>(
 ) -> Result<project_custom_fields::Model, AppError> {
     let db = db.conn();
     if payload.field_type == project_custom_fields::CustomFieldType::Select {
-        validate_select_options(&payload.options)?;
+        validate_select_options(payload.options.as_deref())?;
     } else if payload.options.is_some() {
         return Err(AppError::BadRequest);
     }
+    let options = payload
+        .options
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(anyhow::Error::from)?;
     let position = payload
         .position
         .unwrap_or(next_position(db, project_id).await?);
@@ -338,7 +339,7 @@ pub async fn create_custom_field<C: DbConn>(
         project_id: Set(project_id.into()),
         name: Set(payload.name),
         field_type: Set(payload.field_type),
-        options: Set(payload.options),
+        options: Set(options),
         is_required: Set(payload.is_required),
         position: Set(position),
         created_at: Set(chrono::Utc::now().into()),
@@ -423,12 +424,14 @@ pub async fn update_custom_field(
         .one(&txn)
         .await?
         .ok_or(AppError::NotFound)?;
-    if let Some(ref options) = payload.options {
+    if payload.options.is_some() {
         if field.field_type == project_custom_fields::CustomFieldType::Select {
-            validate_select_options(&Some(options.clone()))?;
-            let kept: HashSet<&str> = option_pairs(Some(options))
-                .into_iter()
-                .map(|(value, _)| value)
+            validate_select_options(payload.options.as_deref())?;
+            let kept: HashSet<&str> = payload
+                .options
+                .iter()
+                .flatten()
+                .map(|option| option.value.as_str())
                 .collect();
             let mut removed = option_pairs(field.options.as_ref());
             removed.retain(|(value, _)| !kept.contains(value));
@@ -444,6 +447,7 @@ pub async fn update_custom_field(
         active.name = Set(name);
     }
     if let Some(options) = payload.options {
+        let options = serde_json::to_value(options).map_err(anyhow::Error::from)?;
         active.options = Set(Some(options));
     }
     if let Some(is_required) = payload.is_required {

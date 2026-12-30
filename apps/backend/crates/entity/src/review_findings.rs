@@ -121,6 +121,17 @@ impl FindingState {
             Self::Open | Self::Fixing | Self::HelpWanted | Self::Fixed
         )
     }
+
+    /// 修正側の対応が残っている状態か（再レビュー待ちの判定に使う）。
+    ///
+    /// [`Self::counts_as_unresolved`] と違い、`Fixed` は含めない。`Fixed` は修正側の手を離れ、
+    /// 確認を待っているため。
+    pub fn awaits_fix(self) -> bool {
+        match self {
+            Self::Open | Self::Fixing | Self::HelpWanted => true,
+            Self::Fixed | Self::Verified | Self::Deferred | Self::Rejected => false,
+        }
+    }
 }
 
 impl std::str::FromStr for FindingState {
