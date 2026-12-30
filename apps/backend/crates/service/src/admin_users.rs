@@ -444,10 +444,21 @@ pub async fn find_human_user<C: DbConn>(db: &C, id: Uuid) -> Result<users::Model
     Ok(user)
 }
 
-pub async fn reset_2fa<C: DbConn>(db: &C, id: Uuid) -> Result<(), AppError> {
-    let db = db.conn();
-    find_human_user(db, id).await?;
-    reset_2fa_for_user(db, id).await
+/// 2FA の状態とセッションの失効を 1 つのトランザクションで書く。途中で失敗すれば、どれも変わらない。
+pub async fn reset_2fa(
+    db: &impl DbConn<Conn = DatabaseConnection>,
+    id: Uuid,
+) -> Result<(), AppError> {
+    let txn = db.conn().begin().await?;
+    let user = crate::user_guard::lock_user_2fa(&txn, id)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    if user.is_bot() {
+        return Err(AppError::Forbidden);
+    }
+    reset_2fa_for_user(&txn, id).await?;
+    txn.commit().await?;
+    Ok(())
 }
 
 pub async fn delete_passkey<C: DbConn>(db: &C, id: Uuid, passkey_id: Uuid) -> Result<(), AppError> {

@@ -12,7 +12,7 @@
 //! - 他人による名指しとメールのトークンは、強制削除した行（`is_tombstone()`）だけ拒否する。
 //!   通常の停止中の利用者は、メンバーや担当にでき、パスワードの再設定もできる
 //!
-//! ロックは、`users` を書くなら [`lock_user`]、参照する行を足すだけなら外部キーの検査と同じ強さの
+//! ロックは、`users` を書くなら [`lock_user`]（2FA の状態を書く経路は [`lock_user_2fa`]）、参照する行を足すだけなら外部キーの検査と同じ強さの
 //! [`lock_user_ref`]・[`lock_user_refs`]。どれも、掃除する集合の表（`tasks`・`task_assignees` など）の
 //! 既存の行を取る前に呼ぶ。強制削除は利用者の行 → それらの行の順に取るので、外部キーの検査と同じ位置
 //! （タスクの行の後）で取ると互いを待つ。
@@ -40,6 +40,23 @@ pub(crate) async fn lock_user(
 ) -> Result<Option<users::Model>, DbErr> {
     users::Entity::find_by_id(id)
         .lock_exclusive()
+        .one(txn)
+        .await
+}
+
+/// 利用者の行を `FOR NO KEY UPDATE` で読む。2FA の状態を書く経路（2FA の有効化・無効化・リカバリーコードの
+/// 作り直し・管理者の強制リセット）が、トランザクションの最初に呼び、互いをこの行で直列にする。
+///
+/// [`lock_user`] にしないのは、`recovery_codes` の INSERT の外部キーの検査（`FOR KEY SHARE`）を待たせないため
+/// （`FOR NO KEY UPDATE` は `FOR KEY SHARE` とぶつからない）。停止と強制削除の `FOR UPDATE` とはぶつかるので、
+/// それらとも直列になる。一方、[`lock_user_ref`] の `FOR KEY SHARE` はこれを待たないので、2FA の状態を書く経路は
+/// [`lock_user_ref`] で取らない。
+pub(crate) async fn lock_user_2fa(
+    txn: &DatabaseTransaction,
+    id: Uuid,
+) -> Result<Option<users::Model>, DbErr> {
+    users::Entity::find_by_id(id)
+        .lock(LockType::NoKeyUpdate)
         .one(txn)
         .await
 }
