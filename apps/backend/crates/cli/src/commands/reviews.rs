@@ -1,7 +1,7 @@
 //! レビュー指摘のコマンド。仕様は `docs/dev/features/review-findings/index.md` の「CLI」 が正。
 //!
 //! 送信前の検証をここで持つのは、AI が生成した JSON の取り違え（severity の綴り、
-//! 必須項目の欠落）をサーバーの検証に任せきりにすると、どこを直せばよいかの
+//! キーの綴り、必須項目の欠落）をサーバーの検証に任せきりにすると、どこを直せばよいかの
 //! 手がかりが薄くなるため。綴りと規則は backend の型（`entity` / `common`）を
 //! そのまま使い、CLI 側に写しを作らない。
 
@@ -651,6 +651,38 @@ pub(crate) fn read_json_input(file: &str) -> Result<Value> {
         .map_err(|err| CliError::validation(format!("invalid JSON in {where_}: {err}")))
 }
 
+/// 投入 JSON の最上位で受けるキー。
+const ROUND_KEYS: &[&str] = &["pr", "pr_number", "head_sha", "summary", "findings"];
+/// 指摘 1 件で受けるキー。
+const FINDING_KEYS: &[&str] = &["severity", "title", "body", "file", "line"];
+
+/// 知らないキーを断る。`findings` は省けるので、綴りの誤りを捨てると指摘 0 件のラウンドになる。
+fn reject_unknown_keys(
+    record: &serde_json::Map<String, Value>,
+    allowed: &[&str],
+    prefix: &str,
+) -> Result<()> {
+    let unknown: Vec<String> = record
+        .keys()
+        .filter(|key| !allowed.contains(&key.as_str()))
+        .map(|key| {
+            if prefix.is_empty() {
+                format!("`{key}`")
+            } else {
+                format!("`{prefix}.{key}`")
+            }
+        })
+        .collect();
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    Err(CliError::validation(format!(
+        "unknown key {}; allowed keys: {}",
+        unknown.join(", "),
+        allowed.join(", ")
+    )))
+}
+
 /// 投入 JSON を検証して API のリクエストへ変換する。
 pub fn parse_submit_payload(
     input: &Value,
@@ -659,6 +691,7 @@ pub fn parse_submit_payload(
     let Some(record) = input.as_object() else {
         return Err(CliError::validation("review JSON must be an object"));
     };
+    reject_unknown_keys(record, ROUND_KEYS, "")?;
 
     let pr_number = match pr_override {
         Some(value) => value,
@@ -793,6 +826,7 @@ fn parse_finding(item: &Value, index: usize) -> Result<CreateFindingInput> {
     let Some(finding) = item.as_object() else {
         return Err(CliError::validation(format!("{where_} must be an object")));
     };
+    reject_unknown_keys(finding, FINDING_KEYS, &where_)?;
 
     let severity = finding
         .get("severity")
@@ -1110,6 +1144,69 @@ mod tests {
             parse_submit_payload(&json!({ "pr": 1, "head_sha": HEAD_SHA }), None).unwrap();
         assert!(payload.findings.is_empty());
         assert_eq!(payload.summary, "");
+    }
+
+    /// `findings` は省けるので、綴りを誤ったキーを捨てると「指摘なし」のラウンドになる
+    #[test]
+    fn rejects_a_misspelled_findings_key() {
+        for key in ["finding", "Findings", "issues", "comments"] {
+            let mut round = valid_round();
+            let record = round.as_object_mut().unwrap();
+            let findings = record.remove("findings").unwrap();
+            record.insert(key.into(), findings);
+            let err = parse_submit_payload(&round, None).unwrap_err();
+            assert_eq!(err.exit_code, 2, "{key}");
+            assert!(err.message.contains(&format!("`{key}`")), "{}", err.message);
+            assert!(
+                err.message
+                    .contains("allowed keys: pr, pr_number, head_sha, summary, findings"),
+                "{}",
+                err.message
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_finding_keys_with_their_position() {
+        let mut round = valid_round();
+        let finding = round["findings"][0].as_object_mut().unwrap();
+        finding.remove("file");
+        finding.remove("line");
+        finding.insert("path".into(), json!("src/App.vue"));
+        finding.insert("start_line".into(), json!(42));
+        let err = parse_submit_payload(&round, None).unwrap_err();
+        assert_eq!(err.exit_code, 2);
+        for part in [
+            "`findings[0].path`",
+            "`findings[0].start_line`",
+            "allowed keys: severity, title, body, file, line",
+        ] {
+            assert!(err.message.contains(part), "{part}: {}", err.message);
+        }
+
+        let mut round = valid_round();
+        let good = round["findings"][0].clone();
+        let mut bad = good.clone();
+        bad.as_object_mut()
+            .unwrap()
+            .insert("path".into(), Value::Null);
+        round["findings"] = json!([good, bad]);
+        let err = parse_submit_payload(&round, None).unwrap_err();
+        assert!(
+            err.message.contains("`findings[1].path`"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn accepts_an_empty_findings_array() {
+        let payload = parse_submit_payload(
+            &json!({ "pr": 1, "head_sha": HEAD_SHA, "findings": [] }),
+            None,
+        )
+        .unwrap();
+        assert!(payload.findings.is_empty());
     }
 
     #[test]

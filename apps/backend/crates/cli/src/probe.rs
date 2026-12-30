@@ -4,12 +4,11 @@
 //! `GET <候補>/v1/personal_tokens/me` を送り、401 と JSON の `message` が返れば API とみなす。
 //! トークンは config のものも `TASK_TOKEN` も読まない。
 
-use std::error::Error as _;
 use std::time::Duration;
 
 use reqwest::{StatusCode, Url};
 
-use crate::error::{CliError, Result};
+use crate::error::{CliError, Result, describe};
 
 /// 1 候補を確かめる時間の上限。
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -96,23 +95,6 @@ pub fn candidates(input: &str) -> Result<Vec<String>> {
 
 fn probe_url(candidate: &str) -> String {
     format!("{candidate}/v1/personal_tokens/me")
-}
-
-/// 原因の連なりを 1 行にする（reqwest の文だけでは「送れなかった」としか分からない）。
-fn describe(err: &reqwest::Error) -> String {
-    if err.is_timeout() {
-        return "timed out".to_string();
-    }
-    let mut parts = Vec::new();
-    let mut source = err.source();
-    while let Some(cause) = source {
-        parts.push(cause.to_string());
-        source = cause.source();
-    }
-    match parts.last() {
-        Some(root) => root.clone(),
-        None => "request failed".to_string(),
-    }
 }
 
 /// 認証なしの 401 と JSON の `message` が返るか。

@@ -258,6 +258,37 @@ async fn submit_reports_invalid_json_with_the_source_it_came_from() {
     assert!(err.message.contains("invalid JSON in"), "{}", err.message);
 }
 
+/// `findings` は省けるので、綴りの誤りを捨てると指摘 0 件のラウンドが作られてしまう
+#[tokio::test]
+async fn submit_rejects_unknown_keys_before_sending() {
+    for round in [
+        json!({
+            "pr": 618,
+            "head_sha": HEAD_SHA,
+            "finding": [{ "severity": "high", "title": "t", "body": "b" }],
+        }),
+        json!({
+            "pr": 618,
+            "head_sha": HEAD_SHA,
+            "findings": [{ "severity": "high", "title": "t", "body": "b", "path": "a.rs", "start_line": 3 }],
+        }),
+    ] {
+        let harness = harness().await;
+        mount_project_lookup(&harness).await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = write_round(dir.path(), round);
+
+        let err = harness
+            .run(&["task", "review", "submit", &file, "--project", "APP"])
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.exit_code, 2, "{}", err.message);
+        assert!(err.message.contains("unknown key"), "{}", err.message);
+        assert!(harness.sent_nothing().await);
+    }
+}
+
 #[tokio::test]
 async fn list_sends_the_state_and_severity_filters() {
     let harness = harness().await;

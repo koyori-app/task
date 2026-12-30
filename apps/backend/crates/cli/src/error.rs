@@ -76,8 +76,30 @@ impl CliError {
 
 impl From<reqwest::Error> for CliError {
     fn from(err: reqwest::Error) -> Self {
-        Self::new(err.to_string())
+        match root_cause(&err) {
+            Some(cause) => Self::new(format!("{err}: {cause}")),
+            None => Self::new(err.to_string()),
+        }
     }
+}
+
+/// 原因の連なりを 1 行にする（reqwest の文だけでは「送れなかった」としか分からない）。
+pub(crate) fn describe(err: &reqwest::Error) -> String {
+    root_cause(err).unwrap_or_else(|| "request failed".to_string())
+}
+
+fn root_cause(err: &reqwest::Error) -> Option<String> {
+    use std::error::Error as _;
+    if err.is_timeout() {
+        return Some("timed out".to_string());
+    }
+    let mut root = None;
+    let mut source = err.source();
+    while let Some(cause) = source {
+        root = Some(cause.to_string());
+        source = cause.source();
+    }
+    root
 }
 
 /// エラー応答の本文から、人が読む一文を取り出す。
