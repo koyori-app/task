@@ -5,10 +5,10 @@ use axum::http::StatusCode;
 use entity::{project_custom_fields, task_custom_field_values};
 use sea_orm::sea_query::{Expr, LockType};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect, TransactionTrait,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
+    QuerySelect, TransactionTrait, prelude::Uuid,
 };
 use serde_json::{Value, json};
-use uuid::Uuid;
 
 #[tokio::test]
 async fn custom_fields_integration_suite() {
@@ -308,6 +308,280 @@ async fn custom_fields_integration_suite() {
     );
 }
 
+/// `select` の選択肢は件数と長さに上限があり、`label` / `value` だけを保存する（TASK-872）。
+#[tokio::test]
+async fn select_options_are_bounded_and_keep_only_label_and_value() {
+    use serde_json::json;
+
+    let mut app = TestApp::new().await;
+    let user = app.insert_user(true, false).await;
+    app.login_session_no_content(&user.email, &user.password)
+        .await;
+    let tp = app.insert_tenant_project(user.id).await;
+    let fields_base = format!(
+        "/v1/tenants/{}/projects/{}/custom-fields",
+        tp.tenant_id, tp.project_id
+    );
+    let numbered = |count: usize| -> Value {
+        (0..count)
+            .map(|i| json!({ "label": format!("L{i}"), "value": format!("v{i}") }))
+            .collect()
+    };
+    let create = |field_type: &str, options: &Value| {
+        app.post_json_with_session(
+            &fields_base,
+            // 名前はプロジェクト内で一意なので毎回変える
+            json!({ "name": uuid::Uuid::new_v4(), "field_type": field_type, "options": options }),
+        )
+    };
+
+    // 対照: 上限ちょうど（200 件・100 文字）は通る。長さはバイト数でなく文字数で数える
+    let mut at_limit = numbered(200);
+    at_limit[0] = json!({ "label": "あ".repeat(100), "value": "a".repeat(100) });
+    at_limit[1] = json!({ "label": "😀".repeat(100), "value": "😀".repeat(100) });
+    let created = create("select", &at_limit).await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created: Value = created.json().await.expect("json");
+    assert_eq!(created["options"], at_limit);
+    let field_path = format!("{fields_base}/{}", created["id"].as_str().expect("id"));
+
+    // 拒否: 作成と更新の両方で 400
+    for (case, options) in [
+        ("201 件", numbered(201)),
+        (
+            "101 文字の label",
+            json!([{ "label": "あ".repeat(101), "value": "s" }]),
+        ),
+        (
+            "101 文字の value",
+            json!([{ "label": "S", "value": "a".repeat(101) }]),
+        ),
+        ("空の配列", json!([])),
+        ("空白だけの label", json!([{ "label": " ", "value": "s" }])),
+        (
+            "前後に空白のある value",
+            json!([{ "label": "S", "value": " s" }]),
+        ),
+        (
+            "value の重複",
+            json!([{ "label": "S", "value": "s" }, { "label": "T", "value": "s" }]),
+        ),
+        ("配列でない", json!({ "label": "S", "value": "s" })),
+        ("label が数値", json!([{ "label": 1, "value": "s" }])),
+        ("value が無い", json!([{ "label": "S" }])),
+        ("要素が配列", json!([["S", "s"]])),
+    ] {
+        let created = create("select", &options).await;
+        assert_eq!(created.status(), StatusCode::BAD_REQUEST, "作成: {case}");
+        let updated = app
+            .patch_json_with_session(&field_path, json!({ "options": options }))
+            .await;
+        assert_eq!(updated.status(), StatusCode::BAD_REQUEST, "更新: {case}");
+    }
+    let not_select = create("text", &numbered(1)).await;
+    assert_eq!(not_select.status(), StatusCode::BAD_REQUEST);
+
+    // 拒否した更新は保存されない
+    let list: Value = app
+        .get_with_session(&fields_base)
+        .await
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(list["fields"].as_array().expect("fields").len(), 1);
+    assert_eq!(list["fields"][0]["options"], at_limit);
+
+    // label / value 以外のキーは、作成でも更新でも保存しない
+    let extra = json!([{ "label": "S", "value": "s", "color": "#fff", "extra": { "a": 1 } }]);
+    let stripped = json!([{ "label": "S", "value": "s" }]);
+    let created = create("select", &extra).await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created: Value = created.json().await.expect("json");
+    assert_eq!(created["options"], stripped);
+    let updated = app
+        .patch_json_with_session(&field_path, json!({ "options": extra }))
+        .await;
+    assert_eq!(updated.status(), StatusCode::OK);
+    let updated: Value = updated.json().await.expect("json");
+    assert_eq!(updated["options"], stripped);
+    let list: Value = app
+        .get_with_session(&fields_base)
+        .await
+        .json()
+        .await
+        .expect("json");
+    for field in list["fields"].as_array().expect("fields") {
+        assert_eq!(field["options"], stripped);
+    }
+}
+
+/// 値の長さの上限（全型 10,000 文字、url は 2,048 文字）。上限はバイトでなく文字で数える
+#[tokio::test]
+async fn custom_field_values_are_limited_in_length() {
+    let mut app = TestApp::new().await;
+    let user = app.insert_user(true, false).await;
+    app.login_session_no_content(&user.email, &user.password)
+        .await;
+    let tp = app.insert_tenant_project(user.id).await;
+    let status_id = crate::common::create_status(&app, &tp, "Todo", false).await;
+    let base = format!("/v1/tenants/{}/projects/{}", tp.tenant_id, tp.project_id);
+    let tasks_base = format!("{base}/tasks");
+
+    let url_of = |len: usize| {
+        let prefix = "https://example.com/";
+        format!("{prefix}{}", "a".repeat(len - prefix.len()))
+    };
+    let number_of = |len: usize| format!("{}1", "0".repeat(len - 1));
+    for (field_type, longest, too_long) in [
+        ("text", "あ".repeat(10_000), "あ".repeat(10_001)),
+        ("url", url_of(2_048), url_of(2_049)),
+        ("number", number_of(10_000), number_of(10_001)),
+    ] {
+        // 理由には送った値を入れず、対象と上限を示す
+        let (value_path, reason) = if field_type == "url" {
+            (
+                "custom_field_values",
+                "url 型の値は 2,048 文字以内で指定してください",
+            )
+        } else {
+            (
+                "custom_field_values[0].value",
+                "10,000 文字以内で指定してください",
+            )
+        };
+        let field = app
+            .post_json_with_session(
+                &format!("{base}/custom-fields"),
+                serde_json::json!({ "name": field_type, "field_type": field_type }),
+            )
+            .await;
+        assert_eq!(field.status(), StatusCode::CREATED);
+        let field_id = field.json::<Value>().await.expect("json")["id"].clone();
+        let values = |value: &str| serde_json::json!([{ "field_id": field_id, "value": value }]);
+        let create = |value: &str| {
+            serde_json::json!({
+                "title": field_type, "status_id": status_id, "custom_field_values": values(value)
+            })
+        };
+
+        let rejected = app
+            .post_json_with_session(&tasks_base, create(&too_long))
+            .await;
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST, "{field_type}");
+        assert_eq!(
+            rejected.json::<Value>().await.expect("json")["message"],
+            format!("{value_path}: {reason}")
+        );
+        // 一括作成では何件目かも残る
+        let rejected = app
+            .post_json_with_session(
+                &format!("{tasks_base}/bulk-create"),
+                serde_json::json!({ "tasks": [create(&longest), create(&too_long)] }),
+            )
+            .await;
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST, "{field_type}");
+        let message = rejected.json::<Value>().await.expect("json")["message"].clone();
+        let message = message.as_str().expect("message");
+        assert!(message.starts_with("tasks[1]"), "{message}");
+        assert!(
+            message.ends_with(&format!("{value_path}: {reason}")),
+            "{message}"
+        );
+        let created = app
+            .post_json_with_session(&tasks_base, create(&longest))
+            .await;
+        assert_eq!(created.status(), StatusCode::CREATED, "{field_type}");
+        let task = created.json::<Value>().await.expect("json");
+        let task_path = format!("{tasks_base}/{}", task["id"].as_str().expect("task id"));
+
+        for (value, expected) in [
+            (&too_long, StatusCode::BAD_REQUEST),
+            (&longest, StatusCode::OK),
+        ] {
+            let updated = app
+                .put_json_with_session(
+                    &task_path,
+                    serde_json::json!({ "custom_field_values": values(value) }),
+                )
+                .await;
+            assert_eq!(updated.status(), expected, "{field_type}");
+        }
+    }
+}
+
+/// 選択肢の `value` の上限（100 文字）は値の上限の内にあり、定義できた選択肢は必ずタスクに設定できる。
+/// 超えたときは対象と上限を理由に返す
+#[tokio::test]
+async fn select_option_values_are_limited_in_length() {
+    let mut app = TestApp::new().await;
+    let user = app.insert_user(true, false).await;
+    app.login_session_no_content(&user.email, &user.password)
+        .await;
+    let tp = app.insert_tenant_project(user.id).await;
+    let status_id = crate::common::create_status(&app, &tp, "Todo", false).await;
+    let base = format!("/v1/tenants/{}/projects/{}", tp.tenant_id, tp.project_id);
+    let fields = format!("{base}/custom-fields");
+    let options = |value: &str| serde_json::json!([{ "label": "長い", "value": value }]);
+    let definition = |value: &str| {
+        serde_json::json!({
+            "name": "Size", "field_type": "select", "is_required": true, "options": options(value)
+        })
+    };
+    let (longest, too_long) = ("あ".repeat(100), "あ".repeat(101));
+
+    let rejected = app
+        .post_json_with_session(&fields, definition(&too_long))
+        .await;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        rejected.json::<Value>().await.expect("json")["message"],
+        "options[0].value: 1〜100 文字で指定してください"
+    );
+    let field = app
+        .post_json_with_session(&fields, definition(&longest))
+        .await;
+    assert_eq!(field.status(), StatusCode::CREATED);
+    let field = field.json::<Value>().await.expect("json");
+    let task = app
+        .post_json_with_session(
+            &format!("{base}/tasks"),
+            serde_json::json!({
+                "title": "t", "status_id": status_id,
+                "custom_field_values": [{ "field_id": field["id"], "value": longest }]
+            }),
+        )
+        .await;
+    assert_eq!(task.status(), StatusCode::CREATED);
+
+    // 上限を設ける前に保存した長い選択肢は、読めて、上限内の選択肢へ置き換えられる
+    let field_id: Uuid = field["id"].as_str().expect("id").parse().expect("uuid");
+    let legacy = "あ".repeat(10_001);
+    project_custom_fields::ActiveModel {
+        id: Set(field_id),
+        options: Set(Some(options(&legacy))),
+        ..Default::default()
+    }
+    .update(&app.state.db)
+    .await
+    .expect("store long option");
+    let list = app.get_with_session(&fields).await;
+    assert_eq!(list.status(), StatusCode::OK);
+    let list = list.json::<Value>().await.expect("json");
+    assert!(list["fields"][0]["options"][0]["value"] == legacy.as_str());
+    for (value, expected) in [
+        (legacy.as_str(), StatusCode::BAD_REQUEST),
+        ("s", StatusCode::OK),
+    ] {
+        let updated = app
+            .patch_json_with_session(
+                &format!("{fields}/{field_id}"),
+                serde_json::json!({ "options": options(value) }),
+            )
+            .await;
+        assert_eq!(updated.status(), expected);
+    }
+}
+
 /// S・M・L の select フィールドを 1 つ持つプロジェクト
 struct SizeFixture {
     app: TestApp,
@@ -546,15 +820,20 @@ async fn rejection_lists_every_used_option_in_the_previous_order() {
     assert_eq!(status, StatusCode::OK);
 }
 
-/// 外す選択肢の数が、Postgres の 1 文の束縛値の上限（65535）を越えても数えられ、外せる
+/// 外す選択肢の数が、Postgres の 1 文の束縛値の上限（65535）を越えても数えられ、外せる。
+/// API は 200 件までしか受けないので、上限の前に保存された定義を DB へ直に書いて作る
 #[tokio::test]
 async fn more_options_than_the_bind_limit_can_be_removed_at_once() {
     let fx = SizeFixture::new().await;
     let many: Value = (0..65_536)
         .map(|i| json!({"label": "x", "value": i.to_string()}))
         .collect();
-    let (status, _) = fx.patch_options(many).await;
-    assert_eq!(status, StatusCode::OK);
+    project_custom_fields::Entity::update_many()
+        .col_expr(project_custom_fields::Column::Options, Expr::value(many))
+        .filter(project_custom_fields::Column::Id.eq(fx.field_id))
+        .exec(&fx.app.state.db)
+        .await
+        .unwrap();
     let task = fx.task("65535").await;
 
     let (status, body) = fx.patch_options(size_options("0")).await;

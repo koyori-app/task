@@ -2,6 +2,56 @@
 
 このファイルは git-cliff（cliff.toml）が生成する。手で編集しない。
 
+## [0.1.78](https://github.com/koyori-app/task/compare/v0.1.77...v0.1.78) - 2026-12-30
+
+プロジェクトの公開読み取りとタスクの作成経路による絞り込みを追加し、セルフホストのログイン先をボタンで選べるようにするとともに、レビュー・進捗の自動化と共同編集・外部 Issue 同期を改善する
+
+### 機能追加
+
+- プロジェクトの公開読み取りとゲストの表示制限・匿名アクセス制限・CLI 匿名モードを追加する ([TASK-339](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-339))（[TASK-345](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-345)、[TASK-346](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-346)、[TASK-347](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-347) を解決） ([#1549](https://github.com/koyori-app/task/pull/1549))
+- **review**: 自動の承認と変更要求を本人の設定で ON/OFF できるようにする ([TASK-685](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-685)) ([#1543](https://github.com/koyori-app/task/pull/1543))
+- **webhook**: 指摘の通知を再レビュー待ちになったときだけに絞れるようにする ([TASK-821](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-821)) ([#1544](https://github.com/koyori-app/task/pull/1544))
+- **tasks**: 完了時に進捗を100%にし再開時に元に戻すプロジェクト設定 ([TASK-686](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-686)) ([#1545](https://github.com/koyori-app/task/pull/1545))
+- **破壊的変更** **backend**: 期限切れのテナント招待を掃除し、管理者の一覧をページ送りにする ([TASK-864](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-864)) ([#1557](https://github.com/koyori-app/task/pull/1557))
+- **frontend**: ドキュメントの / と @ の候補を Tab で切り替えられるようにする ([TASK-670](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-670)) ([#1594](https://github.com/koyori-app/task/pull/1594))
+- **破壊的変更** **auth**: セルフホストの GitLab と Forgejo を表示名のボタンで選べるようにし、URL の入力をなくす ([TASK-926](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-926)) ([#1595](https://github.com/koyori-app/task/pull/1595))
+- メンバーのみの切り替えを操作履歴と監査ログに残す ([TASK-936](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-936)) ([#1655](https://github.com/koyori-app/task/pull/1655))
+- タスクの作成の経路を記録し、is:automated で絞り込めるようにする ([TASK-930](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-930)) ([#1657](https://github.com/koyori-app/task/pull/1657))
+
+### 修正
+
+- **backend**: タスク一覧と My Tasks の offset が i64 を超えると panic せず 400 を返す ([TASK-861](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-861)) ([#1563](https://github.com/koyori-app/task/pull/1563))
+- **backend**: 使用中の選択肢を外すカスタムフィールドの更新を 409 で断ち、画面では表示名だけを変えられるようにする ([TASK-871](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-871)) ([#1560](https://github.com/koyori-app/task/pull/1560))
+- **backend**: 状態の変わらない BOT の停止・再開と PAT の取り消しで監査ログを書かない ([TASK-866](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-866)) ([#1567](https://github.com/koyori-app/task/pull/1567))
+- **backend**: スプリントの期間を 92 日までにし、バーンダウンの点を 93 点までにする ([TASK-859](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-859)) ([#1569](https://github.com/koyori-app/task/pull/1569))
+- **backend**: タスクが 65,535 件を超えるプロジェクトでもメンバーを外せるようにする ([TASK-865](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-865)) ([#1568](https://github.com/koyori-app/task/pull/1568))
+- **frontend**: 別のタスクへ移ったら前のタスクのエラーと確認と処理中の表示を残さず、マイルストーンの完了率を集計で出す ([TASK-883](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-883))（[TASK-857](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-857) を解決） ([#1575](https://github.com/koyori-app/task/pull/1575))
+- **frontend**: 別のタスクへ移っている間に届いた削除とコメントの失敗を、戻ったときに出す ([TASK-889](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-889)) ([#1579](https://github.com/koyori-app/task/pull/1579))
+- **frontend**: タスク詳細の処理中と失敗を宛先ごとに持ち、移った先に出さず、戻ったときに出す ([TASK-891](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-891))（[TASK-890](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-890) を解決） ([#1587](https://github.com/koyori-app/task/pull/1587))
+- **test**: メンバーの削除の試験が入れる優先度を、CHECK の許す小文字にする ([TASK-921](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-921)) ([#1593](https://github.com/koyori-app/task/pull/1593))
+- **backend**: GitHub の Issue への書き戻しで直らない失敗の要求を下ろす ([TASK-874](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-874)) ([#1562](https://github.com/koyori-app/task/pull/1562))
+- **docs**: 型に無い audience を消し、CI で astro check を回す ([TASK-771](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-771)) ([#1556](https://github.com/koyori-app/task/pull/1556))
+- **backend**: PR の参照に上限を付け、信頼できる PR だけがタスクを動かすようにする ([TASK-875](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-875)) ([#1571](https://github.com/koyori-app/task/pull/1571))
+- **backend**: ジョブの再試行に待ち時間を置き、PR の webhook のホストの失敗を待ってから取り直す ([TASK-880](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-880))（[TASK-881](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-881) を解決） ([#1573](https://github.com/koyori-app/task/pull/1573))
+- **backend**: 工数の分数とメモに上限を設け、合計のあふれで 500 になるのを直す ([TASK-860](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-860)) ([#1564](https://github.com/koyori-app/task/pull/1564))
+- **frontend**: 共同編集で段落の途中を改行しても、下の人が消した文字が戻らないようにする ([TASK-669](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-669)) ([#1596](https://github.com/koyori-app/task/pull/1596))
+- **backend**: 管理者の利用者操作を整合させ、最後の管理者の判定と強制削除を安全にする ([TASK-845](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-845)) ([#1558](https://github.com/koyori-app/task/pull/1558))
+- **backend**: 入力の長さ・件数の上限をそろえる ([TASK-847](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-847)) ([#1559](https://github.com/koyori-app/task/pull/1559))
+- **backend**: Webhook 署名と外部連携の安全性を強化し、選択トークンの共通化と ALLOW_ORIGIN の検証を行う ([TASK-848](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-848)) ([#1561](https://github.com/koyori-app/task/pull/1561))
+- 共同編集で 1 MiB を超えた文書の保存をクォータの超過と分けて表示し、保存と改名の取りこぼしを直す ([TASK-876](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-876)) ([#1577](https://github.com/koyori-app/task/pull/1577))
+- 共同編集中のセッション切れを削除と出さず、サインインし直した後に入力を送り切る ([TASK-882](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-882))（[TASK-885](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-885) を解決） ([#1582](https://github.com/koyori-app/task/pull/1582))
+- タスクの全文検索の検索語と名前・説明・ゴールに長さの上限を設ける ([TASK-852](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-852))（[TASK-856](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-856) を解決） ([#1578](https://github.com/koyori-app/task/pull/1578))
+- **collab**: 共同編集の更新の応答が返らなくても、時間切れで同じ要求 ID のまま送り直す ([TASK-886](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-886)) ([#1583](https://github.com/koyori-app/task/pull/1583))
+- Issue へ書き戻せなかったことを画面に出して再試行でき、開閉・題だけの変更でメンションを失わない ([TASK-879](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-879))（[TASK-884](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-884) を解決） ([#1580](https://github.com/koyori-app/task/pull/1580))
+- **frontend**: 先頭に字下げのある説明文を、変えずに保存しても書き換えない ([TASK-893](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-893)) ([#1585](https://github.com/koyori-app/task/pull/1585))
+- **backend**: 再レビュー待ちの Webhook で help_wanted の指摘も未対応に数える ([TASK-940](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-940)) ([#1650](https://github.com/koyori-app/task/pull/1650))
+- **frontend**: 配布イメージのブラウザー側の Sentry に release とソースマップを付ける ([TASK-944](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-944)) ([#1652](https://github.com/koyori-app/task/pull/1652))
+- **frontend**: 公開タスクの画面で外部リンクの確認を出し、favicon を出さず、活動を文で出す ([TASK-937](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-937)) ([#1653](https://github.com/koyori-app/task/pull/1653))
+- **frontend**: 連携先から「戻る」で戻ったときに本人確認のダイアログが固まらないようにする ([TASK-933](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-933)) ([#1651](https://github.com/koyori-app/task/pull/1651))
+
+### 性能
+
+- **backend**: レビュー済みの PR の一覧で総評の列を読まない ([TASK-869](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-869)) ([#1566](https://github.com/koyori-app/task/pull/1566))
 ## [0.1.77](https://github.com/koyori-app/task/compare/v0.1.76...v0.1.77) - 2026-12-26
 
 レビュー指摘に助けを求める状態を追加し、PDF プレビューと共同編集を改善するとともに、Webhook 配信、Drive の共有、通知メールの不具合を修正する

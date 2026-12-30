@@ -5,7 +5,7 @@
 //! ときだけ答える。どの口にも当たらない要求（逆の組み合わせを含む）は `401` になる。
 
 use serde_json::{Value, json};
-use wiremock::matchers::{any, header, method, path, query_param};
+use wiremock::matchers::{any, header, method, path, path_regex, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 pub const FORGEJO_BOT_TOKEN: &str = "forgejo-bot-token";
@@ -37,9 +37,19 @@ impl ForgejoMock {
         mock
     }
 
-    /// 張った口と届いた要求の記録を捨てる（どこにも当たらない要求の `401` は残す）。
+    /// 張った口と届いた要求の記録を捨てる（どこにも当たらない要求の `401` と、PR の作者の
+    /// write 権限は残す）。
     pub async fn reset(&self) {
         self.server.reset().await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"/collaborators/[^/]+/permission$"))
+            .and(header("authorization", bot_auth().as_str()))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({ "permission": "write" })),
+            )
+            .with_priority(200)
+            .mount(&self.server)
+            .await;
         Mock::given(any())
             .respond_with(ResponseTemplate::new(401))
             .with_priority(u8::MAX)

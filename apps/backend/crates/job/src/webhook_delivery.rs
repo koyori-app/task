@@ -34,7 +34,7 @@ use entity::webhooks::WebhookFormat;
 use entity::{webhook_deliveries, webhooks};
 use service::webhooks::{
     MAX_ATTEMPTS, MAX_FAILURE_STREAK, backoff, decrypt_secret, discord_message_with_mentions,
-    resolve_url, review_discord_mentions, sign,
+    resolve_url, review_discord_mentions, sign, sign_delivery,
 };
 
 use crate::JobState;
@@ -352,11 +352,12 @@ async fn send(
     let client = delivery_client(&url, &addresses)
         .map_err(|e| format!("build client: {}", e.without_url()))?;
 
+    let delivery_id = delivery.id.to_string();
     let mut request = client
         .post(url)
         .header("Content-Type", "application/json")
         .header("X-Task-Event", &delivery.event)
-        .header("X-Task-Delivery", delivery.id.to_string());
+        .header("X-Task-Delivery", &delivery_id);
     let body = if webhook.format == WebhookFormat::Discord {
         let mentions = review_discord_mentions(
             &state.db,
@@ -380,7 +381,15 @@ async fn send(
     if webhook.format != WebhookFormat::Discord {
         let secret = decrypt_secret(&state.settings, &webhook.secret_enc)
             .map_err(|e| format!("decrypt secret: {e}"))?;
-        request = request.header("X-Task-Signature", sign(&secret, &body));
+        // 再試行を受け手が「古い」と捨てないよう、送るたびに取り直す
+        let timestamp = chrono::Utc::now().timestamp();
+        request = request
+            .header("X-Task-Timestamp", timestamp)
+            .header("X-Task-Signature", sign(&secret, &body))
+            .header(
+                "X-Task-Signature-V2",
+                sign_delivery(&secret, &delivery_id, timestamp, &body),
+            );
     }
 
     let response = request
@@ -410,17 +419,18 @@ pub async fn run_sweeper(state: JobState, mut shutdown: watch::Receiver<bool>) {
     loop {
         tokio::select! {
             _ = interval.tick() => {
-                match send_pending_once(&state).await {
-                    Ok(0) => {}
-                    Ok(n) => info!(count = n, "webhook deliveries sent"),
-                    Err(e) => warn!(error = %e, "webhook delivery sweep failed"),
+                // 送信と掃除は別々に受け止める（片方の panic でもう片方を止めない）
+                match crate::supervise::catch_tick("webhook_delivery", send_pending_once(&state)).await {
+                    Some(Ok(0)) | None => {}
+                    Some(Ok(n)) => info!(count = n, "webhook deliveries sent"),
+                    Some(Err(e)) => warn!(error = %e, "webhook delivery sweep failed"),
                 }
                 if last_purge.is_none_or(|at| at.elapsed() >= PURGE_INTERVAL) {
                     last_purge = Some(Instant::now());
-                    match purge_old(&state).await {
-                        Ok(0) => {}
-                        Ok(n) => info!(count = n, "old webhook deliveries purged"),
-                        Err(e) => warn!(error = %e, "webhook delivery purge failed"),
+                    match crate::supervise::catch_tick("webhook_delivery_purge", purge_old(&state)).await {
+                        Some(Ok(0)) | None => {}
+                        Some(Ok(n)) => info!(count = n, "old webhook deliveries purged"),
+                        Some(Err(e)) => warn!(error = %e, "webhook delivery purge failed"),
                     }
                 }
             }

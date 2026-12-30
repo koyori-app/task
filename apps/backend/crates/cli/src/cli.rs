@@ -387,12 +387,15 @@ pub enum TasksCommand {
         status: Option<String>,
         #[command(flatten)]
         fields: TaskFieldArgs,
+        /// Show the task to members only (in a public project, hides it from people who are not signed in)
+        #[arg(long)]
+        members_only: bool,
     },
     /// Create many tasks at once from a JSON array (all or none)
     ///
     /// Each element takes the same names and values as `tasks create`: title, description,
     /// priority, status, labels, assignees, parent, soft_deadline, hard_deadline,
-    /// planned_start, estimate, progress, milestone, sprint, type. Every name is resolved before
+    /// planned_start, estimate, progress, milestone, sprint, type, members_only. Every name is resolved before
     /// anything is sent; the first one that cannot be resolved stops the command with
     /// `tasks[i]: ...` (i is 0-based).
     BulkCreate {
@@ -469,6 +472,9 @@ pub enum TasksCommand {
         /// Project key when using UUID (default: `project` in .koyori-task.yaml)
         #[arg(long)]
         project: Option<String>,
+        /// Show the comment to members only (in a public project, hides it from people who are not signed in)
+        #[arg(long)]
+        members_only: bool,
     },
     /// List the comments of a task, oldest first (replies are indented under their parent)
     Comments {
@@ -485,6 +491,29 @@ pub enum TasksCommand {
         /// Project key when using UUID (default: `project` in .koyori-task.yaml)
         #[arg(long)]
         project: Option<String>,
+    },
+    /// Show a task or one of its comments to members only, or lift that
+    ///
+    /// In a public project, a task or comment that is not members-only can be read without
+    /// signing in, but a comment stays hidden while its task or, for a reply, its parent comment
+    /// is members-only. Only the creator of the task (the author of the comment) or a project
+    /// admin can change it.
+    #[command(group(clap::ArgGroup::new("visibility").required(true).multiple(false)))]
+    Visibility {
+        /// Task ref (KEY-N or UUID)
+        task_ref: String,
+        /// Project key when using UUID (default: `project` in .koyori-task.yaml)
+        #[arg(long)]
+        project: Option<String>,
+        /// Comment UUID (see `tasks comments --json`). Changes that comment instead of the task
+        #[arg(long)]
+        comment: Option<uuid::Uuid>,
+        /// Show it to members only
+        #[arg(long, group = "visibility")]
+        members_only: bool,
+        /// Show it to everyone who can read the project
+        #[arg(long, group = "visibility")]
+        no_members_only: bool,
     },
     /// Pull requests linked to a task
     Pr {

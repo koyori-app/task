@@ -201,7 +201,8 @@ http / https の絶対 URL を持つリンクの先頭に、リンク先サイ�
 - 付けないもの: 相対 href（KEY-N、メンション、アプリ内のパス）、`#…`（脚注の戻りリンク）、`mailto:` など http / https 以外、`//…` のプロトコル相対、ドットを含まない host（`localhost`）、IPv6 リテラル、中身の無いリンク、画像を含むリンク（バッジ）。自アプリ宛ての絶対 URL は外部と同じ扱いにする
 - host は WHATWG URL の `hostname`（小文字、punycode）で、ポートと認証情報は捨てる。ラベル 63 文字以下、全長 253 文字以下に合わないものは付けない。backend の `service::favicon::parse_host` と同じ規則である
 - 画像は backend の `GET /v1/favicons/{host}` が取得して配信する（[タスクの基本機能](/dev/features/tasks/core)）。ブラウザは外部サイトを直接読まない。取れない時は backend が汎用アイコンを返すので、client に失敗時の処理は無い。backend は全ホップ合わせて 8 秒、64 KiB、利用者ごとに 10 分で 30 host までの取得回数で抑え、超えた分も汎用アイコンを返す（上限の理由はタスクの基本機能の決定事項）
-- options を持たないので、キャッシュキーと `RenderOptions` は変わらない。rehype 層へ足しただけで旧 HTML のキャッシュは失効する
+- `renderDescription` の `linkFavicons: false` を渡した描画には favicon を足さない。公開読み取りのタスクの説明がこれを使う。favicon の API が認証を要し、未認証の閲覧者には 401 になるためである
+- プラグインは options を持たず、出さない指定は vfile の `data.kfm.linkFavicons` で受ける。この値はキャッシュキーにも載るので、同じ本文の favicon の有る HTML と無い HTML を取り違えない。rehype 層へ足しただけで旧 HTML のキャッシュは失効する
 - 見た目は `rehype-kfm-link-favicon/style.css`（`img.kfm-link-favicon`）を呼び出し側が import して当てる
 
 ## コードの抜粋（remark-kfm-permalink）
@@ -338,7 +339,7 @@ fingerprint は plugin 列と sanitize スキーマから導出するので、�
 
 入力長の上限は、呼び出し側が `renderDescription` を呼ぶ前に敷く。renderDescription の CPU も L1 キャッシュのメモリも本文長に比例するので、サーバーに上限の無い入力を入れない。超過すると `descriptionHtml: null` などでプレーンテキスト表示になり、エラーは出さない。値は[描画する箇所](#描画する箇所)の表のとおりである。
 
-タスク詳細は backend の保存上限 `payload::tasks::MAX_DESCRIPTION_LEN`（100,000）に手で合わせており、backend は code point、フロントエンドは UTF-16 単位で数える。内部エンドポイント、ドキュメント詳細、コメントは 65,536（GitHub issue 本文の上限と同値）のままである。コメントの長さは backend が制限しないので、上限を超えるコメントも保存はでき、表示だけがプレーンになる。
+タスク詳細は backend の保存上限 `payload::tasks::MAX_DESCRIPTION_LEN`（100,000）に手で合わせており、backend は code point、フロントエンドは UTF-16 単位で数える。内部エンドポイント、ドキュメント詳細、コメントは 65,536（GitHub issue 本文の上限と同値）のままである。コメントは backend の保存上限 `payload::task_comments::MAX_COMMENT_LEN` と同じ値で、フロントエンドも code point で数える。上限を設ける前に保存した長いコメントは、表示だけがプレーンになる。
 
 ### backend からの取得の時間上限
 
@@ -385,7 +386,7 @@ scope 付き描画では脚注 id（`fn-*` / `fnref-*`）に加え、`footnote-l
 コメントとレビュー指摘は、画面に並ぶ本文をまとめて送る。
 
 - 受け取るのは `{ items: [{ description, scope, profile?, tenant?, mentions?, currentUserId? }] }` で、返すのは入力と同じ順の `{ items: [{ html }] }` である。`profile` は `comment` だけを受ける
-- 件数は 32 件まで（超えれば `422`）、本文の合計は 65,536 文字まで（超えれば `413`）。入口の確認（`411` / `413` / `401`）は一件の形と同じである
+- 件数は 32 件まで（超えれば `422`）、本文の合計は code point で数えて 65,536 文字まで（超えれば `413`）。入口の確認（`411` / `413` / `401`）は一件の形と同じである
 - 各要素の `tenant` と `mentions` は一件の形と同じ規則で検査する。`mentions` はチップの画像（`avatar_url`）も受ける。`currentUserId` は UUID だけを受ける
 - `scope` が `[A-Za-z0-9_-]{1,64}` に合わない要素と空の本文は、その要素だけ `html: null` にする
 - 要素は順に描く。描画の結果は一件の形と同じ L1 キャッシュに載る

@@ -190,7 +190,24 @@ task tasks create --project TASK --title 直す \
 task tasks update TASK-181 --progress 40 --sprint week-40 --add-label bug
 task tasks update TASK-181 --clear-sprint --archive
 task tasks update TASK-181 --type バグ        # 種別は 1 つだけ。外すときは --clear-type
+task tasks create --project TASK --title 脆弱性を直す --members-only  # メンバーだけに見せる
+task tasks comment TASK-181 "社内の事情" --members-only
 ```
+
+公開プロジェクトでは、`--members-only` を付けずに作ったタスクとコメントは未認証の人から読める。
+付けると、メンバーだけに見せる。
+タスクがメンバーのみのとき、そのコメントは未認証の人から読めない。返信は、親のコメントがメンバーのみのときも読めない。
+後から切り替えるときは `tasks visibility` を使う。
+
+```bash
+task tasks visibility TASK-181 --members-only       # タスクをメンバーだけに見せる
+task tasks visibility TASK-181 --no-members-only    # 誰にでも見せる
+task tasks visibility TASK-181 --members-only --comment <コメントの UUID>
+```
+
+`--members-only` と `--no-members-only` のどちらか 1 つが要る。コメントの UUID は `tasks comments --json` の
+`id` で得る。切り替えられるのは、タスクの作成者（コメントは投稿者）か、プロジェクトの Admin 以上である。
+ほかの人が切り替えると API が断り、終了コード 4 で終わる。
 
 `tasks create` は作ったタスクのキーと画面の URL を、`--json` なしなら `TASK-532<TAB>https://…/tasks/TASK-532` の
 1 行で出す。`--json` は今までの項目の前に `key` と `url` を足した形で出す。`url` は `api_url` が
@@ -206,13 +223,15 @@ cat tasks.json | task tasks bulk-create --project TASK -
 
 `FILE` は JSON 配列（`-` で標準入力。1〜100 件）。各要素は `tasks create` のフラグと同じ名前・値で、
 UUID でなく名前で書ける。`description_file` は無く、未知のキーは断る。
+`members_only` は `--members-only` にあたる真偽値で、省くと false になる。
 
 ```json
 [
   { "title": "起票", "description": "本文", "priority": "high", "status": "Todo",
     "labels": ["bug"], "assignees": ["yupix"], "parent": "TASK-480",
     "soft_deadline": "2026-09-30", "hard_deadline": "2026-10-31", "planned_start": "2026-09-01",
-    "estimate": 60, "progress": 0, "milestone": "v1", "sprint": "week-40", "type": "バグ" }
+    "estimate": 60, "progress": 0, "milestone": "v1", "sprint": "week-40", "type": "バグ",
+    "members_only": true }
 ]
 ```
 

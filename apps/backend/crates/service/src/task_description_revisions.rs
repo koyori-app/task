@@ -179,6 +179,8 @@ pub async fn delete_revision(
 ) -> Result<(), AppError> {
     let db = db.conn();
     let txn = db.begin().await?;
+    // 操作者の行はタスク行より先に取る（強制削除の「利用者の行 → タスク行」と同じ向き）
+    crate::user_guard::ensure_active_actor(&txn, actor_id).await?;
     // update_task と同じくタスク行だけを取り、版の追加と最新の判定を直列にする
     let task = tasks::Entity::find_by_id(task_id)
         .filter(tasks::Column::ProjectId.eq(project_id))

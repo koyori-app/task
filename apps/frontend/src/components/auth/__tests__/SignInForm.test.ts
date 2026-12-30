@@ -248,7 +248,7 @@ describe('SignInForm のパスワード変更の案内', () => {
           const url = typeof req === 'string' ? req : req.url;
           if (new URL(url, 'http://localhost').pathname.endsWith('/v1/auth/oauth/providers')) {
             return jsonResponse({
-              providers: [{ provider: 'github', requires_instance_url: false, sign_in: true }],
+              providers: [{ provider: 'github', sign_in: true }],
             });
           }
           return jsonResponse({ message: 'not-found' }, 404);
@@ -278,7 +278,7 @@ describe('SignInForm のパスワード変更の案内', () => {
           const url = typeof req === 'string' ? req : req.url;
           if (new URL(url, 'http://localhost').pathname.endsWith('/v1/auth/oauth/providers')) {
             return jsonResponse({
-              providers: [{ provider: 'github', requires_instance_url: false, sign_in: true }],
+              providers: [{ provider: 'github', sign_in: true }],
             });
           }
           return jsonResponse({ message: 'not-found' }, 404);

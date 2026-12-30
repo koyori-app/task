@@ -12,6 +12,7 @@ import {
   moveSelectOptionRow,
   OPTION_IN_USE_PREFIX,
   parseSelectOptions,
+  selectOptionsError,
   toSelectOptionRows,
   type CustomFieldSelectOption,
   type CustomFieldType,
@@ -107,9 +108,9 @@ const form = useForm({
         });
       } else {
         const options = parseSelectOptions(value.optionsText);
-        if (value.fieldType === 'select' && options.length === 0) {
-          formError.value = '選択肢を1行に1つ以上入力してください';
-          return;
+        if (value.fieldType === 'select') {
+          formError.value = selectOptionsError(options);
+          if (formError.value) return;
         }
         await createMutation.mutateAsync({
           params: { path: { tenant_id: props.tenantId, project_id: props.projectId } },
@@ -390,7 +391,9 @@ async function confirmDelete() {
           </template>
         </form.Field>
 
-        <p v-if="formError" role="alert" class="text-sm text-destructive">{{ formError }}</p>
+        <p v-if="formError" role="alert" class="text-sm break-words text-destructive">
+          {{ formError }}
+        </p>
       </form>
       <template #actions>
         <Button

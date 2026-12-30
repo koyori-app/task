@@ -9,6 +9,8 @@ entity = { path = "../entity" }
 anyhow = { workspace = true }
 service = { path = "../service" }
 apalis = { version = "1.2.0", features = ["limit", "retry", "tracing"] }
+# `job::WideEvents` が実装する `BackendConfig`・`WireFormatBackend` は、apalis が再公開しない
+apalis-core = "1.4.0"
 apalis-postgres = { version = "1.1.0", default-features = false, features = ["migrate", "tokio-comp"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 futures = "0.3"

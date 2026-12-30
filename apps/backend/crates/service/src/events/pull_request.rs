@@ -91,7 +91,7 @@ pub async fn dispatch<C: ConnectionTrait>(
             lock_review_findings(txn, review.pull_request_id).await?;
             let mut candidates = Vec::with_capacity(2);
             // 未対応から抜けた遷移だけが、最後の 1 件になりうる
-            if matches!(from, FindingState::Open | FindingState::Fixing)
+            if from.awaits_fix()
                 && matches!(
                     to,
                     FindingState::Fixed | FindingState::Deferred | FindingState::Rejected
@@ -140,7 +140,7 @@ async fn lock_review_findings<C: ConnectionTrait>(
     Ok(())
 }
 
-/// 同じ PR の全ラウンドに未対応（open / fixing）が無ければ、確認待ち（fixed）の件数。
+/// 同じ PR の全ラウンドに未対応（open / fixing / help_wanted）が無ければ、確認待ち（fixed）の件数。
 /// 未対応が残っていれば 0。[`lock_review_findings`] を取った後の別の文で読む。
 async fn ready_for_recheck_count<C: ConnectionTrait>(
     txn: &C,
@@ -157,10 +157,7 @@ async fn ready_for_recheck_count<C: ConnectionTrait>(
         .into_tuple()
         .all(txn)
         .await?;
-    if counts
-        .iter()
-        .any(|(state, _)| matches!(state, FindingState::Open | FindingState::Fixing))
-    {
+    if counts.iter().any(|(state, _)| state.awaits_fix()) {
         return Ok(0);
     }
     Ok(counts

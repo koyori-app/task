@@ -10,18 +10,25 @@ pub mod github_webhook;
 pub mod notification_email;
 pub mod notification_retention;
 pub mod password_reset_email;
+pub mod retry_delay;
 pub mod review_summary;
 pub mod supervise;
 pub mod tenant_invitation_email;
+pub mod tenant_invitation_retention;
 pub mod verification_email;
 pub mod webhook_delivery;
+pub mod worker;
 
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use apalis::layers::retry::{Policy, RetryPolicy};
-use apalis::prelude::{BackendExt, BackoffConfig, PollWith, Strategy, Task, TaskBuilder};
-use apalis_postgres::{PgPool, PostgresStorage, Pubsub};
+use apalis::prelude::{
+    Backend, BackendExt, BackoffConfig, PollWith, Strategy, Task, TaskBuilder, TaskId,
+    WorkerContext,
+};
+use apalis_core::backend::{BackendConfig, WireFormatBackend};
+use apalis_postgres::{Config, PgPool, PostgresStorage, Pubsub};
 
 use common::settings::Settings;
 
@@ -29,6 +36,7 @@ pub use already_registered_email::{AlreadyRegisteredEmailJob, AlreadyRegisteredE
 pub use github_issue_sync::{GithubIssueSyncJob, GithubIssueSyncStorage};
 pub use github_webhook::{GithubWebhookJob, GithubWebhookStorage};
 pub use password_reset_email::{PasswordResetEmailJob, PasswordResetEmailStorage};
+pub use retry_delay::RetryDelayLayer;
 pub use review_summary::{ReviewSummaryJob, ReviewSummaryStorage};
 pub use tenant_invitation_email::{TenantInvitationEmailJob, TenantInvitationEmailStorage};
 pub use verification_email::{QUEUE_NAME, VerificationEmailJob, VerificationEmailStorage};
@@ -133,47 +141,114 @@ pub fn new_task_after<Args>(args: Args, delay: Duration) -> Task<Args> {
         .build()
 }
 
-/// `max_attempts` を試行の上限として守る再試行の方針。
+/// ジョブを積んだ時刻（Unix ミリ秒）。タスク ID は積むときに作る ULID で、試行をまたいで変わらない。
+fn enqueued_at_ms(task_id: &TaskId) -> Result<u64, anyhow::Error> {
+    Ok(task_id
+        .as_ulid()
+        .ok_or_else(|| anyhow::anyhow!("task id {task_id} is not a ULID"))?
+        .timestamp_ms())
+}
+
+/// 7 本のキューに共通の storage の設定。
 ///
-/// apalis 1.x の `max_attempts` は、DB から行を取り直す条件にしか使われない。`RetryPolicy` は
-/// これを見ず、1.0.0-rc.8 までの「各試行の後に上限へ達した行を Killed にして止める」処理も無い。
-/// 包まなければ、`retries(n)` の n が許す回数（n + 1 回）まで、上限を越えて走る。
-/// 失敗した試行の番号が `max_attempts` に達したら、内側の方針に関わらず再試行しない。
-#[derive(Clone, Debug)]
-pub struct AttemptLimit<P>(P);
+/// 取得は 1 行にする。apalis は実行の枠が 1 つ空くたびに `batch_size` 行を掴み、すぐに
+/// 走らせない行も `Queued` で持つ。孤児回収と世代の後片付けは、その行の回数も増やして戻すので、
+/// まとめて取ると、1 度も走っていない行が上限で打ち切られる。1 行なら、取った行はすぐ実行に入る
+/// （試験 `worker_claims_only_rows_it_runs`・`waiting_row_keeps_last_attempt_across_stop`）。
+///
+/// 例外は、取得の確定（行が `Queued` になる COMMIT）からハンドラーの開始までに世代が終わる場合で、
+/// 走っていない 1 行の回数が孤児回収で 1 増える。正常停止の合図がこの間に重なったとき、
+/// プロセスが強制終了されたとき、COMMIT の応答を接続断で受け取れずに世代が終わったときである。
+/// apalis を変えないと塞げないので残す（仕様書 `docs/dev/design/email-verification-flow.md`）。
+///
+/// apalis は取得のたびにこの `batch_size` を読む。同じ値の 4 倍を、ロックと完了を運ぶ
+/// チャネルの大きさにも使うが、そちらは [`WideEvents`] が切り離す
+pub fn storage_config(queue: &str) -> Config {
+    Config::default().queue(queue).batch_size(CLAIM_SIZE)
+}
 
-impl<P, T, Res, Err> Policy<Task<T>, Res, Err> for AttemptLimit<P>
-where
-    P: Policy<Task<T>, Res, Err>,
-{
-    type Future = P::Future;
+/// 1 回の取得で掴む行の数
+const CLAIM_SIZE: usize = 1;
 
-    fn retry(&mut self, req: &mut Task<T>, result: &mut Result<Res, Err>) -> Option<Self::Future> {
-        let max_attempts = req.ctx().max_attempts().unwrap_or(DEFAULT_MAX_ATTEMPTS);
-        if result.is_err() && max_attempts <= req.attempt() {
-            return None;
-        }
-        self.0.retry(req, result)
+/// チャネルのバッファを決めるために、`middleware` の間だけ設定に入れる値。
+/// apalis はこの 4 倍をバッファにする。futures-channel の上限（`usize::MAX >> 2`）より小さい。
+/// 同時実行数に上限の無いワーカーがあるので、実行中の件数が届かない大きさにする
+/// （バッファの分のメモリーは先に取られない）
+const EVENT_CHANNEL_BATCH: usize = usize::MAX >> 5;
+
+/// 取得の件数（設定の `batch_size`）と、ロックと完了を運ぶチャネルの大きさを分ける包み。
+///
+/// apalis はチャネルを `batch_size * 4` 件で作り、停止中は実行中のジョブが終わるまで
+/// チャネルを空にしない。チャネルが実行中の件数より小さいと、完了の送信が待ったままになり、
+/// ワーカーが終わらない。頼っている apalis の性質は 2 つで、版を上げて変われば次の試験が落ちる。
+/// - チャネルの大きさは `middleware` を呼んだ時点の設定で決まる
+///   （`worker_stops_while_rows_wait_behind_full_slots`・`unbounded_worker_stops_with_many_running_jobs`）
+/// - 取得の件数は取得のたびに設定から読む（`worker_claims_only_rows_it_runs`）
+pub struct WideEvents<Args>(PostgresStorage<Args>);
+
+impl<Args> Backend for WideEvents<Args> {
+    type Task = <PostgresStorage<Args> as Backend>::Task;
+    type Error = <PostgresStorage<Args> as Backend>::Error;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut Context<'_>,
+        worker: &WorkerContext,
+    ) -> Poll<Result<(), Self::Error>> {
+        self.0.poll_ready(cx, worker)
     }
 
-    fn clone_request(&mut self, req: &Task<T>) -> Option<Task<T>> {
-        self.0.clone_request(req)
+    fn poll_next(
+        &mut self,
+        cx: &mut Context<'_>,
+        worker: &WorkerContext,
+    ) -> Poll<Option<Result<Self::Task, Self::Error>>> {
+        self.0.poll_next(cx, worker)
+    }
+
+    fn poll_close(
+        &mut self,
+        cx: &mut Context<'_>,
+        worker: &WorkerContext,
+    ) -> Poll<Result<(), Self::Error>> {
+        self.0.poll_close(cx, worker)
     }
 }
 
-/// 失敗した試行を、`max_attempts` に達するまで続けて再試行する。
-pub fn retry_policy() -> AttemptLimit<RetryPolicy> {
-    retry_policy_within(usize::MAX)
+impl<Args> WireFormatBackend for WideEvents<Args> {
+    type Codec = <PostgresStorage<Args> as WireFormatBackend>::Codec;
+    type Compact = <PostgresStorage<Args> as WireFormatBackend>::Compact;
+
+    fn codec(&self) -> &Self::Codec {
+        self.0.codec()
+    }
 }
 
-/// [`retry_policy`] のうち、1 回の取得で再試行する回数を `max_retries` 以下に絞ったもの。
-/// 使い切っていなければ、行は取り直されて続きが走る（それでも `max_attempts` は越えない）。
-pub fn retry_policy_within(max_retries: usize) -> AttemptLimit<RetryPolicy> {
-    AttemptLimit(RetryPolicy::retries(max_retries))
+impl<Args> BackendConfig for WideEvents<Args> {
+    type Args = Args;
+    type Id = <PostgresStorage<Args> as BackendConfig>::Id;
+    type Kind = <PostgresStorage<Args> as BackendConfig>::Kind;
+    type Config = Config;
+    type Layer = <PostgresStorage<Args> as BackendConfig>::Layer;
+
+    fn config(&self) -> &Self::Config {
+        self.0.config()
+    }
+
+    fn middleware(&mut self, worker: &mut WorkerContext) -> Self::Layer {
+        let claim = self.0.config().clone();
+        let wide = claim.clone().batch_size(EVENT_CHANNEL_BATCH);
+        // with_config は値を取る。clone は受信側を持たないので、置き場としてだけ使う
+        let placeholder = self.0.clone();
+        let mut storage = std::mem::replace(&mut self.0, placeholder).with_config(wide);
+        let layer = storage.middleware(worker);
+        self.0 = storage.with_config(claim);
+        layer
+    }
 }
 
 /// ワーカーの backend の型。storage に、INSERT の通知と定期の poll を束ねた戦略を足したもの。
-pub type WorkerBackend<Args> = PollWith<PostgresStorage<Args>, Strategy>;
+pub type WorkerBackend<Args> = PollWith<WideEvents<Args>, Strategy>;
 
 /// ワーカーが使う backend を組む。INSERT の通知（LISTEN）で即座に起き、通知を取りこぼしても
 /// `poll_interval` を基準に（空振りが続けば伸ばしながら）poll で拾う。
@@ -188,7 +263,7 @@ pub fn worker_backend<Args>(
             storage.config().queue.to_string(),
         ))
         .interval_with_backoff(poll_interval, BackoffConfig::default());
-    storage.clone().poll_with_strategy(strategy)
+    WideEvents(storage.clone()).poll_with_strategy(strategy)
 }
 
 pub async fn setup_verification_email_storage(
@@ -243,6 +318,11 @@ pub async fn setup_tenant_invitation_email_storage(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_config_claims_one_row() {
+        assert_eq!(storage_config("q").batch_size, 1);
+    }
 
     #[test]
     fn new_task_caps_attempts() {

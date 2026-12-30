@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use apalis::prelude::{BoxDynError, Data, TaskSink};
-use apalis_postgres::{Config, PgPool, PostgresStorage};
+use apalis_postgres::{PgPool, PostgresStorage};
 use sea_orm::{ConnectionTrait, EntityTrait, QuerySelect, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -42,7 +42,6 @@ use service::github::pr_comments::{
 use crate::JobState;
 
 pub const QUEUE_NAME: &str = "review_summary";
-pub const MAX_RETRIES: usize = 3;
 
 /// キューを見に行く間隔。「更新待ち」フラグの TTL は、この刻みで待たされる時間より
 /// 十分に長くないと、ジョブが走り出す前にフラグが切れて合流が効かなくなる。
@@ -129,7 +128,7 @@ impl ReviewSummaryJob {
 pub type ReviewSummaryStorage = crate::JobStorage<ReviewSummaryJob>;
 
 pub fn build_storage(pool: &PgPool, _settings: &Settings) -> PostgresStorage<ReviewSummaryJob> {
-    PostgresStorage::new(pool).with_config(Config::default().queue(QUEUE_NAME))
+    PostgresStorage::new(pool).with_config(crate::storage_config(QUEUE_NAME))
 }
 
 /// ワーカーが使う backend。INSERT の通知（LISTEN）と、取りこぼしを拾う定期の poll を併用する。
@@ -419,10 +418,10 @@ pub async fn process_with_limits(
     )
     .await?
     else {
-        // 自分の番ではないだけで、失敗ではない。ジョブの再試行に任せると
-        // バックオフが無いぶん数ミリ秒で試行回数を使い切り、「更新待ち」の印だけが
-        // 残って生きたジョブが 1 本も無い状態になる（印の TTL のあいだ、以降の
-        // 遷移は合流で捨てられる）。印を落として積み直し、待つのはキューに任せる
+        // 自分の番ではないだけで、失敗ではない。失敗にして再試行に任せると、
+        // 試行の回数を使い、使い切れば Sentry に出る。待つ間も「更新待ち」の印が
+        // 残るので、以降の遷移は合流で捨てられる。印を落として積み直し、
+        // 待つのはキューに任せる
         tracing::info!(
             project_id = %job.project_id,
             pr = job.pr_number,
@@ -432,30 +431,32 @@ pub async fn process_with_limits(
         return Ok(());
     };
 
-    let result = update_summary(
-        &job,
-        &state,
-        integration.as_ref(),
-        &repo,
-        &repo_key,
-        &limits,
-    )
-    .await;
-
-    if let Err(e) = service::github::review_summary_queue::release_update_lock(
-        &state.redis_client,
-        job.project_id,
-        &repo_key,
-        job.pr_number,
-        &token,
+    // panic でも放す。残すと次の試行が自分のロックを他人のものと見て積み直し、試行の上限が効かない
+    crate::worker::finally_unwind(
+        update_summary(
+            &job,
+            &state,
+            integration.as_ref(),
+            &repo,
+            &repo_key,
+            &limits,
+        ),
+        async {
+            if let Err(e) = service::github::review_summary_queue::release_update_lock(
+                &state.redis_client,
+                job.project_id,
+                &repo_key,
+                job.pr_number,
+                &token,
+            )
+            .await
+            {
+                // 残すと TTL のあいだ後続が全部再試行に回る
+                tracing::warn!(error = %e, project_id = %job.project_id, pr = job.pr_number, "release review summary lock failed");
+            }
+        },
     )
     .await
-    {
-        // 残すと TTL のあいだ後続が全部再試行に回る
-        tracing::warn!(error = %e, project_id = %job.project_id, pr = job.pr_number, "release review summary lock failed");
-    }
-
-    result
 }
 
 /// 「自分の番ではない」ジョブを、少し待ってから積み直す。

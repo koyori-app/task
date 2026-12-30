@@ -3,7 +3,12 @@ import { mount, flushPromises, enableAutoUnmount } from '@vue/test-utils';
 import { VueQueryPlugin, QueryClient } from '@tanstack/vue-query';
 import OAuthButtons from '../OAuthButtons.vue';
 
-type Provider = { provider: string; requires_instance_url: boolean; sign_in: boolean };
+type Provider = {
+  provider: string;
+  instance_url?: string | null;
+  display_name?: string | null;
+  sign_in: boolean;
+};
 
 const jsonResponse = (data: unknown, status = 200) =>
   new Response(JSON.stringify(data), {
@@ -54,23 +59,23 @@ afterEach(() => {
 describe('OAuthButtons', () => {
   it('有効なプロバイダーごとにボタンを描画する', async () => {
     stubProviders([
-      { provider: 'github', requires_instance_url: false, sign_in: true },
-      { provider: 'gitlab', requires_instance_url: false, sign_in: true },
-      { provider: 'gitlab_selfhosted', requires_instance_url: true, sign_in: true },
+      { provider: 'github', sign_in: true },
+      { provider: 'gitlab', sign_in: true },
     ]);
     mountButtons();
     await flushPromises();
 
     expect(bodyButton('GitHub で続ける')).toBeTruthy();
     expect(bodyButton('GitLab で続ける')).toBeTruthy();
-    expect(bodyButton('GitLab (セルフホスト) で続ける')).toBeTruthy();
+    // アイコンは全てのプロバイダーに出す
+    expect(bodyButton('GitHub で続ける')!.querySelector('svg')).toBeTruthy();
   });
 
   it('サインインに使えない連携専用のプロバイダー（PR 承認用の GitHub と Discord）は出さない', async () => {
     stubProviders([
-      { provider: 'github', requires_instance_url: false, sign_in: true },
-      { provider: 'github_app', requires_instance_url: false, sign_in: false },
-      { provider: 'discord', requires_instance_url: false, sign_in: false },
+      { provider: 'github', sign_in: true },
+      { provider: 'github_app', sign_in: false },
+      { provider: 'discord', sign_in: false },
     ]);
     mountButtons();
     await flushPromises();
@@ -82,7 +87,7 @@ describe('OAuthButtons', () => {
   });
 
   it('連携専用のプロバイダーしか無ければ区切りも描画しない', async () => {
-    stubProviders([{ provider: 'github_app', requires_instance_url: false, sign_in: false }]);
+    stubProviders([{ provider: 'github_app', sign_in: false }]);
     mountButtons();
     await flushPromises();
 
@@ -99,7 +104,7 @@ describe('OAuthButtons', () => {
   });
 
   it('gitlab.com ボタンで OAuth 開始 URL へフルページ遷移する', async () => {
-    stubProviders([{ provider: 'gitlab', requires_instance_url: false, sign_in: true }]);
+    stubProviders([{ provider: 'gitlab', sign_in: true }]);
     const assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
     mountButtons();
     await flushPromises();
@@ -113,7 +118,7 @@ describe('OAuthButtons', () => {
   });
 
   it('別のタブで既にログインしていれば、OAuth を始めずに戻り先へ進む', async () => {
-    stubProviders([{ provider: 'github', requires_instance_url: false, sign_in: true }], {
+    stubProviders([{ provider: 'github', sign_in: true }], {
       signedIn: true,
     });
     const assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
@@ -129,7 +134,7 @@ describe('OAuthButtons', () => {
   });
 
   it('redirect-after prop を遷移 URL に反映する', async () => {
-    stubProviders([{ provider: 'github', requires_instance_url: false, sign_in: true }]);
+    stubProviders([{ provider: 'github', sign_in: true }]);
     const assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
     mountButtons({ redirectAfter: '/dashboard' });
     await flushPromises();
@@ -143,7 +148,7 @@ describe('OAuthButtons', () => {
   });
 
   it('error-redirect-after prop を遷移 URL に反映する', async () => {
-    stubProviders([{ provider: 'gitlab', requires_instance_url: false, sign_in: true }]);
+    stubProviders([{ provider: 'gitlab', sign_in: true }]);
     const assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
     mountButtons({ errorRedirectAfter: '/signin' });
     await flushPromises();
@@ -156,36 +161,52 @@ describe('OAuthButtons', () => {
     );
   });
 
-  it('self-hosted は URL 未入力ではボタンを無効化し遷移しない', async () => {
-    stubProviders([{ provider: 'gitlab_selfhosted', requires_instance_url: true, sign_in: true }]);
+  const SELF_HOSTED: Provider[] = [
+    {
+      provider: 'gitlab_selfhosted',
+      instance_url: 'https://gitlab.example.com',
+      display_name: '社内 GitLab',
+      sign_in: true,
+    },
+    {
+      provider: 'gitlab_selfhosted',
+      instance_url: 'https://gitlab.example.org',
+      display_name: 'gitlab.example.org',
+      sign_in: true,
+    },
+    {
+      provider: 'forgejo',
+      instance_url: 'https://example.org/git',
+      display_name: 'Koyori Forgejo',
+      sign_in: true,
+    },
+  ];
+
+  it('self-hosted は URL の入力欄を出さず、instance ごとのボタンを表示名で出す', async () => {
+    stubProviders(SELF_HOSTED);
+    const wrapper = mountButtons();
+    await flushPromises();
+
+    expect(wrapper.find('input').exists()).toBe(false);
+    expect(wrapper.findAll('button').map((b) => b.text())).toEqual([
+      '社内 GitLab で続ける',
+      'gitlab.example.org で続ける',
+      'Koyori Forgejo で続ける',
+    ]);
+  });
+
+  it('ボタンを押すと、その instance の URL を付けて開始する', async () => {
+    stubProviders(SELF_HOSTED);
     const assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
     mountButtons();
     await flushPromises();
 
-    const button = bodyButton('GitLab (セルフホスト) で続ける');
-    expect(button?.disabled).toBe(true);
-    button!.click();
-    await flushPromises();
-    await flushPromises();
-    expect(assignSpy).not.toHaveBeenCalled();
-  });
-
-  it('self-hosted は instance_url を encode して付与する', async () => {
-    stubProviders([{ provider: 'gitlab_selfhosted', requires_instance_url: true, sign_in: true }]);
-    const assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
-    const wrapper = mountButtons();
-    await flushPromises();
-
-    await wrapper.find('input[type="url"]').setValue('https://gitlab.example.com');
-
-    const button = bodyButton('GitLab (セルフホスト) で続ける');
-    expect(button?.disabled).toBe(false);
-    button!.click();
+    bodyButton('gitlab.example.org で続ける')!.click();
     await flushPromises();
     await flushPromises();
 
     expect(assignSpy).toHaveBeenCalledWith(
-      '/api/v1/auth/oauth/gitlab_selfhosted?redirect_after=%2F&error_redirect_after=%2F&instance_url=https%3A%2F%2Fgitlab.example.com',
+      '/api/v1/auth/oauth/gitlab_selfhosted?redirect_after=%2F&error_redirect_after=%2F&instance_url=https%3A%2F%2Fgitlab.example.org',
     );
   });
 });

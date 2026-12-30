@@ -163,6 +163,8 @@ async function renderDescriptionFor(
   description: string,
   task: TaskDetail,
   tenantDisplayId: string,
+  // 公開の画面は favicon を出さない（favicon の API が認証を要するため）
+  linkFavicons = true,
 ): Promise<{ descriptionHtml: string | null; descriptionSource: string | null }> {
   if (!description || description.length > MAX_DESCRIPTION_LENGTH) {
     return { descriptionHtml: null, descriptionSource: null };
@@ -174,6 +176,7 @@ async function renderDescriptionFor(
         taskRef: { tenant: tenantDisplayId },
         mentions: task.mentions ?? {},
         mentionTenant: tenantDisplayId,
+        linkFavicons,
       }),
       descriptionSource: description,
     };
@@ -272,7 +275,12 @@ export async function data(pageContext: PageContextServer): Promise<Data> {
         tenantId: body.tenant_id,
         projectId: body.project_id,
       };
-      const rendered = await renderDescriptionFor(body.description ?? '', body, tenantDisplayId);
+      const rendered = await renderDescriptionFor(
+        body.description ?? '',
+        body,
+        tenantDisplayId,
+        false,
+      );
       return { mode: 'public', route, resolved, task: body, publicAccess, ...rendered };
     } catch (error) {
       console.error('[task-description-data] SSR public task failed', error);
@@ -310,7 +318,12 @@ export async function data(pageContext: PageContextServer): Promise<Data> {
       tenantId: project.tenant_id,
       projectId: project.id,
     };
-    const rendered = await renderDescriptionFor(task.description ?? '', task, tenantDisplayId);
+    const rendered = await renderDescriptionFor(
+      task.description ?? '',
+      task,
+      tenantDisplayId,
+      false,
+    );
     return { mode: 'public', route, resolved, task, publicAccess, ...rendered };
   } catch (error) {
     console.error('[task-description-data] SSR public project failed', error);

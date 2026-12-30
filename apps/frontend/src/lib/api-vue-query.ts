@@ -1,6 +1,6 @@
 import createFetchClient, { type Middleware } from 'openapi-fetch';
 import { createClient } from '@koyori-app/openapi-vue-query';
-import { computed, ref, toValue, type MaybeRefOrGetter } from 'vue';
+import { computed, ref, shallowReactive, toValue, type MaybeRefOrGetter } from 'vue';
 import { useInfiniteQuery, useQuery } from '@tanstack/vue-query';
 import type { paths } from '@/generated/api';
 import type { ProjectUuid, TenantUuid } from '@/lib/api-ids';
@@ -18,6 +18,8 @@ export const MY_INVITATIONS_PATH = '/v1/invitations' as const;
 const MY_INVITATIONS_PAGE_SIZE = 20;
 const TENANT_AUDIT_LOGS_PATH = '/v1/tenants/{tenant_id}/audit-logs' as const;
 const TENANT_AUDIT_LOGS_PAGE_SIZE = 50;
+export const TENANT_INVITATIONS_PATH = '/v1/tenants/{tenant_id}/invitations' as const;
+const TENANT_INVITATIONS_PAGE_SIZE = 20;
 
 export const LIST_PROJECTS_PATH = '/v1/tenants/{tenant_id}/projects' as const;
 export const TASK_SEARCH_PATH =
@@ -35,22 +37,73 @@ export const SESSION_EXPIRED_REDIRECT_DELAY_MS = 2_000;
 /** 操作中の 401 でセッション切れを検知したか。レイアウトが「セッションが切れました」を出す。 */
 export const sessionExpired = ref(false);
 
+/** /signin への移動を、未保存を持つ画面が止めている間だけ真。レイアウトが文言を出し分ける。 */
+export const sessionRedirectOnHold = ref(false);
+
 /** 公開タスクの画面を表示中か。旧画面の遅れた 401 で転送を予約しないために見る。 */
 export const publicViewActive = ref(false);
 
-let sessionExpiredRedirect: ReturnType<typeof setTimeout> | null = null;
+// 登録と解除を computed が追えるように reactive にする（レイアウトが画面の差し替えを見直す）
+const sessionRedirectHolds = shallowReactive(new Set<() => boolean>());
+// 移動の予約はこの 1 つだけ。ミドルウェアも useAuthSession も redirectToSignIn を通す
+let sessionRedirectTimer: ReturnType<typeof setTimeout> | undefined;
+let sessionRedirectUrl: () => string = () => '/signin';
 
-/** 予約済みのサインイン画面への転送と表示を解除する（公開画面へ移ったとき）。 */
-export function cancelSessionExpiredRedirect() {
-  if (sessionExpiredRedirect !== null) {
-    clearTimeout(sessionExpiredRedirect);
-    sessionExpiredRedirect = null;
-  }
-  sessionExpired.value = false;
+/**
+ * セッション切れの /signin への自動の移動を、`hold` が真を返す間は止める。返り値で登録を外す。
+ * 未保存を持ち、サインインし直せば保存できる画面（共同編集）が、mount から unmount まで登録する。
+ */
+export function holdSessionRedirect(hold: () => boolean): () => void {
+  sessionRedirectHolds.add(hold);
+  return () => {
+    sessionRedirectHolds.delete(hold);
+  };
+}
+
+/** 移動を止める画面が今あるか。 */
+export function sessionRedirectHeld(): boolean {
+  return [...sessionRedirectHolds].some((hold) => hold());
 }
 
 /**
- * 操作中の API が「セッションが無い」401 を返したら、表示を出して /signin へ送る。
+ * セッション切れを表示し、`delay` ms 後に `url()` へ移動する。止める画面がある間は
+ * 移動せずに見直しを続ける。予約が既にあれば足さず、行き先だけを後の呼び出しのものに替える
+ * （共同編集の 401 の後で /me が半認証と分かれば、/signin でなく 2FA の画面へ送る）。
+ */
+export function redirectToSignIn(url: () => string, delay: number): void {
+  sessionExpired.value = true;
+  sessionRedirectOnHold.value = sessionRedirectHeld();
+  sessionRedirectUrl = url;
+  if (sessionRedirectTimer !== undefined) return;
+  const check = () => {
+    sessionRedirectTimer = undefined;
+    if (!sessionExpired.value) return;
+    sessionRedirectOnHold.value = sessionRedirectHeld();
+    if (sessionRedirectOnHold.value) {
+      sessionRedirectTimer = setTimeout(check, SESSION_EXPIRED_REDIRECT_DELAY_MS);
+      return;
+    }
+    window.location.assign(sessionRedirectUrl());
+  };
+  sessionRedirectTimer = setTimeout(check, delay);
+}
+
+/** 認証の通った応答を見た。セッション切れの表示を戻し、予約した移動を取り消す。 */
+export function sessionRestored(): void {
+  clearTimeout(sessionRedirectTimer);
+  sessionRedirectTimer = undefined;
+  sessionRedirectOnHold.value = false;
+  sessionExpired.value = false;
+}
+
+/** 予約済みのサインイン画面への転送と表示を解除する（公開画面へ移ったとき）。 */
+export function cancelSessionExpiredRedirect(): void {
+  sessionRestored();
+}
+
+/**
+ * 操作中の API が「セッションが無い」401 を返したら、表示を出して /signin へ送る
+ * （未保存を持つ画面が止めている間は送らない）。
  * ログイン失敗（invalid-credentials / invalid-2fa-code）や、/me 自身（useAuthSession が扱う）は
  * 本文で区別して対象外にする。
  */
@@ -67,11 +120,7 @@ export const sessionExpiredMiddleware: Middleware = {
       return undefined;
     // /auth/2fa は 401 を自分で「セッション切れ」として見せる
     if (['/signin', '/signup', '/auth/2fa'].includes(window.location.pathname)) return undefined;
-    sessionExpired.value = true;
-    sessionExpiredRedirect = setTimeout(
-      () => window.location.assign('/signin'),
-      SESSION_EXPIRED_REDIRECT_DELAY_MS,
-    );
+    redirectToSignIn(() => '/signin', SESSION_EXPIRED_REDIRECT_DELAY_MS);
     return undefined;
   },
 };
@@ -303,6 +352,35 @@ export function useTenantAuditLogsQuery(
       });
       if (!response.ok || !data) {
         throw Object.assign(new Error(error?.message ?? 'Audit logs unavailable'), {
+          status: response.status,
+        });
+      }
+      return data;
+    },
+    getNextPageParam: (lastPage) => lastPage.next_cursor || undefined,
+    retry: false,
+    enabled: () => toValue(options?.enabled) ?? true,
+  });
+}
+
+export function useTenantInvitationsQuery(
+  tenantId: string,
+  options?: { enabled?: MaybeRefOrGetter<boolean> },
+) {
+  const path = { tenant_id: tenantId };
+  return useInfiniteQuery({
+    queryKey: ['get', TENANT_INVITATIONS_PATH, { params: { path } }],
+    initialPageParam: null as string | null,
+    queryFn: async ({ pageParam, signal }) => {
+      const { data, error, response } = await fetchClient.GET(TENANT_INVITATIONS_PATH, {
+        params: {
+          path,
+          query: { limit: TENANT_INVITATIONS_PAGE_SIZE, cursor: pageParam ?? undefined },
+        },
+        signal,
+      });
+      if (!response.ok || !data) {
+        throw Object.assign(new Error(error?.message ?? 'Tenant invitations unavailable'), {
           status: response.status,
         });
       }

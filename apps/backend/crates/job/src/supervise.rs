@@ -9,11 +9,13 @@
 //! 死んだ世代が掴んでいたジョブも `last_seen` が更新され続けて孤児回収の対象にならない。
 
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::LazyLock;
 use std::time::Duration;
 
 use apalis::prelude::{WorkerContext, WorkerError};
+use futures::FutureExt;
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tracing::{error, info, warn};
@@ -66,7 +68,8 @@ where
         let cause = match outcome {
             Ok(Ok(())) => "exited without error".to_string(),
             Ok(Err(e)) => e.to_string(),
-            Err(e) => e.to_string(),
+            // JoinError を書式化すると panic の文言が出る
+            Err(e) => service::join_error::join_error_cause(&e).to_string(),
         };
         if backoff == INITIAL_BACKOFF {
             error!(worker = %logical_name, generation, cause = %cause, retry_in = ?backoff, "apalis worker stopped; restarting");
@@ -117,6 +120,22 @@ async fn wait_for_shutdown(mut shutdown: watch::Receiver<bool>) {
     while !*shutdown.borrow() {
         if shutdown.changed().await.is_err() {
             break;
+        }
+    }
+}
+
+/// 掃き出しの 1 周を動かし、panic を受け止める。panic したら ERROR を出して `None` を返す。
+/// 受け止めなければ、`tokio::spawn` したループがそこで終わり、再起動まで止まる。
+/// panic の文言は宛先などが混ざりうるので、ログに載せない
+pub async fn catch_tick<T>(sweeper: &'static str, tick: impl Future<Output = T>) -> Option<T> {
+    match AssertUnwindSafe(tick).catch_unwind().await {
+        Ok(value) => Some(value),
+        Err(_) => {
+            error!(
+                sweeper,
+                "sweeper tick panicked; continuing with the next tick"
+            );
+            None
         }
     }
 }
@@ -263,6 +282,14 @@ mod tests {
     async fn generation_failing_after_shutdown_is_not_restarted() {
         let gaps = run_script(vec![Fake::ErrAfterStop], Duration::from_secs(10)).await;
         assert!(gaps.is_empty(), "rebuilt after shutdown: {gaps:?}");
+    }
+
+    #[tokio::test]
+    async fn catch_tick_survives_a_panic_and_runs_the_next_tick() {
+        let panicked: Option<u64> = catch_tick("probe", async { panic!("boom") }).await;
+        assert_eq!(panicked, None);
+        // 1 回の panic の後も、次の周がそのまま動く
+        assert_eq!(catch_tick("probe", async { 7_u64 }).await, Some(7));
     }
 
     #[test]

@@ -40,7 +40,20 @@ RUN pnpm run openapi:generate
 # ブラウザに配る前提の公開値なのでイメージに入ってよい。未指定なら空（送信しない）。
 # install のレイヤーキャッシュを崩さないよう、build の直前で宣言する
 ARG PUBLIC_ENV__SENTRY_DSN=
-RUN pnpm run build
+# sentryVitePlugin がバンドルへ注入する release と、ソースマップの送り先。どれも未指定なら空。
+# .git はビルドコンテキストに無いので、release は SENTRY_RELEASE で渡さないと入らない
+ARG SENTRY_RELEASE=
+ARG SENTRY_ORG=
+ARG SENTRY_PROJECT=
+# token は build-arg だとイメージの履歴に残るので BuildKit の secret で渡す。secret が無ければ
+# 空になり、プラグインは送信しない（ソースマップも作らない）。
+# apps/frontend/.env.sentry-build-plugin はプラグインが読んで環境変数を上書きするので、
+# .dockerignore の **/.env.* を外さないこと
+RUN --mount=type=secret,id=sentry_auth_token,env=SENTRY_AUTH_TOKEN pnpm run build
+# 配布物に .map を残さないことと、渡した release がバンドルに入ったことを確かめる
+RUN if find dist -name '*.map' | grep -q .; then echo 'dist に .map が残っている' >&2; exit 1; fi; \
+    if [ -n "$SENTRY_RELEASE" ] && ! grep -rqF -- "$SENTRY_RELEASE" dist/client; then \
+      echo 'dist/client に SENTRY_RELEASE が入っていない' >&2; exit 1; fi
 
 # 実行時に要る node_modules 。SSR の依存は vite.config.ts の ssr.noExternal で dist/server に
 # 同梱してあり、外部に残しているのは ssr.external の 2 つだけ:

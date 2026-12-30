@@ -82,6 +82,8 @@ jobs:
           - name: frontend
             context: .
             dockerfile: apps/frontend/Dockerfile
+            # Dockerfile の確かめ（release が dist/client に入ること）を PR の時点で動かす
+            build-args: SENTRY_RELEASE=docker-build-check
 
     steps:
       - name: Checkout
@@ -98,6 +100,7 @@ jobs:
           context: ${{ matrix.context }}
           file: ${{ matrix.dockerfile }}
           target: runtime
+          build-args: ${{ matrix.build-args }}
           platforms: linux/amd64
           push: false
           cache-from: type=gha,scope=devbuild-${{ matrix.name }}

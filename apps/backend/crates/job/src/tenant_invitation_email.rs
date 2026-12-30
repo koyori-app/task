@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use apalis::prelude::{BoxDynError, Data};
-use apalis_postgres::{Config, PgPool, PostgresStorage};
+use apalis_postgres::{PgPool, PostgresStorage};
 use sea_orm::{ActiveEnum, EntityTrait};
 use serde::{Deserialize, Serialize};
 use tracing::info;
@@ -48,7 +48,7 @@ pub fn build_storage(
     pool: &PgPool,
     _settings: &Settings,
 ) -> PostgresStorage<TenantInvitationEmailJob> {
-    PostgresStorage::new(pool).with_config(Config::default().queue(QUEUE_NAME))
+    PostgresStorage::new(pool).with_config(crate::storage_config(QUEUE_NAME))
 }
 
 /// ワーカーが使う backend。INSERT の通知（LISTEN）と、取りこぼしを拾う定期の poll を併用する。

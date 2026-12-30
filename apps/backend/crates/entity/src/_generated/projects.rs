@@ -27,6 +27,7 @@ pub struct Model {
     pub is_public: bool,
     pub public_attachments: bool,
     pub public_reviews: bool,
+    pub auto_progress_on_done: bool,
     #[sea_orm(has_many)]
     pub drive_files: HasMany<super::drive_files::Entity>,
     #[sea_orm(has_many)]

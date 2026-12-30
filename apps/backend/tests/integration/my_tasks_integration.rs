@@ -112,6 +112,7 @@ async fn personal_project_owner_is_unique_in_db() {
         is_public: Set(false),
         public_attachments: Set(false),
         public_reviews: Set(false),
+        auto_progress_on_done: Set(false),
     }
     .insert(&app.state.db)
     .await
