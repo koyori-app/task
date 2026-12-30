@@ -7,11 +7,12 @@
 
 use std::panic::PanicHookInfo;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use apalis::layers::WorkerBuilderExt;
-use apalis::prelude::{BoxDynError, Data, TaskSink, WorkerBuilder};
+use apalis::prelude::{Backend, BoxDynError, Data, TaskSink, WorkerBuilder};
 use apalis_postgres::PostgresStorage;
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
 use sentry::protocol::Event;
@@ -30,7 +31,9 @@ const QUEUE_LABEL: &str = "job-panic-probe";
 /// panic の文言に混ぜる宛先。`last_result` にも Sentry の報告にも載ってはならない
 const SECRET: &str = "secret@example.com";
 const DEADLINE: Duration = Duration::from_secs(30);
-/// 上限を越えて走るなら、この間に次の試行が走る（再試行は待たずに即座に走る）
+/// 失敗した試行の後の待ち。キューを見に行く刻み（100ms）より十分に長く取り、待ちが外れれば間隔で分かる
+const RETRY_DELAY: Duration = Duration::from_millis(500);
+/// 上限を越えて走るなら、この間に次の試行が走る（[`RETRY_DELAY`] と取り直しの刻みより長い）
 const SETTLE: Duration = Duration::from_secs(3);
 const WATCHDOG: Duration = Duration::from_secs(240);
 /// 引数がこの値のジョブは panic する
@@ -39,6 +42,8 @@ const PANIC_ARG: u32 = 0;
 #[derive(Default)]
 struct Runs {
     panicking: AtomicUsize,
+    /// panic する試行が始まった時刻
+    panicked_at: Mutex<Vec<Instant>>,
     normal: AtomicUsize,
     /// あれば、正常なジョブは許可を 1 つ受け取るまで終わらない（無ければ 2 秒で終わる）
     gate: Option<Arc<Semaphore>>,
@@ -58,6 +63,10 @@ impl Runs {
 async fn probe(n: u32, runs: Data<Arc<Runs>>) -> Result<(), BoxDynError> {
     if n == PANIC_ARG {
         runs.panicking.fetch_add(1, Ordering::SeqCst);
+        runs.panicked_at
+            .lock()
+            .expect("panicked_at")
+            .push(Instant::now());
         panic!("{SECRET} exploded");
     }
     runs.normal.fetch_add(1, Ordering::SeqCst);
@@ -99,9 +108,9 @@ fn spawn_worker_with(
             let builder = WorkerBuilder::new(ctx)
                 .backend(job::worker_backend(&storage, Duration::from_millis(100)))
                 .data(runs.clone());
-            // 待たずに取り直させる。間隔の表は本番と別に試験する（`job_retry_limit_integration`）
+            // 間隔の表そのものは本番と別に試験する（`job_retry_limit_integration`）
             let (retry_delay, state) = (
-                job::RetryDelayLayer::with_delays(pool.clone(), &[Duration::ZERO]),
+                job::RetryDelayLayer::with_delays(pool.clone(), &[RETRY_DELAY]),
                 state.clone(),
             );
             // `.concurrency` は builder の型を変えるので、枝ごとに組む。
@@ -131,12 +140,16 @@ fn spawn_worker_with(
 }
 
 /// ジョブを 1 件積み、その行の id を返す
-async fn push(
+async fn push<Args, Kind>(
     db: &DatabaseConnection,
-    storage: &mut ProbeStorage,
+    storage: &mut PostgresStorage<Args>,
     queue: &str,
-    arg: u32,
-) -> String {
+    arg: Args,
+) -> String
+where
+    PostgresStorage<Args>: TaskSink<Args, Kind>,
+    <PostgresStorage<Args> as Backend>::Error: std::fmt::Debug,
+{
     let before = job_ids(db, queue).await;
     storage
         .push_task(job::new_task(arg))
@@ -303,6 +316,10 @@ fn run_panicking_job() -> Vec<Event<'static>> {
                     "panic するジョブの試行の回数"
                 );
                 assert_eq!(runs.normal.load(Ordering::SeqCst), 1, "正常なジョブの回数");
+                // panic した試行も、ほかの失敗と同じく間隔を空けて取り直される
+                let started = runs.panicked_at.lock().expect("panicked_at").clone();
+                let gaps: Vec<Duration> = started.windows(2).map(|w| w[1] - w[0]).collect();
+                assert!(gaps.iter().all(|gap| *gap >= RETRY_DELAY), "{gaps:?}");
 
                 let (status, attempts, last_result, done) = job_row(db, &panicking).await;
                 assert_eq!((status.as_str(), attempts), ("Failed", max));
@@ -329,13 +346,20 @@ fn panicking_job_stops_at_max_attempts_and_spares_the_others() {
 #[test]
 fn final_panic_is_reported_once() {
     let events = run_panicking_job();
-    let reports = events
+    let reports: Vec<_> = events
         .iter()
         .filter(|e| {
             e.message.as_deref() == Some(&format!("apalis job failed after retries: {QUEUE_LABEL}"))
         })
-        .count();
-    assert_eq!(reports, 1, "{events:?}");
+        .collect();
+    assert_eq!(reports.len(), 1, "{events:?}");
+    // 報告するのは最後の試行。途中の試行で報告すれば、回数が上限に届かない
+    assert_eq!(
+        reports[0].extra.get("attempts"),
+        Some(&serde_json::json!(job::DEFAULT_MAX_ATTEMPTS)),
+        "{:?}",
+        reports[0]
+    );
     let panic_events: Vec<_> = events
         .iter()
         .filter(|e| {
@@ -579,4 +603,180 @@ async fn exhausted_pending_row_is_failed_without_running() {
     assert_eq!(runs.normal.load(Ordering::SeqCst), 1);
 
     stop_worker(tx, handle).await;
+}
+
+/// 次の文のイベントが出たら panic する tracing の層。本番のジョブの中で、ロックや枠を持った後に
+/// 必ず通るログを目印にして panic させる（本番のコードに試験用の口を足さない）
+struct PanicOnEvent(&'static str);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for PanicOnEvent {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        let mut hit = false;
+        event.record(
+            &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                hit |= field.name() == "message" && format!("{value:?}") == self.0;
+            },
+        );
+        if hit {
+            panic!("{SECRET} exploded at {}", self.0);
+        }
+    }
+}
+
+/// `body` を current_thread のランタイムで動かす。その間 `message` のログが出たら panic する
+/// （購読はスレッドに紐づくので、ワーカーも同じスレッドで動かす）
+fn run_panicking_at(what: &'static str, message: &'static str, body: impl Future<Output = ()>) {
+    use tracing_subscriber::layer::SubscriberExt;
+    let _watchdog = crate::common::watchdog(what, WATCHDOG);
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::registry().with(PanicOnEvent(message)),
+    );
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
+        .block_on(body);
+}
+
+/// 本番と同じ層で `$process` のワーカーを動かす
+macro_rules! spawn_job_worker {
+    ($app:expr, $queue:expr, $storage:expr, $state:expr, $process:expr) => {
+        tokio::spawn(
+            job::worker::with_job_layers(
+                WorkerBuilder::new(format!("{}-worker", $queue))
+                    .backend(job::worker_backend(&$storage, Duration::from_millis(100))),
+                QUEUE_LABEL,
+                job::RetryDelayLayer::with_delays($app.pg_pool.clone(), &[RETRY_DELAY]),
+                $state,
+            )
+            .build($process)
+            .run(),
+        )
+    };
+}
+
+/// 要約のジョブが更新のロックを取った後に panic しても、ロックを放し、試行の上限で Failed になる。
+/// 放さないと次の試行が自分のロックを他人のものと見て、積み直して Done で抜け、上限が効かない
+#[test]
+fn review_summary_panic_releases_the_lock() {
+    run_panicking_at(
+        "要約のジョブの panic でロックが放されること",
+        // 連携の無いプロジェクトで、ロックを取った後の `update_summary` が出すログ
+        "no forge integration; skipping review summary",
+        async {
+            let app = TestApp::new().await;
+            let db = &app.state.db;
+            let queue = format!("job_panic_summary_{}", Uuid::new_v4().simple());
+            let mut storage = PostgresStorage::<job::ReviewSummaryJob>::new(&app.pg_pool)
+                .with_config(job::storage_config(&queue));
+            let project_id = Uuid::new_v4();
+            let pr_number = 1;
+            let id = push(
+                db,
+                &mut storage,
+                &queue,
+                job::ReviewSummaryJob {
+                    project_id,
+                    pr_number,
+                    repo_owner: String::new(),
+                    repo_name: String::new(),
+                    host: String::new(),
+                    host_url: String::new(),
+                },
+            )
+            .await;
+            let handle = spawn_job_worker!(
+                app,
+                queue,
+                storage,
+                job_state(&app),
+                job::review_summary::process
+            );
+
+            let max = i32::try_from(job::DEFAULT_MAX_ATTEMPTS).expect("max attempts");
+            wait_for_row(db, &id, "Failed", max).await;
+            tokio::time::sleep(SETTLE).await;
+            let (status, attempts, last_result, _) = job_row(db, &id).await;
+            assert_eq!((status.as_str(), attempts), ("Failed", max));
+            assert_eq!(last_result, r#"{"Err": "job panicked"}"#);
+            // 連携の無いプロジェクトの鍵のリポジトリは `/`
+            let (_, lock_ttl) = service::github::review_summary_queue::remaining_ttl_secs(
+                &app.state.redis_client,
+                project_id,
+                "/",
+                pr_number,
+            )
+            .await
+            .expect("lock ttl");
+            assert_eq!(lock_ttl, -2, "ロックの鍵は残らない");
+            let requeued = db
+                .query_one_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "SELECT COUNT(*) AS count FROM apalis.jobs \
+                     WHERE job_type = $1 AND convert_from(job, 'UTF8') LIKE $2",
+                    [
+                        job::review_summary::QUEUE_NAME.into(),
+                        format!("%{project_id}%").into(),
+                    ],
+                ))
+                .await
+                .expect("count requeued")
+                .expect("count row")
+                .try_get::<i64>("", "count")
+                .expect("count");
+            assert_eq!(requeued, 0, "ロックの衝突で積み直した行は無い");
+            handle.abort();
+        },
+    );
+}
+
+/// Issue の取り込みのジョブが panic しても、取り込みの枠を返す。
+/// 返さないと、ユーザー自身のやり直しまで枠の TTL のあいだ弾かれる
+#[test]
+fn issue_import_panic_releases_the_slot() {
+    run_panicking_at(
+        "取り込みのジョブの panic で枠が返ること",
+        // GitHub App の無い設定で、枠を持った後の `import_project` が出すログ
+        "github app is not configured; skipping issue import",
+        async {
+            let app = TestApp::new().await;
+            let db = &app.state.db;
+            let redis = &app.state.redis_client;
+            let queue = format!("job_panic_import_{}", Uuid::new_v4().simple());
+            let mut storage = PostgresStorage::<job::GithubIssueSyncJob>::new(&app.pg_pool)
+                .with_config(job::storage_config(&queue));
+            let project_id = Uuid::new_v4();
+            let lock_token = service::github::try_acquire_import_slot(redis, project_id)
+                .await
+                .expect("acquire slot")
+                .expect("free slot");
+            let id = push(
+                db,
+                &mut storage,
+                &queue,
+                job::GithubIssueSyncJob::Import {
+                    project_id,
+                    lock_token: Some(lock_token),
+                },
+            )
+            .await;
+            let mut state = job_state(&app);
+            state.settings.github_app = None;
+            let handle =
+                spawn_job_worker!(app, queue, storage, state, job::github_issue_sync::process);
+
+            let max = i32::try_from(job::DEFAULT_MAX_ATTEMPTS).expect("max attempts");
+            wait_for_row(db, &id, "Failed", max).await;
+            let (_, _, last_result, _) = job_row(db, &id).await;
+            assert_eq!(last_result, r#"{"Err": "job panicked"}"#);
+            assert_eq!(
+                service::github::get_import_slot_token(redis, project_id)
+                    .await
+                    .expect("slot token"),
+                None,
+                "取り込みの枠の鍵は残らない"
+            );
+            handle.abort();
+        },
+    );
 }
