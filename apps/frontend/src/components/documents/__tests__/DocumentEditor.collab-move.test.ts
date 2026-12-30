@@ -423,32 +423,26 @@ describe.each([false, true])(
 
     it('写しへ移した字を消した取り消しの後に分割が届いても、打った分の取り消しで字は増えない', async () => {
       const p = await pair('abcd\n', 'none');
-      // 取り消しの単位をまとめる時間（500 ms）を越えさせ、打つ・消すを別の単位にする
-      let now = new Date().getTime();
-      const wait = () => vi.setSystemTime((now += 5_000));
-      vi.useFakeTimers({ toFake: ['Date'] });
-      try {
-        p.lower().commands.insertContentAt(5, 'x');
-        wait();
-        enterAt(p.upper(), 3);
-        await settle(p);
-        expect(both(p)).toEqual([
-          ['ab', 'cdx'],
-          ['ab', 'cdx'],
-        ]);
-        p.lower().commands.setTextSelection(8);
-        backspace(p.lower());
-        wait();
-        p.lower().commands.undo();
-        enterAt(p.upper(), 6);
-        await settle(p);
-        p.lower().commands.undo();
-        await settle(p);
-        const after = ['ab', 'c', 'dx'];
-        expect(both(p)).toEqual([after, after]);
-      } finally {
-        vi.useRealTimers();
-      }
+      const undoManager = yUndoPluginKey.getState(p.lower().state)!.undoManager;
+      p.lower().commands.insertContentAt(5, 'x');
+      // 打つ・消すを別の取り消しの単位にする（lib0 は Date.now を読み込み時に握るので、偽の時計では分けられない）
+      undoManager.stopCapturing();
+      enterAt(p.upper(), 3);
+      await settle(p);
+      expect(both(p)).toEqual([
+        ['ab', 'cdx'],
+        ['ab', 'cdx'],
+      ]);
+      p.lower().commands.setTextSelection(8);
+      backspace(p.lower());
+      expect(undoManager.undoStack).toHaveLength(2);
+      p.lower().commands.undo();
+      enterAt(p.upper(), 6);
+      await settle(p);
+      p.lower().commands.undo();
+      await settle(p);
+      const after = ['ab', 'c', 'dx'];
+      expect(both(p)).toEqual([after, after]);
     });
 
     it('範囲を消した後に分割が届いても、取り消しの単位の削除を組み直すのは単位ごとに 1 回', async () => {
@@ -1158,38 +1152,33 @@ describe('DocumentEditor: 移した字の取り消し', () => {
       p.lower().commands.insertContentAt(6, 'y');
       if (ime) p.lower().view.dom.dispatchEvent(new CompositionEvent('compositionstart'));
       enterAt(p.upper(), 3);
-      // 取り消しの単位をまとめる時間（500 ms）を越えさせる
-      vi.useFakeTimers({ toFake: ['Date'] });
-      try {
-        vi.setSystemTime(new Date().getTime() + 5_000);
+      // 打った字と、分割を受けて写しへ移す変更を別の取り消しの単位にする（lib0 は Date.now を読み込み時に握るので、偽の時計では分けられない）
+      yUndoPluginKey.getState(p.lower().state)!.undoManager.stopCapturing();
+      await settle();
+      if (ime) {
+        expect(blocks(p.lower())).toEqual(['あいy', 'うえお']);
+        p.lower().view.dom.dispatchEvent(new CompositionEvent('compositionend'));
+        await new Promise((resolve) => setTimeout(resolve, 80));
         await settle();
-        if (ime) {
-          expect(blocks(p.lower())).toEqual(['あいy', 'うえお']);
-          p.lower().view.dom.dispatchEvent(new CompositionEvent('compositionend'));
-          await new Promise((resolve) => setTimeout(resolve, 80));
-          await settle();
-        }
-        const moved = [
-          ['あい', 'うえおy'],
-          ['あい', 'うえおy'],
-        ];
-        const gone = [
-          ['あい', 'うえお'],
-          ['あい', 'うえお'],
-        ];
-        expect(both(p)).toEqual(moved);
-        p.lower().commands.undo();
-        await settle();
-        expect(both(p)).toEqual(gone);
-        p.lower().commands.redo();
-        await settle();
-        expect(both(p)).toEqual(moved);
-        p.lower().commands.undo();
-        await settle();
-        expect(both(p)).toEqual(gone);
-      } finally {
-        vi.useRealTimers();
       }
+      const moved = [
+        ['あい', 'うえおy'],
+        ['あい', 'うえおy'],
+      ];
+      const gone = [
+        ['あい', 'うえお'],
+        ['あい', 'うえお'],
+      ];
+      expect(both(p)).toEqual(moved);
+      p.lower().commands.undo();
+      await settle();
+      expect(both(p)).toEqual(gone);
+      p.lower().commands.redo();
+      await settle();
+      expect(both(p)).toEqual(moved);
+      p.lower().commands.undo();
+      await settle();
+      expect(both(p)).toEqual(gone);
     },
   );
 });
