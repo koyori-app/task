@@ -13,7 +13,7 @@ backend は MCP（Model Context Protocol）のサーバーを `POST /mcp` で公
 Claude Code などの MCP クライアントは、URL と PAT を設定するか、OAuth で接続を許可すると、タスクを読み書きでき、ドライブの Markdown の文書を検索して読める。
 CLI を入れにくい環境で、CLI の代わりに使うためのものである。
 OAuth の認可サーバーも backend が兼ね、claude.ai、Claude Code、ChatGPT、Codex、Hermes Agent からコネクタとして接続できる。
-ツールは 37 個で、タスクを実装する流れで使うもの、レビュー指摘とレビュー済み PR を扱うもの、タスクの一括作成と削除、依存関係、自分のタスク、スプリント、通知、テナントの一覧、ドライブの文書を読むものがある。
+ツールは 39 個で、タスクを実装する流れで使うもの、レビュー指摘とレビュー済み PR を扱うもの、タスクの一括作成と削除、依存関係、自分のタスク、スプリント、通知、テナントの一覧、ドライブの文書を読むものがある。
 
 ## 用語
 
@@ -221,6 +221,10 @@ UTF-8 として読めない本文は `200 The response is not valid UTF-8` を�
 任意の引数のうち `tenant`、`project`、`status`、`priority`、`q`、`sort`、`filter`、`cursor`、`task_type`、`milestone`、`sprint`、`file`、`repo`、`from_repo`、ID、日付は、空文字を省略として読む。
 `title`、`description`、`body`、`summary`、`note` は空文字のまま API へ渡す。
 
+公開プロジェクトでは、`create_task`、`bulk_create_tasks`、`add_task_comment` で作ったタスクとコメントは、`members_only` を true にしない限り未認証の人から読める。
+ただし、タスクがメンバーのみのとき、そのコメントは未認証の人から読めない。返信は、親のコメントがメンバーのみのときも読めない。
+作った後に隠すときと隠すのをやめるときは、タスクなら `set_task_visibility`、コメントなら `set_comment_visibility` を使う。3 つの作成のツールと 2 つの切り替えのツールの説明にも、このことを書いている。
+
 ### テナントの決め方
 
 `whoami`、`get_document`、`list_tenants`、`list_notifications`、`mark_notification_read`、`mark_all_notifications_read` を除く全ツールは引数 `tenant` を受ける。
@@ -352,10 +356,12 @@ MCP のツールが呼ぶコメント一覧とレビューラウンド一覧は�
 | `list_tasks` | `project`、`q`、`is_archived`、`sort`、`limit`、`offset` | `GET …/projects/{project}/tasks` |
 | `search_tasks` | `project`、`q`、`limit`、`offset` | `GET …/tasks/search` |
 | `get_task` | `task`、`project` | `GET …/tasks/{task}` |
-| `create_task` | `project`、`title`、`description`、`status`、`priority`、`parent_task_id`、`labels`、`assignees`、`task_type`、`milestone`、`sprint`、`soft_deadline`、`hard_deadline`、`planned_start_on`、`estimated_minutes` | `POST …/projects/{project}/tasks` |
+| `create_task` | `project`、`title`、`description`、`status`、`priority`、`parent_task_id`、`labels`、`assignees`、`task_type`、`milestone`、`sprint`、`soft_deadline`、`hard_deadline`、`planned_start_on`、`estimated_minutes`、`members_only`。知らない引数は断る | `POST …/projects/{project}/tasks` |
 | `update_task` | `task`、`project`、`title`、`description`、`clear_description`、`status`、`priority`、`progress_pct`、`add_labels`、`remove_labels`、`add_assignees`、`remove_assignees`、`is_archived`、`parent_task_id`、`clear_parent_task_id` | `parent_task_id` が `KEY-N` なら `GET …/tasks/{parent}`、`PUT …/tasks/{task}` |
 | `list_task_comments` | `task`、`project` | `GET …/tasks/{task}/comments` |
-| `add_task_comment` | `task`、`project`、`body`、`parent_comment_id` | `POST …/tasks/{task}/comments` |
+| `add_task_comment` | `task`、`project`、`body`、`parent_comment_id`、`members_only`。知らない引数は断る | `POST …/tasks/{task}/comments` |
+| `set_task_visibility` | `task`、`project`、`members_only`。知らない引数（`comment_id` を含む）は断る | `PUT …/tasks/{task}/visibility` |
+| `set_comment_visibility` | `task`、`project`、`comment_id`（必須）、`members_only` | `PUT …/tasks/{task}/comments/{comment_id}/visibility` |
 | `list_task_pull_requests` | `task`、`project` | `GET …/tasks/{task}/forge` |
 | `link_pull_request` | `task`、`project`、`number`、`closes` | `POST …/tasks/{task}/forge/pull-requests` |
 | `list_review_findings` | `project`、`pr`、`repo`、`state`、`severity` | `GET …/projects/{project}/review-findings` |
@@ -366,7 +372,7 @@ MCP のツールが呼ぶコメント一覧とレビューラウンド一覧は�
 | `update_review_finding` | `project`、`finding_id`、`state`、`note` | `PATCH …/review-findings/{finding_id}` |
 | `carry_over_review` | `project`、`from_pr`、`to_pr`、`from_repo` | `POST …/reviews/carry-over` |
 | `list_tenants` | なし | `GET /v1/tenants` |
-| `bulk_create_tasks` | `project`、`tasks`（`create_task` と同じ項目の配列）、`status` | `POST …/projects/{project}/tasks/bulk-create` |
+| `bulk_create_tasks` | `project`、`tasks`（`create_task` と同じ項目の配列）、`status`。知らない引数は上の段でも要素でも断る | `POST …/projects/{project}/tasks/bulk-create` |
 | `delete_task` | `task`、`project` | `DELETE …/tasks/{task}` |
 | `unlink_pull_request` | `task`、`project`、`number` | `GET …/tasks/{task}/forge`、`DELETE …/tasks/{task}/forge/pull-requests/{id}` |
 | `list_task_relations` | `task`、`project` | `GET …/tasks/{task}/relations` |
@@ -459,6 +465,8 @@ OAuth で接続したとき、`whoami` は許可の ID と、クライアント�
 | `mark_notification_read`、`mark_all_notifications_read` | PAT か許可の持ち主 | `write:task` か `write:review` |
 | `bulk_create_tasks`、`unlink_pull_request`、`add_task_relation`、`remove_task_relation`、`update_notification_settings` | PAT か許可の持ち主 | `write:task` |
 | `delete_task` | タスクの作成者、またはテナントのオーナー・そのプロジェクトに入れる `Admin` | `write:task` |
+| `set_task_visibility` | タスクの作成者、またはプロジェクトの `Admin` 以上 | `write:task` |
+| `set_comment_visibility` | コメントの投稿者、またはプロジェクトの `Admin` 以上 | `write:task` |
 | `get_sprint` | PAT か許可の持ち主 | `read:sprint` |
 | `start_sprint` | PAT の持ち主 | `write:sprint` |
 | `complete_sprint` | PAT の持ち主 | `write:sprint` と `write:task` |
@@ -623,3 +631,4 @@ OAuth で渡せる scope は、ツールが使う `read:tenant`、`read:project`
 | 2026-12-21 | Hermes Agent の新しい URL（`hermesagent.com`）も既定に足し、旧い URL も残す | Hermes Agent は新しい版で `client_id` の URL を移した。旧い URL は、旧い版で済ませたログインを使い続ける時に使われるので、外すとその接続が止まる。新しい文書も、戻り先と認証方式は旧い文書と同じで、今の検証をそのまま通る |
 | 2026-12-22 | `client_name` の見えない字と向きを変える字は、落とさず文書を断る。同意の画面の loopback の注意書きには名前を入れない | 名前はクライアントの自称で、bidi の制御やゼロ幅の字で別の名に見せられる。正直な文書はこれらの字を使わないので、断っても困らない。落とすと、`Hermes` と `Agent` の間のゼロ幅の字が消えて別の名になるように、名乗りを書き換える。注意書きは利用者が読む指示なので、自称の名を混ぜない |
 | 2026-12-22 | `update_task` で親タスクを付け替え・解除できるようにする（TASK-851） | REST API は既に `parent_task_id` と `clear_parent_task_id` に対応している。`KEY-N` の引き方は関係の追加と同じく、`task` のプロジェクトの中で引く |
+| 2026-12-28 | CLI と MCP からメンバーのみのタスクとコメントを作れるようにし、切り替えの `set_task_visibility` と `set_comment_visibility` を足す（TASK-929） | 作成でいつも `members_only: false` を送っていたので、公開プロジェクトでは作った瞬間に未認証の人から読めた。切り替えは `update_task` の項目にせず専用のツールにする。更新はメンバーなら通るが切り替えは作成者か `Admin` 以上に限るので、同じ呼び出しにすると題だけ変わって切り替えが断られる半端な結果になる。タスクとコメントの切り替えは入口を分ける。1 つのツールで `comment_id` の有無から対象を選ぶと、`null` や空文字、綴り違いのキーで渡したコメントのつもりの切り替えがタスク本体に当たる |

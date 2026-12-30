@@ -7,6 +7,7 @@
 
 use crate::common::{
     TestApp, TestTenantProject, TestUser, create_status, insert_extra_project, insert_tenant,
+    random_test_ip,
 };
 use crate::mcp_more_tools_integration::insert_member;
 use axum::http::StatusCode;
@@ -21,7 +22,7 @@ use uuid::Uuid;
 const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 
 /// docs/dev/features/mcp.md の API の表にあるツール。増減したら `tools_list_returns_every_tool` が落ちる
-const TOOL_NAMES: [&str; 37] = [
+const TOOL_NAMES: [&str; 39] = [
     "add_task_comment",
     "add_task_relation",
     "bulk_create_tasks",
@@ -52,6 +53,8 @@ const TOOL_NAMES: [&str; 37] = [
     "remove_task_relation",
     "search_documents",
     "search_tasks",
+    "set_comment_visibility",
+    "set_task_visibility",
     "start_sprint",
     "submit_review",
     "unlink_pull_request",
@@ -2124,4 +2127,310 @@ async fn milestone_and_sprint_names_need_their_read_scopes_and_uuids_do_not() {
         ids_of(&fetched["assignees"], |assignee| &assignee["user"]["id"]),
         vec![fx.user.id.to_string()]
     );
+}
+
+// ---- members_only と set_task_visibility・set_comment_visibility ----
+
+/// プロジェクトを公開にする（public_visibility_integration.rs の `enable_public` と同じ 2 つの PUT）。
+/// `fixture` の持ち主のセッションで行う
+async fn make_public(app: &TestApp, fx: &Fixture) {
+    for (path, body) in [
+        (
+            format!("/v1/tenants/{}/public-projects", fx.tp.tenant_id),
+            json!({ "allow_public_projects": true }),
+        ),
+        (
+            format!(
+                "/v1/tenants/{}/projects/{}/public-access",
+                fx.tp.tenant_id, fx.tp.project_id
+            ),
+            json!({ "is_public": true, "public_attachments": false, "public_reviews": false }),
+        ),
+    ] {
+        assert_eq!(
+            app.put_json_with_session(&path, body).await.status(),
+            StatusCode::OK,
+            "{path}"
+        );
+    }
+}
+
+/// 未認証の GET。
+async fn anon_get(app: &TestApp, path: &str) -> Response {
+    Client::new()
+        .get(format!("{}{path}", app.base_url()))
+        .header("x-forwarded-for", random_test_ip())
+        .send()
+        .await
+        .expect("anonymous get")
+}
+
+fn tasks_base(fx: &Fixture) -> String {
+    format!(
+        "/v1/tenants/{}/projects/{}/tasks",
+        fx.tp.tenant_id, fx.tp.project_id
+    )
+}
+
+async fn anon_task_ids(app: &TestApp, fx: &Fixture) -> Vec<String> {
+    let list: Value = anon_get(app, &tasks_base(fx))
+        .await
+        .json()
+        .await
+        .expect("anonymous list");
+    list["tasks"]
+        .as_array()
+        .expect("tasks")
+        .iter()
+        .map(|task| task["id"].as_str().expect("id").to_string())
+        .collect()
+}
+
+async fn anon_comment_ids(app: &TestApp, fx: &Fixture, task_id: &str) -> Vec<String> {
+    let response = anon_get(app, &format!("{}/{task_id}/comments", tasks_base(fx))).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let list: Value = response.json().await.expect("anonymous comments");
+    list["comments"]
+        .as_array()
+        .expect("comments")
+        .iter()
+        .map(|comment| comment["id"].as_str().expect("id").to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn members_only_task_and_comment_from_mcp_are_hidden_from_anonymous_reads() {
+    let mut app = TestApp::new().await;
+    let fx = fixture(&mut app).await;
+    make_public(&app, &fx).await;
+    let token = api_pat(&app, &fx).await;
+
+    let hidden = call(
+        &app,
+        &token,
+        "create_task",
+        json!({ "project": fx.project_key, "title": "未修正の脆弱性", "members_only": true }),
+    )
+    .await
+    .json();
+    assert_eq!(hidden["members_only"], true);
+    let hidden_id = hidden["id"].as_str().expect("id").to_string();
+    // 対照: 省いたときは今と同じく公開される
+    let (reference, open_id) = create_task(&app, &token, &fx, "公開のタスク").await;
+
+    let ids = anon_task_ids(&app, &fx).await;
+    assert!(ids.contains(&open_id), "{ids:?}");
+    assert!(!ids.contains(&hidden_id), "{ids:?}");
+    assert_eq!(
+        anon_get(&app, &format!("{}/{hidden_id}", tasks_base(&fx)))
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        anon_get(&app, &format!("{}/{open_id}", tasks_base(&fx)))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    let hidden_comment = call(
+        &app,
+        &token,
+        "add_task_comment",
+        json!({ "task": reference, "body": "社内の事情", "members_only": true }),
+    )
+    .await
+    .json();
+    assert_eq!(hidden_comment["members_only"], true);
+    let open_comment = call(
+        &app,
+        &token,
+        "add_task_comment",
+        json!({ "task": reference, "body": "公開のコメント" }),
+    )
+    .await
+    .json();
+    let comments = anon_comment_ids(&app, &fx, &open_id).await;
+    assert!(
+        comments.contains(&open_comment["id"].as_str().unwrap().to_string()),
+        "{comments:?}"
+    );
+    assert!(
+        !comments.contains(&hidden_comment["id"].as_str().unwrap().to_string()),
+        "{comments:?}"
+    );
+}
+
+#[tokio::test]
+async fn set_task_and_comment_visibility_switch() {
+    let mut app = TestApp::new().await;
+    let fx = fixture(&mut app).await;
+    make_public(&app, &fx).await;
+    let token = api_pat(&app, &fx).await;
+    let (reference, task_id) = create_task(&app, &token, &fx, "切り替える").await;
+    let detail = format!("{}/{task_id}", tasks_base(&fx));
+
+    let changed = call(
+        &app,
+        &token,
+        "set_task_visibility",
+        json!({ "task": reference, "members_only": true }),
+    )
+    .await
+    .json();
+    assert_eq!(changed, json!({ "members_only": true }));
+    assert_eq!(
+        anon_get(&app, &detail).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    call(
+        &app,
+        &token,
+        "set_task_visibility",
+        json!({ "task": reference, "members_only": false }),
+    )
+    .await
+    .json();
+    assert_eq!(anon_get(&app, &detail).await.status(), StatusCode::OK);
+
+    // set_comment_visibility はコメントだけが切り替わり、タスクは公開のまま
+    let comment = call(
+        &app,
+        &token,
+        "add_task_comment",
+        json!({ "task": reference, "body": "あとで隠す" }),
+    )
+    .await
+    .json();
+    let comment_id = comment["id"].as_str().unwrap().to_string();
+    let changed = call(
+        &app,
+        &token,
+        "set_comment_visibility",
+        json!({ "task": reference, "comment_id": comment_id, "members_only": true }),
+    )
+    .await
+    .json();
+    assert_eq!(changed, json!({ "members_only": true }));
+    assert!(
+        !anon_comment_ids(&app, &fx, &task_id)
+            .await
+            .contains(&comment_id)
+    );
+    assert_eq!(anon_get(&app, &detail).await.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn set_visibility_tools_refuse_others_and_misdirected_comment_ids() {
+    let mut app = TestApp::new().await;
+    let fx = fixture(&mut app).await;
+    let token = api_pat(&app, &fx).await;
+    let (reference, _) = create_task(&app, &token, &fx, "持ち主のタスク").await;
+
+    // 作成者でも Admin でもないメンバーは API が 403 で断る
+    let member = insert_member(&app, fx.tp.tenant_id).await;
+    let member_token = app
+        .insert_pat(member.id, fx.tp.tenant_id, vec![Scope::Api], None)
+        .await;
+    let outcome = call(
+        &app,
+        &member_token,
+        "set_task_visibility",
+        json!({ "task": reference, "members_only": true }),
+    )
+    .await;
+    let forbidden = "403 forbidden (only the creator of the task (the author of the comment) or a project admin can change it, and the token needs write:task)";
+    assert_eq!(outcome.error(), forbidden);
+
+    // write:task の無い PAT
+    let read_only = app
+        .insert_pat(
+            fx.user.id,
+            fx.tp.tenant_id,
+            vec![Scope::ReadProject, Scope::ReadTask],
+            None,
+        )
+        .await;
+    let outcome = call(
+        &app,
+        &read_only,
+        "set_task_visibility",
+        json!({ "task": reference, "members_only": true }),
+    )
+    .await;
+    assert_eq!(outcome.error(), forbidden);
+
+    // 作成者でないメンバーはコメントの切り替えも 403
+    let comment = call(
+        &app,
+        &token,
+        "add_task_comment",
+        json!({ "task": reference, "body": "持ち主のコメント" }),
+    )
+    .await
+    .json();
+    let comment_id = comment["id"].as_str().unwrap().to_string();
+    let outcome = call(
+        &app,
+        &member_token,
+        "set_comment_visibility",
+        json!({ "task": reference, "comment_id": comment_id, "members_only": true }),
+    )
+    .await;
+    assert_eq!(outcome.error(), forbidden);
+
+    // comment_id が壊れていても、コメントのつもりの呼び出しはタスク本体に届かない
+    let deserialize_failed = "failed to deserialize parameters";
+    for args in [
+        json!({ "task": reference, "comment_id": null, "members_only": true }),
+        json!({ "task": reference, "members_only": true }),
+    ] {
+        let outcome = call(&app, &token, "set_comment_visibility", args.clone()).await;
+        assert!(
+            outcome.error().starts_with(deserialize_failed),
+            "{args}: {}",
+            outcome.error()
+        );
+    }
+    for bad in ["bad", "", "  "] {
+        let outcome = call(
+            &app,
+            &token,
+            "set_comment_visibility",
+            json!({ "task": reference, "comment_id": bad, "members_only": true }),
+        )
+        .await;
+        assert_eq!(outcome.error(), "comment_id must be a UUID", "{bad:?}");
+    }
+    // タスク用の入口に comment_id が付いていたら、どちらのつもりか分からないので断る
+    for value in [json!(comment_id), json!(""), Value::Null] {
+        let outcome = call(
+            &app,
+            &token,
+            "set_task_visibility",
+            json!({ "task": reference, "comment_id": value, "members_only": true }),
+        )
+        .await;
+        assert!(
+            outcome.error().starts_with(deserialize_failed),
+            "{value}: {}",
+            outcome.error()
+        );
+    }
+    let task = call(&app, &token, "get_task", json!({ "task": reference }))
+        .await
+        .json();
+    assert_eq!(task["members_only"], false);
+
+    // 対照: 作成者は同じ切り替えが通る
+    let changed = call(
+        &app,
+        &token,
+        "set_task_visibility",
+        json!({ "task": reference, "members_only": true }),
+    )
+    .await
+    .json();
+    assert_eq!(changed["members_only"], true);
 }
