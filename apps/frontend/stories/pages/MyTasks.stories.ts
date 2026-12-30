@@ -1,8 +1,9 @@
 import type { Meta, StoryObj } from '@storybook/vue3-vite';
-import { expect, fn, userEvent, waitFor, within } from 'storybook/test';
+import { expect, fn, screen, userEvent, waitFor, within } from 'storybook/test';
 import { provide } from 'vue';
 import { QueryClient, VUE_QUERY_CLIENT } from '@tanstack/vue-query';
 import MyTasksPage from '@/pages/@tenant/my-tasks/+Page.vue';
+import type { components } from '@/generated/api';
 
 const PAGE_CONTEXT_KEY = 'vike-vue:usePageContext';
 
@@ -68,6 +69,12 @@ const sampleProjects = [
   },
 ];
 
+/** 選んだタスクの詳細（`GET /v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}`）。詳細のオーバーレイが引く */
+const TASK_DETAIL_PATH = /\/v1\/tenants\/[^/]+\/projects\/([^/]+)\/tasks\/([^/]+)\/?$/;
+/** プロジェクトのステータスの一覧（`GET /v1/tenants/{tenant_id}/projects/{project_id}/statuses`）。詳細の表示に要る */
+const PROJECT_STATUSES_PATH = /\/v1\/tenants\/[^/]+\/projects\/([^/]+)\/statuses\/?$/;
+const pathOf = (url: string) => new URL(url, 'http://localhost').pathname;
+
 const jsonResponse = (data: unknown, status = 200) =>
   new Response(JSON.stringify(data), {
     status,
@@ -113,6 +120,60 @@ const sampleTasks = [
   },
 ];
 
+type ProjectStatus = components['schemas']['ProjectStatusResponse'];
+type TaskDetail = components['schemas']['TaskDetailResponse'];
+
+const PRIORITY_OF = { high: 'High', medium: 'Medium', low: 'Low' } as const;
+
+/** My Tasks の一覧のタスクが使うステータスを、プロジェクトのステータスの一覧の形で返す */
+const sampleStatusesOf = (projectId: string): ProjectStatus[] =>
+  [
+    { id: 's1', name: 'In Progress', color: '#3b82f6', category: 'in_progress' as const },
+    { id: 's2', name: 'Todo', color: '#6b7280', category: 'todo' as const },
+    { id: 's3', name: 'Todo', color: '#6b7280', category: 'todo' as const },
+  ].map((status, position) => ({
+    ...status,
+    position,
+    is_default: position === 1,
+    is_default_done: false,
+    is_done_state: false,
+    project_id: projectId,
+    created_at: '2026-06-01T00:00:00Z',
+  }));
+
+/**
+ * 一覧のタスクを詳細の形で返す。詳細の口の `{id}` はタスクの id・番号・キーのどれでも引ける
+ * （オーバーレイは選んだキーから番号を引いて渡す）
+ */
+const sampleTaskDetailOf = (projectId: string, id: string): TaskDetail | null => {
+  const task = sampleTasks.find(
+    (t) =>
+      t.project.id === projectId && (t.id === id || String(t.seq_id) === id || t.seq_key === id),
+  );
+  if (!task) return null;
+  return {
+    id: task.id,
+    seq_id: task.seq_id,
+    title: task.title,
+    description: null,
+    priority: PRIORITY_OF[task.priority as keyof typeof PRIORITY_OF],
+    status_id: task.status.id,
+    project_id: projectId,
+    parent_task_id: null,
+    soft_deadline: task.soft_deadline,
+    hard_deadline: task.hard_deadline,
+    is_archived: false,
+    progress_pct: 0,
+    assignees: [],
+    labels: [],
+    created_at: '2026-06-01T00:00:00Z',
+    updated_at: '2026-06-01T00:00:00Z',
+    attachments: [],
+    custom_field_values: [],
+    reactions: [],
+  };
+};
+
 type MockOptions = {
   tasks?: typeof sampleTasks;
   rejectTasks?: boolean;
@@ -133,6 +194,14 @@ function createMockFetch(overrides: MockOptions = {}) {
     if (overrides.rejectTasks) throw new TypeError('Failed to fetch');
     if (overrides.hang) return new Promise<Response>(() => {});
     if (isListProjectsUrl(url)) return jsonResponse(sampleProjects);
+    // 詳細のオーバーレイが引く、選んだタスクの詳細とステータスの一覧
+    const statuses = PROJECT_STATUSES_PATH.exec(pathOf(url));
+    if (statuses) return jsonResponse(sampleStatusesOf(statuses[1]!));
+    const detail = TASK_DETAIL_PATH.exec(pathOf(url));
+    if (detail) {
+      const task = sampleTaskDetailOf(detail[1]!, detail[2]!);
+      return task ? jsonResponse(task) : jsonResponse({ message: 'not found' }, 404);
+    }
     // タスクの一覧の形は、その口にだけ返す。他の口（詳細のオーバーレイが引くタスクの詳細など）に
     // 返すと、一覧を待つ部品が配列でない値を受けて描画ごと落ちる
     if (!isMyTasksUrl(url)) return jsonResponse({ message: 'not found' }, 404);
@@ -310,6 +379,13 @@ export const FilterAndNavigate: Story = {
     // 広い画面では詳細ページへ移らず、オーバーレイで開いて選択を URL に持つ
     await userEvent.click(canvas.getByRole('link', { name: '仕様書のレビュー' }));
     await waitFor(() => expect(window.location.search).toContain('selected=FE-1'));
+
+    // オーバーレイの中に選んだタスクの詳細が出て、読み込みの失敗は出ない
+    const dialog = await screen.findByRole('dialog');
+    await expect(
+      within(dialog).findByRole('heading', { name: '仕様書のレビュー' }),
+    ).resolves.toBeInTheDocument();
+    await expect(within(dialog).queryByText('タスクの読み込みに失敗しました')).toBeNull();
   },
 };
 
