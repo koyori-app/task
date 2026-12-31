@@ -17,6 +17,8 @@
 
 <script setup lang="ts">
 import '@/assets/css/tailwind.css';
+// 本文の字の @font-face（buildSrc/web-fonts.ts が package の CSS から組む。字は /fonts/web/ から配る）
+import 'virtual:web-fonts.css';
 import { themeScript } from '@koyori-app/ui-vue';
 import { emojiFontBootScript } from '@/lib/emoji-font';
 import { FAVICONS, MANIFEST_PATH, PWA_ICONS, PWA_THEME_COLOR } from '@/lib/pwa/app-manifest';

@@ -1,4 +1,5 @@
-import { createReadStream, promises as fs } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { promises as fs } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 
@@ -7,15 +8,15 @@ import type { Plugin } from 'vite';
 /**
  * 本文の字（Google Sans Flex・Noto Sans JP・Noto Sans）を、Google Fonts から読まずに自分で配る（TASK-950）。
  *
- * 字の file は @fontsource-variable の package の中の物を、/fonts/web/ の下へそのまま写して配る。
+ * 字の file は @fontsource-variable の package の中の物を、/fonts/web/ の下へ中身の hash を名に入れて写して配る。
+ * 中身が変われば URL も変わるので、版を上げても browser や CDN の cache に古い字が残らない。
+ *
  * CSS の url() から package の字を指すと Vite の asset になり、vike がどの頁の head にも
  * <link rel="preload"> を並べる（Noto Sans JP は unicode-range の小分けが百を越える）。
  * 絶対の道で指せば asset にならず preload されないので、unicode-range で要る小分けだけが読まれる。
  *
- * @font-face は src/assets/css/web-fonts.css に書き出してあり、tailwind.css が読む。
- * package の版を上げたら `pnpm run fonts:web` で書き直す（file の名・unicode-range が変わりうるため。
- * 書き直さずにいると buildSrc/__tests__/web-fonts.test.ts が落ちる）。
- * file の名は package の物をそのまま使い、版の字は焼き込まない。
+ * @font-face は、package の CSS からその都度組み、virtual module（virtual:web-fonts.css）として渡す。
+ * git に生成物を置かないので、package の版を上げても組み直しの手は要らない。
  *
  * - dev（storybook を含む）: /fonts/web/ の下を package から直に返す
  * - build: dist/client/fonts/web/ の下へ写す
@@ -24,8 +25,9 @@ import type { Plugin } from 'vite';
 /** 字の file を配る道 */
 export const WEB_FONTS_PREFIX = '/fonts/web/';
 
-/** 書き出す @font-face の置き場（frontend の root から） */
-export const WEB_FONTS_CSS = 'src/assets/css/web-fonts.css';
+/** @font-face を渡す virtual module の名。+Head.vue と storybook の preview が読む */
+export const WEB_FONTS_MODULE = 'virtual:web-fonts.css';
+const RESOLVED_WEB_FONTS_MODULE = `\0${WEB_FONTS_MODULE}`;
 
 const require = createRequire(import.meta.url);
 
@@ -57,7 +59,7 @@ export const WEB_FONT_WEIGHT = '400 700';
 
 export type WebFontFace = {
   family: string;
-  /** 配る名（package の file の名のまま） */
+  /** 配る名（package の file の名に、中身の hash を入れた物） */
   name: string;
   /** package の中の実体の絶対 path */
   file: string;
@@ -65,12 +67,29 @@ export type WebFontFace = {
   unicodeRange: string;
 };
 
+/** 中身の hash を入れた名。`noto-sans-jp-japanese-wght-normal-1.woff2` → `noto-sans-jp-japanese-wght-normal-1.<hash>.woff2` */
+export function hashedName(name: string, content: Uint8Array): string {
+  const hash = createHash('sha256').update(content).digest('base64url').slice(0, 10);
+  const ext = path.extname(name);
+  return `${name.slice(0, name.length - ext.length)}.${hash}${ext}`;
+}
+
 function property(block: string, name: string): string | undefined {
   return new RegExp(`(?:^|;|\\{)\\s*${name}\\s*:\\s*([^;]+);`).exec(block)?.[1]?.trim();
 }
 
-/** package の CSS の @font-face を読み、字ごとに並べる（package の CSS の順のまま） */
-export async function webFontFaces(): Promise<WebFontFace[]> {
+let facesOnce: Promise<WebFontFace[]> | undefined;
+
+/**
+ * package の CSS の @font-face を読み、字ごとに並べる（package の CSS の順のまま）。
+ * 字の file を全て読んで hash を取るので、一つの process の中では一度だけ組む。
+ */
+export function webFontFaces(): Promise<WebFontFace[]> {
+  facesOnce ??= readWebFontFaces();
+  return facesOnce;
+}
+
+async function readWebFontFaces(): Promise<WebFontFace[]> {
   const faces: WebFontFace[] = [];
   for (const font of WEB_FONTS) {
     const root = font.root();
@@ -87,11 +106,12 @@ export async function webFontFaces(): Promise<WebFontFace[]> {
           `${font.family} の ${font.css}: @font-face の src か unicode-range が読めない`,
         );
       }
-      const [, name, format] = src;
+      const [, base, format] = src;
+      const file = path.join(root, 'files', base!);
       faces.push({
         family: font.family,
-        name: name!,
-        file: path.join(root, 'files', name!),
+        name: hashedName(base!, await fs.readFile(file)),
+        file,
         format: format!,
         unicodeRange,
       });
@@ -110,60 +130,34 @@ export async function webFontFiles(): Promise<Map<string, string>> {
   return new Map((await webFontFaces()).map((face) => [face.name, face.file]));
 }
 
-/** src/assets/css/web-fonts.css の中身 */
+/** virtual:web-fonts.css の中身 */
 export async function webFontsCss(): Promise<string> {
-  const header = [
-    '/*',
-    ' * 本文の字の @font-face。buildSrc/web-fonts.ts が package の CSS から組んだ物で、手で直さない。',
-    ' * 組み直すのは `pnpm run fonts:web`（package の版を上げた時）。',
-    ' * 字の file は /fonts/web/ の下に配る（Vite の asset にしないため、絶対の道で指す）。',
-    ' */',
-  ].join('\n');
-  const blocks = (await webFontFaces()).map((face) =>
-    [
-      '@font-face {',
-      `  font-family: '${face.family}';`,
-      '  font-style: normal;',
-      '  font-display: swap;',
-      `  font-weight: ${WEB_FONT_WEIGHT};`,
-      `  src: url('${WEB_FONTS_PREFIX}${face.name}') format('${face.format}');`,
-      `  unicode-range: ${face.unicodeRange};`,
-      '}',
-    ].join('\n'),
-  );
-  return `${header}\n\n${blocks.join('\n\n')}\n`;
+  return (await webFontFaces())
+    .map((face) =>
+      [
+        '@font-face {',
+        `  font-family: '${face.family}';`,
+        '  font-style: normal;',
+        '  font-display: swap;',
+        `  font-weight: ${WEB_FONT_WEIGHT};`,
+        `  src: url('${WEB_FONTS_PREFIX}${face.name}') format('${face.format}');`,
+        `  unicode-range: ${face.unicodeRange};`,
+        '}',
+      ].join('\n'),
+    )
+    .join('\n\n')
+    .concat('\n');
 }
 
 export function webFonts(): Plugin[] {
-  const serve: Plugin = {
-    name: 'app:web-fonts',
-    configureServer(server) {
-      server.middlewares.use(async (req, res, next) => {
-        const pathname = new URL(req.url ?? '/', 'http://localhost').pathname;
-        if (!pathname.startsWith(WEB_FONTS_PREFIX)) return next();
-        const file = (await webFontFiles()).get(pathname.slice(WEB_FONTS_PREFIX.length));
-        if (!file) {
-          res.statusCode = 404;
-          res.end();
-          return;
-        }
-        res.setHeader('Content-Type', 'font/woff2');
-        createReadStream(file).pipe(res);
-      });
+  const css: Plugin = {
+    name: 'app:web-fonts-css',
+    resolveId(id) {
+      return id === WEB_FONTS_MODULE ? RESOLVED_WEB_FONTS_MODULE : undefined;
     },
-    applyToEnvironment: (environment) => environment.name === 'client',
-    async generateBundle() {
-      for (const [name, file] of await webFontFiles()) {
-        this.emitFile({
-          type: 'asset',
-          fileName: `${WEB_FONTS_PREFIX.slice(1)}${name}`,
-          source: await fs.readFile(file),
-        });
-      }
+    async load(id) {
+      return id === RESOLVED_WEB_FONTS_MODULE ? await webFontsCss() : undefined;
     },
-  };
-  const quiet: Plugin = {
-    name: 'app:web-fonts-quiet',
     // CSS の url() が /fonts/web/ を絶対の道で指すのは、asset にしないための意図である。
     // Vite は public/ に無い絶対の道を「build の時に解けぬ」と字ごとに warning で出すので、この道の物だけ黙らせる
     configResolved(config) {
@@ -179,5 +173,32 @@ export function webFonts(): Plugin[] {
       };
     },
   };
-  return [quiet, serve];
+  const serve: Plugin = {
+    name: 'app:web-fonts',
+    configureServer(server) {
+      server.middlewares.use(async (req, res, next) => {
+        const pathname = new URL(req.url ?? '/', 'http://localhost').pathname;
+        if (!pathname.startsWith(WEB_FONTS_PREFIX)) return next();
+        const file = (await webFontFiles()).get(pathname.slice(WEB_FONTS_PREFIX.length));
+        if (!file) {
+          res.statusCode = 404;
+          res.end();
+          return;
+        }
+        res.setHeader('Content-Type', 'font/woff2');
+        res.end(await fs.readFile(file));
+      });
+    },
+    applyToEnvironment: (environment) => environment.name === 'client',
+    async generateBundle() {
+      for (const [name, file] of await webFontFiles()) {
+        this.emitFile({
+          type: 'asset',
+          fileName: `${WEB_FONTS_PREFIX.slice(1)}${name}`,
+          source: await fs.readFile(file),
+        });
+      }
+    },
+  };
+  return [css, serve];
 }

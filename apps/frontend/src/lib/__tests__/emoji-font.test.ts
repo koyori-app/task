@@ -128,8 +128,7 @@ describe('字の並び（tailwind.css）', () => {
 });
 
 describe('既定の CSS（tailwind.css）', () => {
-  it('本文の字は同梱の @font-face から読み、Google Fonts を取り込まない（閲覧者の IP を外へ送らない。TASK-950）', () => {
-    expect(tailwindCss).toMatch(/^@import '\.\/web-fonts\.css';/);
+  it('Google Fonts を取り込まない（閲覧者の IP を外へ送らない。本文の字は同梱して配る。TASK-950）', () => {
     expect(tailwindCss).not.toMatch(/fonts\.googleapis\.com|fonts\.gstatic\.com/);
   });
 

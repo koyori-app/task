@@ -248,7 +248,8 @@ export default defineConfig(({ command }) => ({
         // unit は happy-dom で組むため、root の vike や tailwind の plugin を持ち込まず、これまでどおり
         // 自前の plugin と alias だけで組む
         extends: false,
-        plugins: [vue()],
+        // +Head.vue が読む本文の字の virtual module（virtual:web-fonts.css）を解くため、web-fonts も持ち込む
+        plugins: [vue(), ...webFonts()],
         resolve: {
           alias: {
             '@/sentry.browser.config': path.resolve(dirname, 'sentry.browser.config.ts'),
@@ -344,9 +345,6 @@ export default defineConfig(({ command }) => ({
       // renderDescription の事前生成 fixture (toMatchFileSnapshot)。整形すると
       // レンダラ出力とのバイト一致が壊れ drift 検査が偽陽性で落ちる
       'src/lib/kfm-story-fixtures/rendered/**',
-      // 本文の字の @font-face（pnpm run fonts:web が package の CSS から組む）。整形すると
-      // buildSrc/__tests__/web-fonts.test.ts の突き合わせが偽陽性で落ちる
-      'src/assets/css/web-fonts.css',
     ],
   },
   lint: {

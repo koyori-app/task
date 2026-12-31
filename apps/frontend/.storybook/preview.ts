@@ -2,6 +2,8 @@ import type { Preview } from '@storybook/vue3-vite';
 import { assertNoUnregisteredFetch, resetUnregisteredFetch } from './unregistered-fetch';
 import { configure } from 'storybook/test';
 import '@/assets/css/tailwind.css';
+// 本文の字の @font-face（buildSrc/web-fonts.ts が組む。本番の +Head.vue と同じ）
+import 'virtual:web-fonts.css';
 import { setRenderTransport } from '@/composables/useRenderedComment';
 
 // コメント・指摘の本文は本番ではサーバの口（/internal/render-description）で描く。Storybook には
