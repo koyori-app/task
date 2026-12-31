@@ -27,14 +27,29 @@ export const WEB_FONTS_PREFIX = '/fonts/web/';
 /** 書き出す @font-face の置き場（frontend の root から） */
 export const WEB_FONTS_CSS = 'src/assets/css/web-fonts.css';
 
+const require = createRequire(import.meta.url);
+
 /**
  * 同梱する字。family は tailwind.css の --font-sans と同じ名にする（package の CSS の名は「… Variable」）。
  * どれも太さの軸を持つ可変の字で、package の wght.css が太さの軸だけの file を指す。
+ * package の名は字のまま書く（knip などの道具が、依存の使い所を読めるように）。
  */
 export const WEB_FONTS = [
-  { pkg: '@fontsource-variable/google-sans-flex', css: 'wght.css', family: 'Google Sans Flex' },
-  { pkg: '@fontsource-variable/noto-sans-jp', css: 'wght.css', family: 'Noto Sans JP' },
-  { pkg: '@fontsource-variable/noto-sans', css: 'wght.css', family: 'Noto Sans' },
+  {
+    family: 'Google Sans Flex',
+    css: 'wght.css',
+    root: () => path.dirname(require.resolve('@fontsource-variable/google-sans-flex/package.json')),
+  },
+  {
+    family: 'Noto Sans JP',
+    css: 'wght.css',
+    root: () => path.dirname(require.resolve('@fontsource-variable/noto-sans-jp/package.json')),
+  },
+  {
+    family: 'Noto Sans',
+    css: 'wght.css',
+    root: () => path.dirname(require.resolve('@fontsource-variable/noto-sans/package.json')),
+  },
 ] as const;
 
 /** 使う太さの範囲。前の Google Fonts の指定（wght@400..700）と同じにする */
@@ -50,12 +65,6 @@ export type WebFontFace = {
   unicodeRange: string;
 };
 
-const require = createRequire(import.meta.url);
-
-function packageRoot(pkg: string): string {
-  return path.dirname(require.resolve(`${pkg}/package.json`));
-}
-
 function property(block: string, name: string): string | undefined {
   return new RegExp(`(?:^|;|\\{)\\s*${name}\\s*:\\s*([^;]+);`).exec(block)?.[1]?.trim();
 }
@@ -64,7 +73,7 @@ function property(block: string, name: string): string | undefined {
 export async function webFontFaces(): Promise<WebFontFace[]> {
   const faces: WebFontFace[] = [];
   for (const font of WEB_FONTS) {
-    const root = packageRoot(font.pkg);
+    const root = font.root();
     const css = await fs.readFile(path.join(root, font.css), 'utf8');
     for (const [, block] of css.matchAll(/@font-face\s*\{([^}]*)\}/g)) {
       if (property(block!, 'font-style') !== 'normal') continue;
@@ -74,7 +83,9 @@ export async function webFontFaces(): Promise<WebFontFace[]> {
         );
       const unicodeRange = property(block!, 'unicode-range');
       if (!src || !unicodeRange) {
-        throw new Error(`${font.pkg}/${font.css}: @font-face の src か unicode-range が読めない`);
+        throw new Error(
+          `${font.family} の ${font.css}: @font-face の src か unicode-range が読めない`,
+        );
       }
       const [, name, format] = src;
       faces.push({
@@ -123,8 +134,8 @@ export async function webFontsCss(): Promise<string> {
   return `${header}\n\n${blocks.join('\n\n')}\n`;
 }
 
-export function webFonts(): Plugin {
-  return {
+export function webFonts(): Plugin[] {
+  const serve: Plugin = {
     name: 'app:web-fonts',
     configureServer(server) {
       server.middlewares.use(async (req, res, next) => {
@@ -151,4 +162,22 @@ export function webFonts(): Plugin {
       }
     },
   };
+  const quiet: Plugin = {
+    name: 'app:web-fonts-quiet',
+    // CSS の url() が /fonts/web/ を絶対の道で指すのは、asset にしないための意図である。
+    // Vite は public/ に無い絶対の道を「build の時に解けぬ」と字ごとに warning で出すので、この道の物だけ黙らせる
+    configResolved(config) {
+      const quiet = (message: string) =>
+        message.trimStart().startsWith(WEB_FONTS_PREFIX) &&
+        message.includes("didn't resolve at build time");
+      const { warn, warnOnce } = config.logger;
+      config.logger.warn = (message, options) => {
+        if (!quiet(message)) warn(message, options);
+      };
+      config.logger.warnOnce = (message, options) => {
+        if (!quiet(message)) warnOnce(message, options);
+      };
+    },
+  };
+  return [quiet, serve];
 }
