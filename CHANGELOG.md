@@ -2,6 +2,27 @@
 
 このファイルは git-cliff（cliff.toml）が生成する。手で編集しない。
 
+## [0.1.79](https://github.com/koyori-app/task/compare/v0.1.78...v0.1.79) - 2027-01-01
+
+CLI と MCP でタスク・コメントのメンバー限定公開を設定できるようにし、共同編集、CLI の通信、ジョブの再試行と停止、管理者による認証リセットの不具合を修正する
+
+### 機能追加
+
+- CLI と MCP でメンバーのみのタスク・コメントを作り、切り替えられるようにする ([TASK-929](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-929)) ([#1656](https://github.com/koyori-app/task/pull/1656))
+
+### 修正
+
+- **backend**: ラベルの画像 URL を検証し、カスタムフィールドの選択肢に件数と長さの上限を設ける ([TASK-872](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-872)) ([#1570](https://github.com/koyori-app/task/pull/1570))
+- **backend**: 管理者のリセットメールのリンクを正しいページにし、2FA の強制リセットを 1 つのトランザクションで行う ([TASK-853](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-853))（[TASK-887](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-887) を解決） ([#1576](https://github.com/koyori-app/task/pull/1576))
+- **e2e**: 手元の E2E が開発用 DB の表を消さないよう、行き先を E2E 専用の設定だけから決める ([TASK-943](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-943)) ([#1654](https://github.com/koyori-app/task/pull/1654))
+- ジョブの panic で上限を超えて走り直さず、管理画面を開いたままでも停止できるようにする ([TASK-945](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-945))（[TASK-946](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-946) を解決） ([#1659](https://github.com/koyori-app/task/pull/1659))
+- CLI の通信に時間の上限を入れ、review submit で知らないキーを断る ([TASK-941](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-941))（[TASK-942](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-942) を解決） ([#1658](https://github.com/koyori-app/task/pull/1658))
+- 共同編集で、要素を写す分割と選択範囲の端でも同時の変更を失わないようにする ([TASK-934](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-934))（[TASK-935](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-935) を解決） ([#1660](https://github.com/koyori-app/task/pull/1660))
+- **frontend**: My Tasks の story の偽の応答を口ごとに分け、一覧でない応答で解決の composable が落ちないようにする ([TASK-894](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-894)) ([#1661](https://github.com/koyori-app/task/pull/1661))
+
+### ドキュメント
+
+- **design**: Koyori Hub の設計の記録を追加 ([#1597](https://github.com/koyori-app/task/pull/1597))
 ## [0.1.78](https://github.com/koyori-app/task/compare/v0.1.77...v0.1.78) - 2026-12-30
 
 プロジェクトの公開読み取りとタスクの作成経路による絞り込みを追加し、セルフホストのログイン先をボタンで選べるようにするとともに、レビュー・進捗の自動化と共同編集・外部 Issue 同期を改善する
