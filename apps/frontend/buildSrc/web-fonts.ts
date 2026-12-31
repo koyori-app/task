@@ -21,7 +21,9 @@ import type { Plugin } from 'vite';
  * - dev（storybook を含む）: /fonts/web/ の下を package から直に返す
  * - build: dist/client/fonts/web/ の下へ写す（storybook の build も同じ）
  *
- * 字と一緒に、各 package の LICENSE（SIL Open Font License 1.1）を /fonts/web/licenses/<字>/LICENSE で配る。
+ * 字と一緒に、各 package の LICENSE（SIL Open Font License 1.1）を、中身を変えずに /fonts/web/licenses/<字>/LICENSE.txt で配る
+ * （拡張子があると、配る server が text/plain で返し、browser が保存を促さない）。
+ * 配る @font-face の CSS の頭にも、三つの字の著作権表示とライセンスの置き場を、minify で消えぬ注釈（/*! で始まる物）で書く。
  * OFL 1.1 の第 2 条は、再配布する写しに著作権表示とライセンスを含めるよう求めている。
  *
  * storybook の build は base が './' で、配る場所の下の道（VRT の /api/v1/builds/{id}/storybook/ など）で開かれる。
@@ -140,11 +142,46 @@ export async function webFontFiles(): Promise<Map<string, string>> {
   return new Map((await webFontFaces()).map((face) => [face.name, face.file]));
 }
 
+/** LICENSE の配る名（/fonts/web/ の下） */
+function licenseName(slug: string): string {
+  return `licenses/${slug}/LICENSE.txt`;
+}
+
 /** 各 package の LICENSE の配る名（/fonts/web/ の下）→ 実体の絶対 path。中身は package の物のまま配る */
 export function webFontLicenses(): Map<string, string> {
   return new Map(
-    WEB_FONTS.map((font) => [`licenses/${font.slug}/LICENSE`, path.join(font.root(), 'LICENSE')]),
+    WEB_FONTS.map((font) => [licenseName(font.slug), path.join(font.root(), 'LICENSE')]),
   );
+}
+
+/**
+ * CSS の頭に置く注釈。三つの字の著作権表示（各 package の LICENSE の頭の行のまま）、ライセンス、
+ * LICENSE.txt の道を書く。`/*!` で始めるので、CSS の minify でも消えない。
+ */
+export async function webFontsNotice(urlPrefix: string = WEB_FONTS_PREFIX): Promise<string> {
+  const lines = ['/*! Bundled body fonts'];
+  for (const font of WEB_FONTS) {
+    const license = await fs.readFile(path.join(font.root(), 'LICENSE'), 'utf8');
+    const copyright =
+      license
+        .split('\n')
+        .find((line) => line.trim() !== '')
+        ?.trim() ?? '';
+    if (!copyright.startsWith('Copyright ')) {
+      throw new Error(`${font.family} の LICENSE の頭に著作権表示が無い`);
+    }
+    lines.push(` * ${font.family}: ${copyright}`);
+  }
+  lines.push(
+    ' * Licensed under the SIL Open Font License, Version 1.1 (https://openfontlicense.org).',
+  );
+  for (const font of WEB_FONTS) {
+    lines.push(` * ${font.family} license: ${urlPrefix}${licenseName(font.slug)}`);
+  }
+  const body = lines.join('\n');
+  // 注釈の中に注釈の閉じ（*/）が入ると、CSS が壊れる
+  if (body.includes('*/')) throw new Error('字の注釈の中に */ が入った');
+  return `${body}\n */\n`;
 }
 
 /** /fonts/web/ の下で配る物の全て（字と LICENSE） */
@@ -168,7 +205,7 @@ function withoutQuery(id: string): string {
 
 /** virtual:web-fonts.css の中身 */
 export async function webFontsCss(urlPrefix: string = WEB_FONTS_PREFIX): Promise<string> {
-  return (await webFontFaces())
+  const faces = (await webFontFaces())
     .map((face) =>
       [
         '@font-face {',
@@ -181,8 +218,8 @@ export async function webFontsCss(urlPrefix: string = WEB_FONTS_PREFIX): Promise
         '}',
       ].join('\n'),
     )
-    .join('\n\n')
-    .concat('\n');
+    .join('\n\n');
+  return `${await webFontsNotice(urlPrefix)}\n${faces}\n`;
 }
 
 export function webFonts(): Plugin[] {

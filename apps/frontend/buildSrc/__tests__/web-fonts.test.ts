@@ -17,6 +17,7 @@ import {
   webFontLicenses,
   webFontUrlPrefix,
   webFontsCss,
+  webFontsNotice,
   webFonts,
 } from '../web-fonts';
 
@@ -71,7 +72,7 @@ describe('本文の字（web-fonts）', () => {
     );
     const css = await webFontsCss();
     expect(css).not.toMatch(/Variable'/);
-    expect(css).not.toMatch(/https?:\/\//);
+    expect(css).not.toMatch(/url\('?https?:/);
     const weights = css.match(/font-weight: ([^;]+);/g)!;
     expect(weights.length).toBe(faces.length);
     expect(weights.every((line) => line === `font-weight: ${WEB_FONT_WEIGHT};`)).toBe(true);
@@ -109,7 +110,9 @@ describe('本文の字（web-fonts）', () => {
 
   it('各 package の LICENSE を、中身を変えずに字と一緒に配る（OFL 1.1 の第 2 条）', async () => {
     const licenses = webFontLicenses();
-    expect([...licenses.keys()]).toEqual(WEB_FONTS.map((font) => `licenses/${font.slug}/LICENSE`));
+    expect([...licenses.keys()]).toEqual(
+      WEB_FONTS.map((font) => `licenses/${font.slug}/LICENSE.txt`),
+    );
     for (const [name, file] of licenses) {
       const text = await readFile(file, 'utf8');
       expect(text, name).toContain('SIL Open Font License, Version 1.1');
@@ -126,12 +129,66 @@ describe('本文の字（web-fonts）', () => {
     for (const name of licenses.keys()) expect(emitted).toContain(`fonts/web/${name}`);
   });
 
+  it('dev の middleware は LICENSE.txt を text/plain で、package の LICENSE のまま返す', async () => {
+    const [, serve] = webFonts();
+    let middleware: ((req: unknown, res: unknown, next: () => void) => Promise<void>) | undefined;
+    const configureServer = serve!.configureServer as unknown as (server: unknown) => void;
+    configureServer({ middlewares: { use: (fn: typeof middleware) => (middleware = fn) } });
+    for (const font of WEB_FONTS) {
+      const headers: Record<string, string> = {};
+      const body = await new Promise<Buffer>((resolve) => {
+        void middleware!(
+          { url: `/fonts/web/licenses/${font.slug}/LICENSE.txt` },
+          {
+            statusCode: 200,
+            setHeader: (name: string, value: string) => (headers[name.toLowerCase()] = value),
+            end: (data: Buffer) => resolve(data),
+          },
+          () => resolve(Buffer.from('next')),
+        );
+      });
+      expect(headers['content-type'], font.slug).toBe('text/plain; charset=utf-8');
+      expect(body.toString('utf8')).toBe(await readFile(path.join(font.root(), 'LICENSE'), 'utf8'));
+    }
+  });
+
+  it('CSS の頭に、三つの字の著作権表示とライセンスと LICENSE.txt の道を、minify で消えぬ注釈で書く', async () => {
+    for (const [base, prefix] of [
+      ['/', '/fonts/web/'],
+      ['./', '../fonts/web/'],
+    ] as const) {
+      const { resolveId, load } = cssHooks(base);
+      const css = (await load(resolveId(WEB_FONTS_MODULE)!))!;
+      expect(css.startsWith('/*!')).toBe(true);
+      const notice = css.slice(0, css.indexOf('*/') + 2);
+      expect(css.indexOf('@font-face')).toBeGreaterThan(notice.length - 1);
+      for (const font of WEB_FONTS) {
+        const license = await readFile(path.join(font.root(), 'LICENSE'), 'utf8');
+        const copyright = license
+          .split('\n')
+          .find((line) => line.trim() !== '')!
+          .trim();
+        expect(notice).toContain(`${font.family}: ${copyright}`);
+        expect(notice).toContain(`${prefix}licenses/${font.slug}/LICENSE.txt`);
+      }
+      expect(notice).toContain('SIL Open Font License, Version 1.1 (https://openfontlicense.org)');
+      // 注釈の閉じは一つだけ（著作権表示に */ が入ると CSS が壊れる）
+      expect(notice.match(/\*\//g)!.length).toBe(1);
+    }
+    expect(await webFontsNotice()).toBe(
+      (await webFontsCss()).slice(0, (await webFontsNotice()).length),
+    );
+  });
+
   it('README の Bundled third-party assets に三つの字とライセンスを書く', async () => {
     const readme = await read('README.md');
     const section = readme.slice(readme.indexOf('## Bundled third-party assets'));
     for (const font of WEB_FONTS) expect(section).toContain(font.family);
     expect(section).toContain('SIL Open Font License 1.1');
-    expect(section).toContain('/fonts/web/licenses/');
+    for (const font of WEB_FONTS) {
+      expect(section).toContain(`/fonts/web/licenses/${font.slug}/LICENSE.txt`);
+    }
+    expect(section).not.toMatch(/licenses\/[\w-]+\/LICENSE`/);
   });
 
   it('base が相対（storybook の build）なら、字を CSS の file の位置からの相対の道で指す', async () => {
