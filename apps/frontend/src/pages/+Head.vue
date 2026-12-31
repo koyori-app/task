@@ -55,10 +55,6 @@ const umamiScripts =
     : [];
 
 useHead({
-  link: [
-    { rel: 'preconnect', href: 'https://fonts.googleapis.com' },
-    { rel: 'preconnect', href: 'https://fonts.gstatic.com', crossorigin: '' },
-  ],
   script: [
     // 配色（html の data-theme）を、body を描く前に決める。まだ選んでいなければ OS の配色、選んでいれば残した値
     { key: 'koyori-theme', innerHTML: themeScript, tagPriority: 'critical' },

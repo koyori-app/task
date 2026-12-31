@@ -20,6 +20,7 @@ import { storybookTest } from '@storybook/addon-vitest/vitest-plugin';
 import { playwright } from '@vitest/browser-playwright';
 import { buildEnv } from './buildSrc/env';
 import { pdfViewerAssets } from './buildSrc/pdf-viewer';
+import { webFonts } from './buildSrc/web-fonts';
 import {
   inspectViewer,
   probeViewer,
@@ -170,6 +171,8 @@ export default defineConfig(({ command }) => ({
     vue(),
     // 添付の PDF の viewer（public/pdf-viewer/）が使う pdf.js の file を配る
     pdfViewerAssets(),
+    // 本文の字を Google Fonts から読まずに /fonts/web/ の下で配る（TASK-950）
+    webFonts(),
   ],
   resolve: {
     alias: {
@@ -268,6 +271,7 @@ export default defineConfig(({ command }) => ({
           include: [
             'src/**/*.{test,spec}.{ts,tsx}',
             'server/**/*.{test,spec}.{ts,tsx}',
+            'buildSrc/**/*.{test,spec}.ts',
             'oxlint-plugins/**/*.{test,spec}.mjs',
             '../../.github/scripts/**/*.{test,spec}.mts',
           ],
@@ -340,6 +344,9 @@ export default defineConfig(({ command }) => ({
       // renderDescription の事前生成 fixture (toMatchFileSnapshot)。整形すると
       // レンダラ出力とのバイト一致が壊れ drift 検査が偽陽性で落ちる
       'src/lib/kfm-story-fixtures/rendered/**',
+      // 本文の字の @font-face（pnpm run fonts:web が package の CSS から組む）。整形すると
+      // buildSrc/__tests__/web-fonts.test.ts の突き合わせが偽陽性で落ちる
+      'src/assets/css/web-fonts.css',
     ],
   },
   lint: {
