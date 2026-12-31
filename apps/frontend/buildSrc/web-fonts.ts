@@ -19,7 +19,14 @@ import type { Plugin } from 'vite';
  * git に生成物を置かないので、package の版を上げても組み直しの手は要らない。
  *
  * - dev（storybook を含む）: /fonts/web/ の下を package から直に返す
- * - build: dist/client/fonts/web/ の下へ写す
+ * - build: dist/client/fonts/web/ の下へ写す（storybook の build も同じ）
+ *
+ * 字と一緒に、各 package の LICENSE（SIL Open Font License 1.1）を /fonts/web/licenses/<字>/LICENSE で配る。
+ * OFL 1.1 の第 2 条は、再配布する写しに著作権表示とライセンスを含めるよう求めている。
+ *
+ * storybook の build は base が './' で、配る場所の下の道（VRT の /api/v1/builds/{id}/storybook/ など）で開かれる。
+ * base が相対の時は、CSS から字を CSS の file の位置からの相対の道（../fonts/web/…）で指す。
+ * 本番の build（base が '/'）は絶対の道のまま（asset にせず、preload を並べないため）。
  */
 
 /** 字の file を配る道 */
@@ -39,16 +46,19 @@ const require = createRequire(import.meta.url);
 export const WEB_FONTS = [
   {
     family: 'Google Sans Flex',
+    slug: 'google-sans-flex',
     css: 'wght.css',
     root: () => path.dirname(require.resolve('@fontsource-variable/google-sans-flex/package.json')),
   },
   {
     family: 'Noto Sans JP',
+    slug: 'noto-sans-jp',
     css: 'wght.css',
     root: () => path.dirname(require.resolve('@fontsource-variable/noto-sans-jp/package.json')),
   },
   {
     family: 'Noto Sans',
+    slug: 'noto-sans',
     css: 'wght.css',
     root: () => path.dirname(require.resolve('@fontsource-variable/noto-sans/package.json')),
   },
@@ -130,8 +140,34 @@ export async function webFontFiles(): Promise<Map<string, string>> {
   return new Map((await webFontFaces()).map((face) => [face.name, face.file]));
 }
 
+/** 各 package の LICENSE の配る名（/fonts/web/ の下）→ 実体の絶対 path。中身は package の物のまま配る */
+export function webFontLicenses(): Map<string, string> {
+  return new Map(
+    WEB_FONTS.map((font) => [`licenses/${font.slug}/LICENSE`, path.join(font.root(), 'LICENSE')]),
+  );
+}
+
+/** /fonts/web/ の下で配る物の全て（字と LICENSE） */
+export async function webFontAssets(): Promise<Map<string, string>> {
+  return new Map([...(await webFontFiles()), ...webFontLicenses()]);
+}
+
+/**
+ * CSS から字を指す道の頭。base が相対（storybook の build の './'）なら、CSS の file の置き場
+ * （build.assetsDir）からの相対の道、そうでなければ /fonts/web/ の絶対の道。
+ */
+export function webFontUrlPrefix(base: string, assetsDir: string): string {
+  if (base.startsWith('/') || /^[a-z]+:/i.test(base)) return WEB_FONTS_PREFIX;
+  return `${path.posix.relative(assetsDir, WEB_FONTS_PREFIX.slice(1)) || '.'}/`;
+}
+
+/** virtual module の id から query（?direct・?import・?t=… など）を除いた物 */
+function withoutQuery(id: string): string {
+  return id.split('?', 1)[0]!;
+}
+
 /** virtual:web-fonts.css の中身 */
-export async function webFontsCss(): Promise<string> {
+export async function webFontsCss(urlPrefix: string = WEB_FONTS_PREFIX): Promise<string> {
   return (await webFontFaces())
     .map((face) =>
       [
@@ -140,7 +176,7 @@ export async function webFontsCss(): Promise<string> {
         '  font-style: normal;',
         '  font-display: swap;',
         `  font-weight: ${WEB_FONT_WEIGHT};`,
-        `  src: url('${WEB_FONTS_PREFIX}${face.name}') format('${face.format}');`,
+        `  src: url('${urlPrefix}${face.name}') format('${face.format}');`,
         `  unicode-range: ${face.unicodeRange};`,
         '}',
       ].join('\n'),
@@ -150,19 +186,27 @@ export async function webFontsCss(): Promise<string> {
 }
 
 export function webFonts(): Plugin[] {
+  let urlPrefix = WEB_FONTS_PREFIX;
   const css: Plugin = {
     name: 'app:web-fonts-css',
+    // vike dev は head に /@id/__x00__virtual:web-fonts.css?direct を並べるので、query を除いて比べる
     resolveId(id) {
-      return id === WEB_FONTS_MODULE ? RESOLVED_WEB_FONTS_MODULE : undefined;
+      const bare = withoutQuery(id);
+      return bare === WEB_FONTS_MODULE
+        ? `${RESOLVED_WEB_FONTS_MODULE}${id.slice(bare.length)}`
+        : undefined;
     },
     async load(id) {
-      return id === RESOLVED_WEB_FONTS_MODULE ? await webFontsCss() : undefined;
+      return withoutQuery(id) === RESOLVED_WEB_FONTS_MODULE
+        ? await webFontsCss(urlPrefix)
+        : undefined;
     },
-    // CSS の url() が /fonts/web/ を絶対の道で指すのは、asset にしないための意図である。
-    // Vite は public/ に無い絶対の道を「build の時に解けぬ」と字ごとに warning で出すので、この道の物だけ黙らせる
+    // CSS の url() が字を /fonts/web/ の道で指すのは、asset にしないための意図である。
+    // Vite は解けぬ道を「build の時に解けぬ」と字ごとに warning で出すので、この道の物だけ黙らせる
     configResolved(config) {
+      urlPrefix = webFontUrlPrefix(config.base, config.build.assetsDir);
       const quiet = (message: string) =>
-        message.trimStart().startsWith(WEB_FONTS_PREFIX) &&
+        message.trimStart().startsWith(urlPrefix) &&
         message.includes("didn't resolve at build time");
       const { warn, warnOnce } = config.logger;
       config.logger.warn = (message, options) => {
@@ -179,19 +223,22 @@ export function webFonts(): Plugin[] {
       server.middlewares.use(async (req, res, next) => {
         const pathname = new URL(req.url ?? '/', 'http://localhost').pathname;
         if (!pathname.startsWith(WEB_FONTS_PREFIX)) return next();
-        const file = (await webFontFiles()).get(pathname.slice(WEB_FONTS_PREFIX.length));
+        const file = (await webFontAssets()).get(pathname.slice(WEB_FONTS_PREFIX.length));
         if (!file) {
           res.statusCode = 404;
           res.end();
           return;
         }
-        res.setHeader('Content-Type', 'font/woff2');
+        res.setHeader(
+          'Content-Type',
+          file.endsWith('.woff2') ? 'font/woff2' : 'text/plain; charset=utf-8',
+        );
         res.end(await fs.readFile(file));
       });
     },
     applyToEnvironment: (environment) => environment.name === 'client',
     async generateBundle() {
-      for (const [name, file] of await webFontFiles()) {
+      for (const [name, file] of await webFontAssets()) {
         this.emitFile({
           type: 'asset',
           fileName: `${WEB_FONTS_PREFIX.slice(1)}${name}`,
