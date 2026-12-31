@@ -886,7 +886,7 @@ async fn public_task_forge_hides_links_from_private_project_repositories() {
         fx.tp.tenant_id,
         &format!(
             "P{}",
-            &Uuid::new_v4().simple().to_string()[..6].to_uppercase()
+            Uuid::new_v4().simple().to_string()[..6].to_uppercase()
         ),
     )
     .await;
