@@ -69,6 +69,14 @@ describe('useResolvedTenantId', () => {
     expect(get().isError.value).toBe(false);
   });
 
+  it('一覧でない応答では、落ちずに未解決のままにする', async () => {
+    getMock.mockResolvedValue({ data: { tasks: [], total: 0 }, error: undefined } as never);
+    const { get, flush } = mountComposable('acme');
+    await flush();
+    expect(get().tenantId.value).toBeNull();
+    expect(get().resolvedTenant.value).toBeNull();
+  });
+
   it('GET /v1/tenants 失敗時は isError を立てる', async () => {
     getMock.mockImplementation(async () => {
       throw { status: 500, message: 'server error' };

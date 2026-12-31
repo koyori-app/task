@@ -14,9 +14,10 @@ export function useResolvedTenantId(tenantDisplayId: MaybeRefOrGetter<string>) {
   const tenantsQuery = useTenantsQuery({ enabled: computed(() => !!displayId.value) });
 
   const resolvedTenant = computed<TenantResponse | null>(() => {
-    const data = tenantsQuery.data.value as TenantResponse[] | undefined;
-    if (!data || !displayId.value) return null;
-    return data.find((t) => t.display_id === displayId.value) ?? null;
+    const data: unknown = tenantsQuery.data.value;
+    // 一覧でない応答では解決しない（store の tenants と同じ扱い）。find が無く描画ごと落ちるのを防ぐ
+    if (!Array.isArray(data) || !displayId.value) return null;
+    return (data as TenantResponse[]).find((t) => t.display_id === displayId.value) ?? null;
   });
 
   const tenantId = computed<TenantUuid | null>(() => {
