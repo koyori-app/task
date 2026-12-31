@@ -36,7 +36,16 @@ export const WEB_FONTS_PREFIX = '/fonts/web/';
 
 /** @font-face を渡す virtual module の名。+Head.vue と storybook の preview が読む */
 export const WEB_FONTS_MODULE = 'virtual:web-fonts.css';
-const RESOLVED_WEB_FONTS_MODULE = `\0${WEB_FONTS_MODULE}`;
+
+/**
+ * 字の注釈だけを渡す virtual module の名。storybook の preview が、tailwind.css より先に読む。
+ *
+ * CSS の minify（lightningcss）は、file の頭に続けて並ぶ `/*!` の注釈だけを残し、途中の物は消す。
+ * storybook の build は tailwind と字の CSS を一つの file にまとめるので、字の注釈が途中に来て消える。
+ * 注釈だけを先に読ませると、file の頭に字の注釈と tailwind の注釈が続けて並び、両方が残る。
+ * 本番の build は字の CSS が別の file になり、その頭に注釈が来るので、+Head.vue は読まない。
+ */
+export const WEB_FONTS_NOTICE_MODULE = 'virtual:web-fonts-notice.css';
 
 const require = createRequire(import.meta.url);
 
@@ -229,14 +238,15 @@ export function webFonts(): Plugin[] {
     // vike dev は head に /@id/__x00__virtual:web-fonts.css?direct を並べるので、query を除いて比べる
     resolveId(id) {
       const bare = withoutQuery(id);
-      return bare === WEB_FONTS_MODULE
-        ? `${RESOLVED_WEB_FONTS_MODULE}${id.slice(bare.length)}`
+      return bare === WEB_FONTS_MODULE || bare === WEB_FONTS_NOTICE_MODULE
+        ? `\0${bare}${id.slice(bare.length)}`
         : undefined;
     },
     async load(id) {
-      return withoutQuery(id) === RESOLVED_WEB_FONTS_MODULE
-        ? await webFontsCss(urlPrefix)
-        : undefined;
+      const bare = withoutQuery(id);
+      if (bare === `\0${WEB_FONTS_MODULE}`) return await webFontsCss(urlPrefix);
+      if (bare === `\0${WEB_FONTS_NOTICE_MODULE}`) return await webFontsNotice(urlPrefix);
+      return undefined;
     },
     // CSS の url() が字を /fonts/web/ の道で指すのは、asset にしないための意図である。
     // Vite は解けぬ道を「build の時に解けぬ」と字ごとに warning で出すので、この道の物だけ黙らせる

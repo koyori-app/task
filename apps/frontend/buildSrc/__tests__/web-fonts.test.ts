@@ -18,6 +18,7 @@ import {
   webFontUrlPrefix,
   webFontsCss,
   webFontsNotice,
+  WEB_FONTS_NOTICE_MODULE,
   webFonts,
 } from '../web-fonts';
 
@@ -178,6 +179,17 @@ describe('本文の字（web-fonts）', () => {
     expect(await webFontsNotice()).toBe(
       (await webFontsCss()).slice(0, (await webFontsNotice()).length),
     );
+  });
+
+  it('storybook の preview は注釈だけの virtual module を tailwind.css より先に読む（まとめた CSS の頭に注釈を置き、minify で消さない）', async () => {
+    const { resolveId, load } = cssHooks('./');
+    const id = resolveId(`${WEB_FONTS_NOTICE_MODULE}?direct`)!;
+    expect(id).toBe(`\0${WEB_FONTS_NOTICE_MODULE}?direct`);
+    expect(await load(id)).toBe(await webFontsNotice('../fonts/web/'));
+    const preview = await read('.storybook/preview.ts');
+    const notice = preview.indexOf(`import '${WEB_FONTS_NOTICE_MODULE}';`);
+    expect(notice).toBeGreaterThanOrEqual(0);
+    expect(notice).toBeLessThan(preview.indexOf("import '@/assets/css/tailwind.css';"));
   });
 
   it('README の Bundled third-party assets に三つの字とライセンスを書く', async () => {
