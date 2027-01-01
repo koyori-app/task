@@ -13,8 +13,8 @@ catalogs:
       specifier: 0.1.0-alpha.9
       version: 0.1.0-alpha.9
     '@koyori-app/arc-vue':
-      specifier: 0.1.0-alpha.9
-      version: 0.1.0-alpha.9
+      specifier: 0.1.0-alpha.10
+      version: 0.1.0-alpha.10
     '@koyori-app/ui-vue':
       specifier: 0.16.0
       version: 0.16.0
@@ -140,7 +140,7 @@ importers:
         version: 0.1.0-alpha.9
       '@koyori-app/arc-vue':
         specifier: 'catalog:'
-        version: 0.1.0-alpha.9(@koyori-app/arc@0.1.0-alpha.9)(vue@3.5.47(typescript@6.0.3))
+        version: 0.1.0-alpha.10(@koyori-app/arc@0.1.0-alpha.9)(vue@3.5.47(typescript@6.0.3))
       '@koyori-app/openapi-vue-query':
         specifier: 0.1.4
         version: 0.1.4(@tanstack/vue-query@5.104.0(vue@3.5.47(typescript@6.0.3)))(openapi-fetch@0.17.0)(openapi-typescript-helpers@0.1.0)(vue@3.5.47(typescript@6.0.3))
@@ -1492,8 +1492,8 @@ packages:
     peerDependencies:
       solid-js: ^1.8.8
 
-  '@koyori-app/arc-vue@0.1.0-alpha.9':
-    resolution: {integrity: sha512-0QfdweU0KsuDkxYbakII+IXKoE/gznVwGO/GqLHrN3Kh01rtyxXo70ijr5WpNQGuI9fqvsSkzfz+Zc/1iPlZOA==}
+  '@koyori-app/arc-vue@0.1.0-alpha.10':
+    resolution: {integrity: sha512-ZdJx0/AB8B8jIILeTZsUJrCgOUy+gDKaAeMInHg0hTCZz072dlU+T4/QxYm1Z4d/nzOxBl94kSkOvedtFMGsjA==}
     peerDependencies:
       '@koyori-app/arc': ^0.1.0-alpha.1
       vue: ^3.5.0
@@ -9728,7 +9728,7 @@ snapshots:
       '@solid-primitives/utils': 6.4.1(solid-js@1.9.15)
       solid-js: 1.9.15
 
-  '@koyori-app/arc-vue@0.1.0-alpha.9(@koyori-app/arc@0.1.0-alpha.9)(vue@3.5.47(typescript@6.0.3))':
+  '@koyori-app/arc-vue@0.1.0-alpha.10(@koyori-app/arc@0.1.0-alpha.9)(vue@3.5.47(typescript@6.0.3))':
     dependencies:
       '@koyori-app/arc': 0.1.0-alpha.9
       vue: 3.5.47(typescript@6.0.3)
