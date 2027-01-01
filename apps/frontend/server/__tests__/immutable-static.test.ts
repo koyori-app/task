@@ -1,3 +1,5 @@
+import { existsSync } from 'node:fs';
+
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -19,11 +21,11 @@ describe('isHashedStaticPath', () => {
     expect(isHashedStaticPath('/assets/static/photo.Ab12Cd34.webp')).toBe(true);
   });
 
-  it('中身の hash を名前に入れた字（.<hash10>.woff2）に当たる。道の名には依らぬ', () => {
+  it('同梱の字（/fonts/web/ の直の下の .<hash10>.woff2）に当たる', () => {
     expect(
       isHashedStaticPath('/fonts/web/noto-sans-jp-japanese-wght-normal-1.AbCd_fGh-J.woff2'),
     ).toBe(true);
-    expect(isHashedStaticPath('/elsewhere/family.0123456789.woff2')).toBe(true);
+    expect(isHashedStaticPath('/fonts/web/family.0123456789.woff2')).toBe(true);
   });
 
   it('hash を持たぬ名には当たらぬ', () => {
@@ -49,9 +51,47 @@ describe('isHashedStaticPath', () => {
     expect(isHashedStaticPath('/other/chunk-CgmABjMJ.js')).toBe(false);
   });
 
-  it('/assets/ の下でも、名前に hash の形が無ければ当たらぬ', () => {
+  it('名前が似ていても、vike の出力の道の外には当たらぬ（手で置いた file）', () => {
+    // /assets/ の直の下
+    expect(isHashedStaticPath('/assets/icon-download.svg')).toBe(false);
+    expect(isHashedStaticPath('/assets/icon.abcdefgh.svg')).toBe(false);
+    expect(isHashedStaticPath('/assets/x-abcdefgh.js')).toBe(false);
+    // vike が組む三つの dir の外
+    expect(isHashedStaticPath('/assets/images/x-abcdefgh.js')).toBe(false);
+    expect(isHashedStaticPath('/assets/images/x.abcdefgh.js')).toBe(false);
+    expect(isHashedStaticPath('/assets/other/chunks/chunk-abcdefgh.js')).toBe(false);
+    // 三つの dir の下の、vike が付けぬ名の形と、下の dir
+    expect(isHashedStaticPath('/assets/chunks/x.abcdefgh.js')).toBe(false);
+    expect(isHashedStaticPath('/assets/chunks/chunk-abcdefgh.css')).toBe(false);
+    expect(isHashedStaticPath('/assets/entries/x-abcdefgh.js')).toBe(false);
+    expect(isHashedStaticPath('/assets/entries/x.abcdefgh.css')).toBe(false);
+    expect(isHashedStaticPath('/assets/entries/nested/x.abcdefgh.js')).toBe(false);
+    expect(isHashedStaticPath('/assets/static/icon-download.svg')).toBe(false);
+    expect(isHashedStaticPath('/assets/static/nested/x.abcdefgh.svg')).toBe(false);
+    // hash の字数が違う
+    expect(isHashedStaticPath('/assets/chunks/chunk-abcdefg.js')).toBe(false);
+    expect(isHashedStaticPath('/assets/chunks/chunk-abcdefghi.js')).toBe(false);
+    expect(isHashedStaticPath('/assets/static/x.abcdefghi.css')).toBe(false);
+    // 字は /fonts/web/ の直の下だけ
+    expect(isHashedStaticPath('/fonts/family.0123456789.woff2')).toBe(false);
+    expect(isHashedStaticPath('/elsewhere/family.0123456789.woff2')).toBe(false);
+    expect(isHashedStaticPath('/assets/family.0123456789.woff2')).toBe(false);
+    expect(isHashedStaticPath('/fonts/web/licenses/noto-sans-jp/family.0123456789.woff2')).toBe(
+      false,
+    );
+    expect(isHashedStaticPath('/fonts/web/family.0123456789.woff')).toBe(false);
+    expect(isHashedStaticPath('/fonts/web/family.012345678.woff2')).toBe(false);
+  });
+
+  it('public/assets/ は置かぬ（public/ の file は dist/client の同じ道に写り、vike の出力の道に混ざるため）', () => {
+    // vitest の cwd は apps/frontend（他の試験の相対の読みと同じ）
+    expect(existsSync('public/assets')).toBe(false);
+  });
+
+  it('vike の三つの dir の下でも、名前に hash の形が無ければ当たらぬ', () => {
     expect(isHashedStaticPath('/assets/')).toBe(false);
     expect(isHashedStaticPath('/assets/app.js')).toBe(false);
+    expect(isHashedStaticPath('/assets/chunks/')).toBe(false);
     expect(isHashedStaticPath('/assets/chunks/chunk-short.js')).toBe(false);
     expect(isHashedStaticPath('/assets/chunks/chunk-CgmABjMJ')).toBe(false);
   });

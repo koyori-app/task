@@ -9,26 +9,44 @@
  * のように、名前が変わらず中身が変わる file にまで 1 年が付いてしまう。そのため、道ごとに決められる
  * この middleware で付ける。
  *
- * 付ける道は、名前に hash を持つ次の二つの形だけ。
- * - `/assets/` の下で、名前の終わりが `.<hash>.<拡張子>` か `-<hash>.<拡張子>` の形（Vite の出力。
- *   hash は 8 字の base64url。entries は `name.hash.js`、chunks は `chunk-hash.js`、static は `name.hash.css`）。
- * - どこにあっても、名前の終わりが `.<hash>.woff2` の形（本文の字。hash は中身の sha256 の先頭 10 字の
- *   base64url）。道の名は書かず、名前の形だけで決める。
+ * immutable は、誤って付けると、名前が変わらぬ限り直せぬ（手前の CDN の cache は purge に頼る）。
+ * そのため、名前の形だけでなく、道も縛る。付ける道は次の二つだけ。
+ * - vike（Vite）の build が組む出力の道。dist/client/assets/ の直の下の三つの dir で、名前の形も dir ごとに決まる。
+ *   build.assetsDir は既定の `assets` のまま（vite.config.ts で変えておらぬ）。vike の
+ *   pluginDistFileNames.js が、次の名を付ける。hash は 8 字の base64url。
+ *     /assets/entries/<name>.<hash>.js
+ *     /assets/chunks/chunk-<hash>.js
+ *     /assets/static/<name>.<hash>.<拡張子>
+ * - 同梱の字の道。/fonts/web/ の直の下の `<name>.<hash>.woff2`。hash は中身の sha256 の先頭 10 字の
+ *   base64url。下の dir（/fonts/web/licenses/ など）には付けぬ。
+ *
+ * 道を固定する代わりに build の manifest を読む案もあったが、採らなかった。manifest（dist/assets.json）は
+ * vike の内部の形で、起動時に読む処理が増え、読めぬ時の振る舞いも決めねばならぬ。道を固定すれば、
+ * vike の出力の道は上の三つだけで、名も vike が決めるので、誤って付く恐れは手で置いた file だけになる。
+ * public/ の file は dist/client の同じ相対の道に写されるので、public/assets/ に file を置くと、上の道に
+ * 混ざりうる。server/__tests__/immutable-static.test.ts が、public/assets/ が無いことを縛る。
  *
  * 付けぬ物: HTML、/sw.js、favicon、manifest、/pdf-viewer/ の中、LICENSE.txt など、名前に hash が無い file。
+ * 上の道の外に置いた file には、名前の形が似ていても付けぬ。
  */
 
-/** `/assets/` の下の、Vite が名前に hash を入れた file */
-const VITE_HASHED = /^\/assets\/(?:[^/]+\/)*[^/]+[.-][A-Za-z0-9_-]{8}\.[A-Za-z0-9]+$/;
+/** vike の出力の道。dist/client/assets/ の直の下の entries・chunks・static だけ */
+const VIKE_HASHED = new RegExp(
+  '^/assets/(?:' +
+    'entries/[^/]+\\.[A-Za-z0-9_-]{8}\\.js' +
+    '|chunks/chunk-[A-Za-z0-9_-]{8}\\.js' +
+    '|static/[^/]+\\.[A-Za-z0-9_-]{8}\\.[A-Za-z0-9]+' +
+    ')$',
+);
 
-/** 中身の hash を名前に入れた字（`<name>.<hash10>.woff2`） */
-const HASHED_FONT = /\/[^/]+\.[A-Za-z0-9_-]{10}\.woff2$/;
+/** 同梱の字の道。/fonts/web/ の直の下の `<name>.<hash10>.woff2` */
+const HASHED_FONT = /^\/fonts\/web\/[^/]+\.[A-Za-z0-9_-]{10}\.woff2$/;
 
 export const IMMUTABLE_CACHE_CONTROL = 'public, max-age=31536000, immutable';
 
 /** 道の名が、名前に hash を持つ静的な file を指すか */
 export function isHashedStaticPath(pathname: string): boolean {
-  return VITE_HASHED.test(pathname) || HASHED_FONT.test(pathname);
+  return VIKE_HASHED.test(pathname) || HASHED_FONT.test(pathname);
 }
 
 type Next = () => Response | Promise<Response>;
