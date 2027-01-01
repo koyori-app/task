@@ -41,7 +41,7 @@
     "@sentry/vue": "11.16.0",
     "@tanstack/vue-form": "1.33.6",
     "@tanstack/vue-query": "5.104.0",
-    "@tanstack/vue-table": "9.3.1",
+    "@tanstack/vue-table": "9.3.8",
     "@tiptap/core": "catalog:",
     "@tiptap/extension-code-block-lowlight": "catalog:",
     "@tiptap/extension-collaboration": "catalog:",
