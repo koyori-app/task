@@ -233,6 +233,24 @@
       "matchManagers": ["cargo"],
       "matchFileNames": ["apps/backend/crates/workspace-hack/Cargo.toml"],
       "enabled": false
+    },
+    {
+      // mermaid は 11.16.1 で凍結する。
+      // 何のために止めたか: mermaid 11.17.0 で C4 の renderer が unified へ
+      // 移り、C4 図の見た目が変わる（上流 issue #7849）。11.17.2 の描画も
+      // 12.0.0 と同一であり、上げれば同じ退行を踏む。
+      // #7849 は C4 の unified renderer への移行を終えて 2026-12-12 に閉じた。
+      // legacy の描画が上流に戻る見込みは無いので、上流の修正を待っても解けない。
+      // 何が起きたら解くか: frontend の mermaid を上げる PR で、Storybook の
+      // KfmMermaid の C4Context story の VRT の差を確かめ、その差（unified の C4）を
+      // 受け入れると決めたとき。決めたら、その PR でこの rule を消す
+      // （消せば renovate は再び上げ始める）。
+      // 止めるのは frontend だけ。docs/package.json の mermaid は 12 系を使っており、
+      // 更新を止める理由が無い。
+      "matchManagers": ["npm"],
+      "matchFileNames": ["apps/frontend/package.json"],
+      "matchPackageNames": ["mermaid"],
+      "enabled": false
     }
   ]
 }
