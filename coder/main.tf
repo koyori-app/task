@@ -82,7 +82,7 @@ resource "coder_agent" "main" {
 module "git-clone" {
   count    = data.coder_workspace.me.start_count
   source   = "registry.coder.com/coder/git-clone/coder"
-  version  = "2.0.5"
+  version  = "2.0.6"
   agent_id = coder_agent.main.id
   url      = "git@github.com:koyori-app/task.git"
   base_dir = "~/works"
