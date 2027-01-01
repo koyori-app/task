@@ -128,12 +128,8 @@ describe('字の並び（tailwind.css）', () => {
 });
 
 describe('既定の CSS（tailwind.css）', () => {
-  const imports = [...tailwindCss.matchAll(/@import url\('([^']+)'\)/g)].map(([, url]) => url!);
-
-  it('Google Fonts の取り込みは一本だけで、本文の字だけを引く（字の CSS を取りに行く回数を増やさない）', () => {
-    expect(imports).toEqual([
-      'https://fonts.googleapis.com/css2?family=Google+Sans+Flex:wght@400..700&family=Noto+Sans+JP:wght@400..700&family=Noto+Sans:wght@400;500;600;700&display=swap',
-    ]);
+  it('Google Fonts を取り込まない（閲覧者の IP を外へ送らない。本文の字は同梱して配る。TASK-950）', () => {
+    expect(tailwindCss).not.toMatch(/fonts\.googleapis\.com|fonts\.gstatic\.com/);
   });
 
   it('既定の CSS は絵文字の字を引かない（末尾の Noto Color Emoji が Google の字を指さない）', () => {

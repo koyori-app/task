@@ -17,6 +17,8 @@
 
 <script setup lang="ts">
 import '@/assets/css/tailwind.css';
+// 本文の字の @font-face（buildSrc/web-fonts.ts が package の CSS から組む。字は /fonts/web/ から配る）
+import 'virtual:web-fonts.css';
 import { themeScript } from '@koyori-app/ui-vue';
 import { emojiFontBootScript } from '@/lib/emoji-font';
 import { FAVICONS, MANIFEST_PATH, PWA_ICONS, PWA_THEME_COLOR } from '@/lib/pwa/app-manifest';
@@ -55,10 +57,6 @@ const umamiScripts =
     : [];
 
 useHead({
-  link: [
-    { rel: 'preconnect', href: 'https://fonts.googleapis.com' },
-    { rel: 'preconnect', href: 'https://fonts.gstatic.com', crossorigin: '' },
-  ],
   script: [
     // 配色（html の data-theme）を、body を描く前に決める。まだ選んでいなければ OS の配色、選んでいれば残した値
     { key: 'koyori-theme', innerHTML: themeScript, tagPriority: 'critical' },

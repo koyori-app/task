@@ -9,6 +9,15 @@ catalogs:
     '@floating-ui/dom':
       specifier: 1.8.0
       version: 1.8.0
+    '@fontsource-variable/google-sans-flex':
+      specifier: ^6.0.2
+      version: 6.0.2
+    '@fontsource-variable/noto-sans':
+      specifier: ^6.0.2
+      version: 6.0.2
+    '@fontsource-variable/noto-sans-jp':
+      specifier: ^6.0.1
+      version: 6.0.1
     '@koyori-app/arc':
       specifier: 0.1.0-alpha.9
       version: 0.1.0-alpha.9
@@ -132,6 +141,15 @@ importers:
       '@floating-ui/dom':
         specifier: 'catalog:'
         version: 1.8.0
+      '@fontsource-variable/google-sans-flex':
+        specifier: 'catalog:'
+        version: 6.0.2
+      '@fontsource-variable/noto-sans':
+        specifier: 'catalog:'
+        version: 6.0.2
+      '@fontsource-variable/noto-sans-jp':
+        specifier: 'catalog:'
+        version: 6.0.1
       '@formkit/drag-and-drop':
         specifier: 0.7.0
         version: 0.7.0
@@ -1164,6 +1182,15 @@ packages:
 
   '@floating-ui/utils@0.2.12':
     resolution: {integrity: sha512-HpCo8tmWzLVad5s2d19EhAz5zqrrQ6s69qd6moPMQvkOuSwDT1YgRfWSVuc4ennqrgv3OHppiOGMQ7oC13yIww==}
+
+  '@fontsource-variable/google-sans-flex@6.0.2':
+    resolution: {integrity: sha512-7LSDXejqIBOms0IwVZhBefUXEoXpZrgdgqi3w7YmxKdgJTso1KH7NQOsSvmJp+DbeSSA/3lIrsFeXZaQRzsKeA==}
+
+  '@fontsource-variable/noto-sans-jp@6.0.1':
+    resolution: {integrity: sha512-kb9740Yiw2GVmFrVT9wXOgDYWzOdd2MvpFECIf4QoY7e7SxZi0re1Txdz5ZESQ6+qw4O15auxJgV0V2tsddpUw==}
+
+  '@fontsource-variable/noto-sans@6.0.2':
+    resolution: {integrity: sha512-MLlo/LXKnlUVDOhN57LSoEbbNXLuiLaKSxmdTymy9tU1nWnD5l9T1jqvpcaY9NPzaerJdcOtoFCLbhKctEUKPw==}
 
   '@formkit/drag-and-drop@0.7.0':
     resolution: {integrity: sha512-nKK0tdxa9cXgr7mpQHQ/1Z9wS/oe3gI57U8jNlWYsoges0eH2ah7Fa6PBltXkIHZlnkQXAFmKorwUBXq6jsBwA==}
@@ -9343,6 +9370,12 @@ snapshots:
       '@floating-ui/utils': 0.2.12
 
   '@floating-ui/utils@0.2.12': {}
+
+  '@fontsource-variable/google-sans-flex@6.0.2': {}
+
+  '@fontsource-variable/noto-sans-jp@6.0.1': {}
+
+  '@fontsource-variable/noto-sans@6.0.2': {}
 
   '@formkit/drag-and-drop@0.7.0': {}
 
