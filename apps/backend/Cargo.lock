@@ -1055,7 +1055,7 @@ dependencies = [
  "uuid",
  "webauthn-authenticator-rs",
  "webauthn-rs",
- "webauthn-rs-proto",
+ "webauthn-rs-proto 0.6.3",
  "wiremock",
  "workspace-hack",
  "yrs",
@@ -6432,7 +6432,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.2",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
@@ -7475,7 +7475,7 @@ dependencies = [
  "url",
  "uuid",
  "webauthn-rs-core",
- "webauthn-rs-proto",
+ "webauthn-rs-proto 0.5.5",
 ]
 
 [[package]]
@@ -7515,7 +7515,7 @@ dependencies = [
  "url",
  "uuid",
  "webauthn-attestation-ca",
- "webauthn-rs-proto",
+ "webauthn-rs-proto 0.5.5",
  "x509-parser",
 ]
 
@@ -7529,6 +7529,19 @@ dependencies = [
  "base64urlsafedata",
  "serde",
  "serde_json",
+ "url",
+]
+
+[[package]]
+name = "webauthn-rs-proto"
+version = "0.6.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ded2cec68c9a9f8125c02b2fd5d258d765eb75bba6832db2146bf99f2894c67e"
+dependencies = [
+ "base64 0.21.7",
+ "serde",
+ "serde_json",
+ "serde_with",
  "url",
 ]
 
