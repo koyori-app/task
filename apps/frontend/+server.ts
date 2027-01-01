@@ -1,5 +1,6 @@
 import type { Server } from 'vike/types';
 import { getApp } from './server/elysia';
+import { immutableStaticHeaders } from './server/immutable-static';
 import { pdfViewerStaticHeaders } from './server/pdf-viewer-headers';
 import { pwaStaticHeaders } from './server/pwa';
 
@@ -21,7 +22,7 @@ export default {
   prod: {
     port,
     // 静的な物（dist/client）は Elysia より前で配られる。/sw.js と、添付の PDF の viewer
-    // （/pdf-viewer/）の header はここで揃える。
-    middleware: [pwaStaticHeaders, pdfViewerStaticHeaders],
+    // （/pdf-viewer/）の header、名前に hash を持つ file の長い cache はここで揃える。
+    middleware: [pwaStaticHeaders, pdfViewerStaticHeaders, immutableStaticHeaders],
   },
 } satisfies Server;
