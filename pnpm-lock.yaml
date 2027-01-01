@@ -10,8 +10,8 @@ catalogs:
       specifier: 1.8.0
       version: 1.8.0
     '@koyori-app/arc':
-      specifier: 0.1.0-alpha.9
-      version: 0.1.0-alpha.9
+      specifier: 0.1.0-alpha.10
+      version: 0.1.0-alpha.10
     '@koyori-app/arc-vue':
       specifier: 0.1.0-alpha.9
       version: 0.1.0-alpha.9
@@ -137,10 +137,10 @@ importers:
         version: 0.7.0
       '@koyori-app/arc':
         specifier: 'catalog:'
-        version: 0.1.0-alpha.9
+        version: 0.1.0-alpha.10
       '@koyori-app/arc-vue':
         specifier: 'catalog:'
-        version: 0.1.0-alpha.9(@koyori-app/arc@0.1.0-alpha.9)(vue@3.5.47(typescript@6.0.3))
+        version: 0.1.0-alpha.9(@koyori-app/arc@0.1.0-alpha.10)(vue@3.5.47(typescript@6.0.3))
       '@koyori-app/openapi-vue-query':
         specifier: 0.1.4
         version: 0.1.4(@tanstack/vue-query@5.104.0(vue@3.5.47(typescript@6.0.3)))(openapi-fetch@0.17.0)(openapi-typescript-helpers@0.1.0)(vue@3.5.47(typescript@6.0.3))
@@ -1498,8 +1498,8 @@ packages:
       '@koyori-app/arc': ^0.1.0-alpha.1
       vue: ^3.5.0
 
-  '@koyori-app/arc@0.1.0-alpha.9':
-    resolution: {integrity: sha512-U8eQnoBa1QgDfTXPhedRMoJSUJOqsWLjmc4n5uJ0zXpQrplZwA0Uyt+sxa0RcwMIsLn43tL0l3wPEwS3AI6+BQ==}
+  '@koyori-app/arc@0.1.0-alpha.10':
+    resolution: {integrity: sha512-i4hXSaW8t+XeM+Nwi7D9J/dDDWNAjE8iA35Csrh/w3LsUZvo0wyHYmk9kRa42OE6WiG2m57pF+G/i1tO7gIUxg==}
 
   '@koyori-app/openapi-vue-query@0.1.4':
     resolution: {integrity: sha512-qJnpQoyt7SLf0c+VKKGOaJPksf0yiSlSN0Ooac04nkJxJiWVX4lauUeSrlqyCxu6A2VKs94Tu6d/wu8N3tKhEw==}
@@ -9728,12 +9728,12 @@ snapshots:
       '@solid-primitives/utils': 6.4.1(solid-js@1.9.15)
       solid-js: 1.9.15
 
-  '@koyori-app/arc-vue@0.1.0-alpha.9(@koyori-app/arc@0.1.0-alpha.9)(vue@3.5.47(typescript@6.0.3))':
+  '@koyori-app/arc-vue@0.1.0-alpha.9(@koyori-app/arc@0.1.0-alpha.10)(vue@3.5.47(typescript@6.0.3))':
     dependencies:
-      '@koyori-app/arc': 0.1.0-alpha.9
+      '@koyori-app/arc': 0.1.0-alpha.10
       vue: 3.5.47(typescript@6.0.3)
 
-  '@koyori-app/arc@0.1.0-alpha.9': {}
+  '@koyori-app/arc@0.1.0-alpha.10': {}
 
   '@koyori-app/openapi-vue-query@0.1.4(@tanstack/vue-query@5.104.0(vue@3.5.47(typescript@6.0.3)))(openapi-fetch@0.17.0)(openapi-typescript-helpers@0.1.0)(vue@3.5.47(typescript@6.0.3))':
     dependencies:
