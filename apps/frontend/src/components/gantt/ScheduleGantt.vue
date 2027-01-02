@@ -668,33 +668,44 @@ const highlightTarget = computed(() => {
 // 離す前に消え、click が届かず課題が開かぬ（行の focus の強調は、棒を押した mousedown の blur で
 // 外れる）
 const highlightTaskId = ref<string | undefined>(highlightTarget.value);
-const chartPressed = ref(false);
+// 押し始めた pointer の id。null は押していない。別の指やペンの pointer が押し離ししても、押し始めた
+// pointer を離すまでは保留を続ける
+const chartPressedPointerId = ref<number | null>(null);
 let highlightFrame = 0;
 function drawHighlight() {
   cancelAnimationFrame(highlightFrame);
-  if (chartPressed.value) return;
+  if (chartPressedPointerId.value !== null) return;
   highlightFrame = requestAnimationFrame(() => {
     highlightTaskId.value = highlightTarget.value;
   });
 }
 watch(highlightTarget, drawHighlight);
-function onChartPointerDown() {
-  chartPressed.value = true;
+function onChartPointerDown(event: PointerEvent) {
+  // 押している間の別の pointer の pointerdown は、保留を続けるだけ（押し始めた id を上書きせぬ）
+  if (chartPressedPointerId.value === null) chartPressedPointerId.value = event.pointerId;
   cancelAnimationFrame(highlightFrame);
 }
-// 離した時（図の外で離した時も）、押しを取り消された時、窓が focus を失った時に解く。click は
-// pointerup の後に来るので、解くのは次の task に回す（click と taskClick を描き直しの前に済ませる）
+// 押し始めた pointer を離した時（図の外で離した時も）、その押しを取り消された時、その pointer が
+// ボタンを離したまま動いた時（離した pointerup が窓の外に落ちた時）と、窓が focus を失った時
+// （id によらず）に解く。click は pointerup の後に来るので、解くのは次の task に回す（click と
+// taskClick を描き直しの前に済ませる）
 let releaseTimer: ReturnType<typeof setTimeout> | undefined;
 function releaseChartPress() {
-  if (!chartPressed.value) return;
+  if (chartPressedPointerId.value === null) return;
   clearTimeout(releaseTimer);
   releaseTimer = setTimeout(() => {
-    chartPressed.value = false;
+    chartPressedPointerId.value = null;
     drawHighlight();
   }, 0);
 }
-useEventListener(window, 'pointerup', releaseChartPress, { capture: true });
-useEventListener(window, 'pointercancel', releaseChartPress, { capture: true });
+function releaseChartPressOf(event: PointerEvent) {
+  if (event.pointerId !== chartPressedPointerId.value) return;
+  if (event.type === 'pointermove' && event.buttons !== 0) return;
+  releaseChartPress();
+}
+useEventListener(window, 'pointerup', releaseChartPressOf, { capture: true });
+useEventListener(window, 'pointercancel', releaseChartPressOf, { capture: true });
+useEventListener(window, 'pointermove', releaseChartPressOf, { capture: true, passive: true });
 useEventListener(window, 'blur', releaseChartPress);
 onBeforeUnmount(() => {
   cancelAnimationFrame(highlightFrame);

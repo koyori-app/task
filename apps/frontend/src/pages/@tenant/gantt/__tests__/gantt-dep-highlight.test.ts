@@ -172,9 +172,18 @@ function focusVisibleOn(element: Element, visible: boolean | 'throw') {
 
 const group = (wrapper: VueWrapper, key: string) =>
   wrapper.get(`[data-testid="gantt-group-${key}"]`);
-// 図の箱（GanttChart を包む、押しを受ける要素）を押す
-async function pressChart(wrapper: VueWrapper) {
-  chart(wrapper).element.parentElement!.dispatchEvent(new Event('pointerdown'));
+/** pointer の event（happy-dom の PointerEvent に頼らず、pointerId と buttons を持たせる） */
+function pointer(type: string, pointerId: number, buttons = 0) {
+  const event = new Event(type, { bubbles: true });
+  Object.defineProperties(event, {
+    pointerId: { value: pointerId },
+    buttons: { value: buttons },
+  });
+  return event;
+}
+// 図の箱（GanttChart を包む、押しを受ける要素）を pointer の id で押す
+async function pressChart(wrapper: VueWrapper, pointerId = 1) {
+  chart(wrapper).element.parentElement!.dispatchEvent(pointer('pointerdown', pointerId, 1));
   await flushPromises();
 }
 const nextTask = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -362,7 +371,7 @@ describe('依存の辺の強弱と強調', () => {
     await row(wrapper, 'a').trigger('blur');
     await settle();
     expect(highlight(wrapper)).toBe('a');
-    window.dispatchEvent(new Event('pointerup'));
+    window.dispatchEvent(pointer('pointerup', 1));
     await nextTask();
     await settle();
     expect(highlight(wrapper)).toBeUndefined();
@@ -378,10 +387,66 @@ describe('依存の辺の強弱と強調', () => {
       await row(wrapper, 'b').trigger('mouseleave');
       await settle();
       expect(highlight(wrapper), release).toBe('b');
-      window.dispatchEvent(new Event(release));
+      window.dispatchEvent(release === 'blur' ? new Event('blur') : pointer(release, 1));
       await nextTask();
       await settle();
       expect(highlight(wrapper), release).toBeUndefined();
     }
+  });
+
+  it('押し始めたのと別の pointer の pointerup と pointercancel では保留を解かず、同じ id の pointerup で解く', async () => {
+    const wrapper = mountPage();
+    await settle();
+    focusVisibleOn(row(wrapper, 'a').element, true);
+    await row(wrapper, 'a').trigger('focus');
+    await settle();
+    // mouse（id 1）で棒を押したまま、別の指（id 2）でページの空白をタップする
+    await pressChart(wrapper, 1);
+    await row(wrapper, 'a').trigger('blur');
+    window.dispatchEvent(pointer('pointerup', 2));
+    window.dispatchEvent(pointer('pointercancel', 2));
+    await nextTask();
+    await settle();
+    expect(highlight(wrapper)).toBe('a');
+    window.dispatchEvent(pointer('pointerup', 1));
+    await nextTask();
+    await settle();
+    expect(highlight(wrapper)).toBeUndefined();
+  });
+
+  it('押している間の別の pointer の pointerdown は、押し始めた id を上書きせぬ', async () => {
+    const wrapper = mountPage();
+    await settle();
+    await row(wrapper, 'b').trigger('mouseenter');
+    await settle();
+    await pressChart(wrapper, 1);
+    await pressChart(wrapper, 2);
+    await row(wrapper, 'b').trigger('mouseleave');
+    window.dispatchEvent(pointer('pointerup', 2));
+    await nextTask();
+    await settle();
+    expect(highlight(wrapper)).toBe('b');
+    window.dispatchEvent(pointer('pointerup', 1));
+    await nextTask();
+    await settle();
+    expect(highlight(wrapper)).toBeUndefined();
+  });
+
+  it('押し始めた pointer がボタンを離したまま動いた時（pointerup が窓の外に落ちた時）に解く', async () => {
+    const wrapper = mountPage();
+    await settle();
+    await row(wrapper, 'b').trigger('mouseenter');
+    await settle();
+    await pressChart(wrapper, 1);
+    await row(wrapper, 'b').trigger('mouseleave');
+    // 押したまま動く間は解かぬ
+    window.dispatchEvent(pointer('pointermove', 1, 1));
+    await nextTask();
+    await settle();
+    expect(highlight(wrapper)).toBe('b');
+    window.dispatchEvent(pointer('pointermove', 1, 0));
+    await nextTask();
+    await settle();
+    expect(highlight(wrapper)).toBeUndefined();
   });
 });
