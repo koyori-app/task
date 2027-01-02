@@ -1123,6 +1123,103 @@ async fn public_milestone_counts_exclude_members_only_tasks() {
     );
 }
 
+/// 公開の読み取りのスプリント詳細は、件数にもバーンダウンにもメンバー限定のタスクを数えない。
+/// 所属者は両方を数える（TASK-907）。
+#[tokio::test]
+async fn public_sprint_counts_and_burndown_exclude_members_only_tasks() {
+    use sea_orm::{ConnectionTrait, Statement};
+
+    let mut app = TestApp::new().await;
+    let fx = setup(&mut app).await;
+    login(&mut app, &fx.owner).await;
+    let resp = app
+        .post_json_with_session(
+            &format!("{}/sprints", base(&fx)),
+            json!({ "name": "スプリント 1", "start_date": "2026-06-01", "end_date": "2026-06-14" }),
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let sprint: Value = resp.json().await.expect("sprint json");
+    let sprint_id = sprint["id"].as_str().expect("sprint id").to_string();
+    let mut task_ids = Vec::new();
+    for members_only in [true, false] {
+        let (task_id, _) = create_task(
+            &mut app,
+            &fx,
+            json!({
+                "title": "スプリントのタスク",
+                "status_id": fx.status_id,
+                "members_only": members_only
+            }),
+        )
+        .await;
+        task_ids.push(task_id);
+    }
+    let assign = app
+        .post_json_with_session(
+            &format!("{}/sprints/{sprint_id}/tasks", base(&fx)),
+            json!({ "task_ids": task_ids }),
+        )
+        .await;
+    assert_eq!(assign.status(), StatusCode::OK);
+    // バーンダウンが作った日に依らぬよう、タスクをスプリントの初日に作ったことにする
+    app.state
+        .db
+        .execute_raw(Statement::from_sql_and_values(
+            app.state.db.get_database_backend(),
+            "UPDATE tasks SET created_at = $1::timestamptz WHERE id IN ($2, $3)",
+            [
+                "2026-06-01T09:00:00Z".into(),
+                task_ids[0].into(),
+                task_ids[1].into(),
+            ],
+        ))
+        .await
+        .expect("set task created_at");
+    enable_public(&mut app, &fx, false).await;
+    let path = format!("{}/sprints/{sprint_id}", base(&fx));
+
+    fn remaining(detail: &Value) -> (i64, u64) {
+        let burndown = detail["burndown"].as_array().expect("burndown");
+        let first = burndown.first().expect("first burndown point");
+        let last = burndown.last().expect("last burndown point");
+        (
+            first["ideal_remaining"].as_i64().expect("ideal_remaining"),
+            last["actual_remaining"].as_u64().expect("actual_remaining"),
+        )
+    }
+
+    login(&mut app, &fx.owner).await;
+    let res = app.get_with_session(&path).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let detail: Value = res.json().await.expect("detail json");
+    assert_eq!(detail["task_counts"]["total"], 2, "所属者は両方を数える");
+    assert_eq!(
+        detail["task_counts"]["in_progress"], 2,
+        "所属者は両方を数える"
+    );
+    assert_eq!(
+        remaining(&detail),
+        (2, 2),
+        "所属者のバーンダウンは両方を数える: {detail}"
+    );
+
+    let detail = anon_json(&app, &path).await;
+    assert_eq!(
+        detail["task_counts"]["total"], 1,
+        "匿名にメンバー限定タスクの件数が漏れた: {detail}"
+    );
+    assert_eq!(
+        detail["task_counts"]["in_progress"], 1,
+        "匿名にメンバー限定タスクの件数が漏れた: {detail}"
+    );
+    assert_eq!(
+        remaining(&detail),
+        (1, 1),
+        "匿名のバーンダウンにメンバー限定タスクが入った: {detail}"
+    );
+}
+
 /// 「メンバーのみ」の切り替えは、値が変わったときだけ履歴と監査ログに 1 行ずつ残り、
 /// 公開読み取りの履歴には出ない（TASK-936）。
 #[tokio::test]
