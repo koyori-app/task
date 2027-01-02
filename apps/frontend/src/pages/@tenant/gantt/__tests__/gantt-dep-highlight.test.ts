@@ -93,6 +93,7 @@ beforeEach(() => {
   seen.length = 0;
 });
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   GET.mockReset();
   page.searchAll = {};
@@ -156,6 +157,19 @@ const highlight = (wrapper: VueWrapper) => chart(wrapper).props('highlightTaskId
 const row = (wrapper: VueWrapper, rowId: string) =>
   wrapper.get(`[data-testid="gantt-row-${rowId}"]`);
 
+/**
+ * 行が :focus-visible に当たるか（keyboard で移した focus か）を、その行の要素に決める。happy-dom は
+ * focus の有無だけで当てるので、押し方の違いを試験ごとに与える。'throw' は :focus-visible を知らぬ
+ * browser（matches が throw する）
+ */
+function focusVisibleOn(element: Element, visible: boolean | 'throw') {
+  vi.spyOn(element, 'matches').mockImplementation((selector: string) => {
+    if (selector !== ':focus-visible') return Element.prototype.matches.call(element, selector);
+    if (visible === 'throw') throw new SyntaxError(`unknown pseudo-class ${selector}`);
+    return visible;
+  });
+}
+
 async function settle() {
   await flushPromises();
   flushFrames();
@@ -182,15 +196,45 @@ describe('依存の辺の強弱と強調', () => {
     expect(highlight(wrapper)).toBeUndefined();
   });
 
-  it('keyboard の focus で強調し、focus が離れると戻す', async () => {
+  it('keyboard で移した focus（:focus-visible）で強調し、focus が離れると戻す', async () => {
     const wrapper = mountPage();
     await settle();
+    focusVisibleOn(row(wrapper, 'a').element, true);
     await row(wrapper, 'a').trigger('focus');
     await settle();
     expect(highlight(wrapper)).toBe('a');
     await row(wrapper, 'a').trigger('blur');
     await settle();
     expect(highlight(wrapper)).toBeUndefined();
+  });
+
+  it('mouse や tap で押した時の focus（:focus-visible に当たらぬ）では強調せぬ', async () => {
+    const wrapper = mountPage();
+    await settle();
+    focusVisibleOn(row(wrapper, 'a').element, false);
+    await row(wrapper, 'a').trigger('focus');
+    await settle();
+    expect(highlight(wrapper)).toBeUndefined();
+  });
+
+  it(':focus-visible を知らぬ browser（matches が throw）では、focus で強調する', async () => {
+    const wrapper = mountPage();
+    await settle();
+    focusVisibleOn(row(wrapper, 'a').element, 'throw');
+    await row(wrapper, 'a').trigger('focus');
+    await settle();
+    expect(highlight(wrapper)).toBe('a');
+  });
+
+  it('立てなかった focus の blur は、hover の強調を消さぬ', async () => {
+    const wrapper = mountPage();
+    await settle();
+    focusVisibleOn(row(wrapper, 'a').element, false);
+    await row(wrapper, 'b').trigger('mouseenter');
+    await row(wrapper, 'a').trigger('focus');
+    await row(wrapper, 'a').trigger('blur');
+    await settle();
+    expect(highlight(wrapper)).toBe('b');
   });
 
   it('担当者で群れた図では、課題の最初の行の id（辺の端の id）を渡す', async () => {

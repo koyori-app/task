@@ -654,6 +654,21 @@ watch(highlightTarget, (next) => {
 });
 onBeforeUnmount(() => cancelAnimationFrame(highlightFrame));
 
+// focus の強調は、keyboard で移した focus（:focus-visible）の時だけ立てる。mouse や tap で押した時も
+// button は focus を受け、離れた後も残るので、それで強調すると消えぬ（mouse の利用者には hover の
+// 強調がある）。:focus-visible を知らぬ browser（matches が throw する）では、keyboard の利用者を
+// 落とさぬよう強調する
+function isFocusVisible(element: Element) {
+  try {
+    return element.matches(':focus-visible');
+  } catch {
+    return true;
+  }
+}
+function onRowFocus(event: FocusEvent, taskId: string) {
+  focusedTaskId.value = isFocusVisible(event.currentTarget as Element) ? taskId : null;
+}
+
 function formatRangeDate(date: string) {
   const [year, month, day] = date.split('-');
   return `${year}/${Number(month)}/${Number(day)}`;
@@ -934,7 +949,7 @@ const LEGEND_BAR = `linear-gradient(to right, ${GANTT_PALETTE.TierLow} 40%, ${GA
                 @click="openTask(byId.get(item.task.id)!)"
                 @mouseenter="hoveredTaskId = item.task.id"
                 @mouseleave="hoveredTaskId = null"
-                @focus="focusedTaskId = item.task.id"
+                @focus="onRowFocus($event, item.task.id)"
                 @blur="focusedTaskId = null"
               >
                 <span class="min-w-0 flex-1">
