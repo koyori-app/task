@@ -90,9 +90,21 @@ const SKIPPED_KEYS = new Set(['stacktrace', 'debug_meta']);
 export const stripUrlQuery = (value: string): string =>
   value.replace(ABSOLUTE_URL_SUFFIX, '$1').replace(RELATIVE_URL_SUFFIX, '$1$2');
 
+// 素の object（`{}` / `Object.create(null)`）だけ降りる。トランザクションの
+// `sdkProcessingMetadata` は SDK の Scope（class の実体）を持ち、そこから client を経て
+// Vue の app の設定（読み専用の `isNativeTag`）まで辿れてしまう。class の実体・関数・Map などは
+// SDK の内部の物で、送る文字列を持たない（送る物は SDK が素の object に直してある）ので辿らない。
+// `sdkProcessingMetadata` 自体は鍵で除かない: 中の `dynamicSamplingContext` は envelope の
+// ヘッダ（`trace`）に載って送られ、transaction の名を持つので、掃く必要がある。
+const isPlainObject = (value: object): boolean => {
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+};
+
 const scrubInPlace = (value: unknown, seen: WeakSet<object>): unknown => {
   if (typeof value === 'string') return stripUrlQuery(value);
   if (value === null || typeof value !== 'object' || seen.has(value)) return value;
+  if (!Array.isArray(value) && !isPlainObject(value)) return value;
   seen.add(value);
   if (Array.isArray(value)) {
     value.forEach((item, index) => {
