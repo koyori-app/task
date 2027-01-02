@@ -130,6 +130,7 @@ export function chartProps(input: ChartInput): {
   progressLine: 'by_row' | 'hidden';
   backend: 'svg' | 'canvas';
   deps: GanttDep[];
+  depEmphasis: 'tiered';
   scrollContainer: HTMLElement | Window | null;
 } {
   return {
@@ -153,6 +154,8 @@ export function chartProps(input: ChartInput): {
     backend: input.backend,
     // 狭い画面では矢印を描かず、行の添えに「依存 N」と「<キー> 待ち」を出す
     deps: input.compact ? [] : input.deps,
+    // 遅れの辺を濃く太く、他の開いた辺を淡く細く描く。済みの辺はそのまま
+    depEmphasis: 'tiered',
     scrollContainer: input.scrollContainer,
   };
 }

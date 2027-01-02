@@ -1,0 +1,242 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ref } from 'vue';
+import { enableAutoUnmount, flushPromises, mount, type VueWrapper } from '@vue/test-utils';
+import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
+import { createPinia } from 'pinia';
+
+// 依存の辺の強弱と強調。一覧の行に hover・focus した課題、無ければ開いている課題の辺を、arc の
+// highlightTaskId に辺の端の id で渡す。広い画面だけ（狭い画面は辺を描かぬ）
+const { GET, page, seen } = vi.hoisted(() => ({
+  GET: vi.fn(),
+  page: { searchAll: {} as Record<string, string[]> },
+  // 図が受けた highlightTaskId の移り（描き直しの数を数える）
+  seen: [] as (string | undefined)[],
+}));
+vi.mock('@vueuse/core', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@vueuse/core')>();
+  const { ref: vueRef } = await import('vue');
+  return { ...actual, useMediaQuery: () => vueRef(true) };
+});
+vi.mock('vike/client/router', () => ({ navigate: vi.fn() }));
+vi.mock('vike-vue/usePageContext', () => ({
+  usePageContext: () => ({
+    routeParams: { tenant: 'acme' },
+    urlParsed: { searchAll: page.searchAll },
+  }),
+}));
+vi.mock('@/composables/useResolvedTenantId', () => ({
+  useResolvedTenantId: () => ({
+    tenantId: ref('tenant-id'),
+    isTenantNotFound: ref(false),
+    isResolving: ref(false),
+    isError: ref(false),
+  }),
+}));
+vi.mock('@/composables/useResolvedProjectId', () => ({
+  useResolvedProjectId: () => ({
+    projectId: ref('p-eng'),
+    isProjectNotFound: ref(false),
+    isResolving: ref(false),
+    isError: ref(false),
+  }),
+}));
+vi.mock('@/lib/api-vue-query', () => ({ fetchClient: { GET } }));
+vi.mock('@koyori-app/arc-vue', async () => {
+  const { defineComponent, h, watch } = await import('vue');
+  return {
+    GanttChart: defineComponent({
+      name: 'GanttChart',
+      props: ['tasks', 'today', 'deps', 'scrollContainer', 'highlightTaskId', 'depEmphasis'],
+      emits: ['task-click'],
+      setup: (props) => {
+        watch(
+          () => props.highlightTaskId,
+          (id) => seen.push(id),
+        );
+        return () => h('div');
+      },
+    }),
+  };
+});
+vi.mock('@koyori-app/arc-vue/style.css', () => ({}));
+vi.mock('@/components/tasks/TaskDetailOverlay.vue', async () => {
+  const { defineComponent, h } = await import('vue');
+  return {
+    __esModule: true,
+    default: defineComponent({ name: 'TaskDetailOverlay', setup: () => () => h('div') }),
+  };
+});
+
+import Page from '../+Page.vue';
+
+enableAutoUnmount(afterEach);
+
+// 描き直しの一こま（requestAnimationFrame）は手で進める
+let frames: Map<number, FrameRequestCallback>;
+let nextFrame: number;
+function flushFrames() {
+  const due = [...frames.values()];
+  frames.clear();
+  for (const callback of due) callback(0);
+}
+beforeEach(() => {
+  frames = new Map();
+  nextFrame = 1;
+  vi.stubGlobal('requestIdleCallback', () => 0);
+  vi.stubGlobal('cancelIdleCallback', () => {});
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
+    const id = nextFrame++;
+    frames.set(id, callback);
+    return id;
+  });
+  vi.stubGlobal('cancelAnimationFrame', (id: number) => frames.delete(id));
+  seen.length = 0;
+});
+afterEach(() => {
+  vi.unstubAllGlobals();
+  GET.mockReset();
+  page.searchAll = {};
+  window.history.replaceState(null, '', '/');
+});
+
+const today = new Date();
+const day = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+function task(id: string, key: string, assignees: string[] = []) {
+  return {
+    id,
+    seq_id: Number(key.split('-')[1]),
+    seq_key: key,
+    title: `題 ${key}`,
+    project: { id: 'p-eng', key: 'ENG', name: 'Engineering', is_personal: false },
+    status: { id: 's', name: 'Todo', color: '#888', is_done_state: false },
+    priority: 'Medium',
+    progress_pct: 0,
+    assignees: assignees.map((user_id) => ({ user_id, role: 'assignee' })),
+    planned_start_on: day,
+    soft_deadline: `${day}T12:00:00Z`,
+  };
+}
+// b は alice と bob の二人が担当する（担当者で群れると二つの行に出る）
+const TASKS = [task('a', 'ENG-1', ['u1']), task('b', 'ENG-2', ['u1', 'u2']), task('c', 'ENG-3')];
+const RELATIONS = [
+  { from_task_id: 'a', to_task_id: 'b', type: 'blocks' },
+  { from_task_id: 'b', to_task_id: 'c', type: 'blocks' },
+];
+const MEMBERS = [
+  { id: 'u1', username: 'alice', avatar_url: null },
+  { id: 'u2', username: 'bob', avatar_url: null },
+];
+
+function mountPage() {
+  GET.mockImplementation(async (path: string) => {
+    if (path.endsWith('/schedule/relations')) {
+      return { data: { relations: RELATIONS, truncated: false } };
+    }
+    if (path.endsWith('/schedule/unscheduled/count')) return { data: { total: 0 } };
+    if (path.endsWith('/schedule/unscheduled')) {
+      return { data: { total: 0, tasks: [], members: [], next_cursor: null } };
+    }
+    return {
+      data: {
+        tasks: TASKS,
+        members: MEMBERS,
+        sprints: [],
+        milestones: [],
+        range: { from: '', to: '' },
+        next_cursor: null,
+      },
+    };
+  });
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return mount(Page, { global: { plugins: [[VueQueryPlugin, { queryClient }], createPinia()] } });
+}
+
+const chart = (wrapper: VueWrapper) => wrapper.getComponent({ name: 'GanttChart' });
+const highlight = (wrapper: VueWrapper) => chart(wrapper).props('highlightTaskId');
+const row = (wrapper: VueWrapper, rowId: string) =>
+  wrapper.get(`[data-testid="gantt-row-${rowId}"]`);
+
+async function settle() {
+  await flushPromises();
+  flushFrames();
+  await flushPromises();
+}
+
+describe('依存の辺の強弱と強調', () => {
+  it('辺を強弱の階層（tiered）で描かせる', async () => {
+    const wrapper = mountPage();
+    await settle();
+    expect(chart(wrapper).props('depEmphasis')).toBe('tiered');
+    expect(chart(wrapper).props('deps')).toHaveLength(2);
+    expect(highlight(wrapper)).toBeUndefined();
+  });
+
+  it('一覧の行に hover すると、その課題の辺を強調し、離れると戻す', async () => {
+    const wrapper = mountPage();
+    await settle();
+    await row(wrapper, 'b').trigger('mouseenter');
+    await settle();
+    expect(highlight(wrapper)).toBe('b');
+    await row(wrapper, 'b').trigger('mouseleave');
+    await settle();
+    expect(highlight(wrapper)).toBeUndefined();
+  });
+
+  it('keyboard の focus で強調し、focus が離れると戻す', async () => {
+    const wrapper = mountPage();
+    await settle();
+    await row(wrapper, 'a').trigger('focus');
+    await settle();
+    expect(highlight(wrapper)).toBe('a');
+    await row(wrapper, 'a').trigger('blur');
+    await settle();
+    expect(highlight(wrapper)).toBeUndefined();
+  });
+
+  it('担当者で群れた図では、課題の最初の行の id（辺の端の id）を渡す', async () => {
+    page.searchAll = { group: ['assignee'] };
+    const wrapper = mountPage();
+    await settle();
+    // b は alice（u1）と bob（u2）の二つの行に出る。辺は名の順で先の alice の行を結ぶ
+    expect(chart(wrapper).props('deps')).toContainEqual(
+      expect.objectContaining({ blocker_task_id: 'a:u1', blocked_task_id: 'b:u1' }),
+    );
+    await row(wrapper, 'b:u2').trigger('mouseenter');
+    await settle();
+    expect(highlight(wrapper)).toBe('b:u1');
+  });
+
+  it('開いている課題の辺は、hover が無い間も強調し、hover が先に立つ', async () => {
+    const wrapper = mountPage();
+    await settle();
+    await row(wrapper, 'a').trigger('click');
+    await settle();
+    expect(highlight(wrapper)).toBe('a');
+    await row(wrapper, 'c').trigger('mouseenter');
+    await settle();
+    expect(highlight(wrapper)).toBe('c');
+    await row(wrapper, 'c').trigger('mouseleave');
+    await settle();
+    expect(highlight(wrapper)).toBe('a');
+  });
+
+  it('行から行へ速く移る時は、間の「強調なし」を描かず、一こまに一度だけ描き直す', async () => {
+    const wrapper = mountPage();
+    await settle();
+    seen.length = 0;
+    await row(wrapper, 'a').trigger('mouseenter');
+    await row(wrapper, 'a').trigger('mouseleave');
+    await row(wrapper, 'b').trigger('mouseenter');
+    await settle();
+    expect(seen).toEqual(['b']);
+  });
+
+  it('依存の矢印を切ると、強調も渡さぬ', async () => {
+    page.searchAll = { deps: ['off'] };
+    const wrapper = mountPage();
+    await settle();
+    await row(wrapper, 'b').trigger('mouseenter');
+    await settle();
+    expect(highlight(wrapper)).toBeUndefined();
+  });
+});

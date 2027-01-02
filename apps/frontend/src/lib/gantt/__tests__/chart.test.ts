@@ -60,6 +60,8 @@ describe('chartRows と chartHeight', () => {
       expect(props.scrollContainer).toBe(window);
       expect('deviceTier' in props).toBe(false);
       expect(props.deps).toEqual(compact ? [] : DEPS);
+      // 辺は強弱の階層で描く（遅れの辺を濃く、他の開いた辺を淡く）
+      expect(props.depEmphasis).toBe('tiered');
     }
   });
 });

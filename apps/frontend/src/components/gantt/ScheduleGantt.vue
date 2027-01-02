@@ -47,7 +47,7 @@ import {
   SCHEDULE_PATH,
   SCHEDULE_RELATIONS_PATH,
 } from '@/lib/calendar/schedule';
-import { dependencyEdges } from '@/lib/gantt/dependencies';
+import { dependencyEdges, edgeEndIds } from '@/lib/gantt/dependencies';
 import { horizontalScrollerIn, scrollParentOf } from '@/lib/gantt/scroll-parent';
 import { addDays, dateInZone } from '@/lib/calendar/timeline';
 import {
@@ -625,6 +625,35 @@ function onOverlayOpenChange(open: boolean) {
   selectedTaskId.value = next;
 }
 
+// ---- 依存の辺の強調: 一覧の行に hover・focus した課題、無ければ開いている課題の辺を濃く描く ----
+// arc の強調は辺の端の id（`edgeEndIds`。担当者で群れた図では行の id）で引く。一覧の行の課題は
+// 担当者の数だけ幾つも出るが、辺はその課題の最初の行を結ぶので、どの行に乗っても同じ辺が濃くなる
+const hoveredTaskId = ref<string | null>(null);
+const focusedTaskId = ref<string | null>(null);
+const selectedTask = computed(() =>
+  overlayOpenSeqKey.value
+    ? scheduleTasks.value.find((task) => task.seq_key === overlayOpenSeqKey.value)
+    : undefined,
+);
+const edgeEnds = computed(() => edgeEndIds(layout.value));
+const highlightTarget = computed(() => {
+  // 辺を描かぬ時（切った時と狭い画面）は強調も渡さぬ
+  if (!dependenciesOn.value || compact.value) return undefined;
+  const taskId = hoveredTaskId.value ?? focusedTaskId.value ?? selectedTask.value?.id;
+  return taskId ? edgeEnds.value.get(taskId) : undefined;
+});
+// 図の描き直しは一こまに一度にまとめる。一覧の上を速く動かすと、離れた行の leave と次の行の
+// enter が続けて来るので、間の「強調なし」を描かずに次の行の強調だけを描く
+const highlightTaskId = ref<string | undefined>(highlightTarget.value);
+let highlightFrame = 0;
+watch(highlightTarget, (next) => {
+  cancelAnimationFrame(highlightFrame);
+  highlightFrame = requestAnimationFrame(() => {
+    highlightTaskId.value = next;
+  });
+});
+onBeforeUnmount(() => cancelAnimationFrame(highlightFrame));
+
 function formatRangeDate(date: string) {
   const [year, month, day] = date.split('-');
   return `${year}/${Number(month)}/${Number(day)}`;
@@ -901,7 +930,12 @@ const LEGEND_BAR = `linear-gradient(to right, ${GANTT_PALETTE.TierLow} 40%, ${GA
                 class="flex w-full items-center gap-1.5 border-t border-border/60 px-2 text-left hover:bg-muted/40"
                 :style="{ height: `${rowH}px` }"
                 :title="item.task.title"
+                :data-testid="`gantt-row-${item.rowId}`"
                 @click="openTask(byId.get(item.task.id)!)"
+                @mouseenter="hoveredTaskId = item.task.id"
+                @mouseleave="hoveredTaskId = null"
+                @focus="focusedTaskId = item.task.id"
+                @blur="focusedTaskId = null"
               >
                 <span class="min-w-0 flex-1">
                   <span class="block font-mono text-[11px] leading-tight text-muted-foreground">
@@ -929,7 +963,11 @@ const LEGEND_BAR = `linear-gradient(to right, ${GANTT_PALETTE.TierLow} 40%, ${GA
           ref="chartBox"
           class="relative min-w-0 flex-1 touch-pan-y touch-pinch-zoom overflow-x-auto overscroll-x-contain [&_.koyori-gantt-scroll]:touch-pan-y [&_.koyori-gantt-scroll]:touch-pinch-zoom"
         >
-          <GanttChart v-bind="chart" @task-click="onTaskClick" />
+          <GanttChart
+            v-bind="chart"
+            :highlight-task-id="highlightTaskId"
+            @task-click="onTaskClick"
+          />
           <!-- 狭い画面: 題と群れの見出しを図の行の上に重ねる -->
           <template v-if="compact">
             <template

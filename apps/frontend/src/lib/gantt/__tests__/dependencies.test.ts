@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 
-import { dependencyEdges, dependencyState, type ScheduleRelation } from '../dependencies';
+import {
+  dependencyEdges,
+  dependencyState,
+  edgeEndIds,
+  type ScheduleRelation,
+} from '../dependencies';
 import { layoutGantt, type GanttSource, type LayoutOptions } from '../layout';
 
 const TZ = 'Asia/Tokyo';
@@ -241,5 +246,44 @@ describe('済んだ棒の「待ち」', () => {
     });
     expect(out).toEqual([{ blocker_task_id: 'a', blocked_task_id: 'b', state: 'normal' }]);
     expect(marks.get('b')?.waitingFor).toEqual([]);
+  });
+});
+
+describe('edgeEndIds', () => {
+  it('プロジェクトで群れた図では、辺の端の id は課題の id', () => {
+    // 行の並びは日付の順なので、課題ごとに見る
+    expect(Object.fromEntries(edgeEndIds(layout()))).toEqual({
+      a: 'a',
+      b: 'b',
+      c: 'c',
+      d: 'd',
+      m: 'm',
+    });
+  });
+
+  it('担当者で群れた図では、課題が最初に出る行の id（課題の id:利用者の id）', () => {
+    const ids = edgeEndIds(layout({ groupBy: 'assignee' }));
+    // b は alice（u1）と bob（u2）の群れに出る。名の順で alice が先
+    expect(ids.get('b')).toBe('b:u1');
+    expect(ids.get('c')).toBe('c:u2');
+    // 担当の無い d は「担当なし」の群れの行で、課題の id のまま
+    expect(ids.get('d')).toBe('d');
+  });
+
+  it('畳んだ群れの中にしか出ぬ課題は、図に行が無いので引かぬ', () => {
+    const ids = edgeEndIds(layout({ collapsed: new Set(['p-mob']) }));
+    expect(ids.has('m')).toBe(false);
+    expect(ids.get('a')).toBe('a');
+  });
+
+  it('辺を組む時の端の id と同じ id を返す', () => {
+    const over = { groupBy: 'assignee' as const };
+    const ids = edgeEndIds(layout(over));
+    const { edges: out } = edges([rel('a', 'b'), rel('b', 'c'), rel('d', 'm')], over);
+    for (const edge of out) {
+      expect([...ids.values()]).toContain(edge.blocker_task_id);
+      expect([...ids.values()]).toContain(edge.blocked_task_id);
+    }
+    expect(out[0]).toMatchObject({ blocker_task_id: ids.get('a'), blocked_task_id: ids.get('b') });
   });
 });
