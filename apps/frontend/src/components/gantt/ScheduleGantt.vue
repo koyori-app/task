@@ -12,7 +12,7 @@ import {
   watch,
 } from 'vue';
 import { keepPreviousData, useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/vue-query';
-import { useElementSize, useMediaQuery, useWindowSize } from '@vueuse/core';
+import { useElementSize, useEventListener, useMediaQuery, useWindowSize } from '@vueuse/core';
 import { navigate } from 'vike/client/router';
 import { usePageContext } from 'vike-vue/usePageContext';
 import { GanttChart, type GanttTask } from '@koyori-app/arc-vue';
@@ -47,7 +47,7 @@ import {
   SCHEDULE_PATH,
   SCHEDULE_RELATIONS_PATH,
 } from '@/lib/calendar/schedule';
-import { dependencyEdges } from '@/lib/gantt/dependencies';
+import { dependencyEdges, edgeEndIds } from '@/lib/gantt/dependencies';
 import { horizontalScrollerIn, scrollParentOf } from '@/lib/gantt/scroll-parent';
 import { addDays, dateInZone } from '@/lib/calendar/timeline';
 import {
@@ -625,6 +625,108 @@ function onOverlayOpenChange(open: boolean) {
   selectedTaskId.value = next;
 }
 
+// ---- 依存の辺の強調: 一覧の行に hover・focus した課題、無ければ開いている課題の辺を濃く描く ----
+// arc の強調は辺の端の id（`edgeEndIds`。担当者で群れた図では行の id）で引く。一覧の行の課題は
+// 担当者の数だけ幾つも出るが、辺はその課題の最初の行を結ぶので、どの行に乗っても同じ辺が濃くなる。
+// hover と focus は、乗った行の id（`rowId`）で持つ。担当者で群れた図では同じ課題が幾つもの行に
+// 出るので、課題の id では、どの行から来た強調かが分からぬ
+const hoveredRowId = ref<string | null>(null);
+const focusedRowId = ref<string | null>(null);
+// 一覧に描いている行（畳んでおらぬ群れの行）。行は範囲の送り、群れの開閉、絞り込み、取り直しで
+// 一覧から消え、消えた行には mouseleave も blur も来ない。消えた行の hover と focus は、ここで解く。
+// 「一覧に在る行の時だけ有効」と computed で読む形では、範囲を戻して行が戻ると、乗っておらぬ
+// 行の強調がまた立つので、状態ごと解く
+const listedRowIds = computed(
+  () =>
+    new Set(
+      layout.value.groups.flatMap((group) =>
+        group.collapsed ? [] : group.items.map((item) => item.rowId),
+      ),
+    ),
+);
+watch(listedRowIds, (rows) => {
+  if (hoveredRowId.value && !rows.has(hoveredRowId.value)) hoveredRowId.value = null;
+  if (focusedRowId.value && !rows.has(focusedRowId.value)) focusedRowId.value = null;
+});
+const selectedTask = computed(() =>
+  overlayOpenSeqKey.value
+    ? scheduleTasks.value.find((task) => task.seq_key === overlayOpenSeqKey.value)
+    : undefined,
+);
+const edgeEnds = computed(() => edgeEndIds(layout.value));
+const highlightTarget = computed(() => {
+  // 辺を描かぬ時（切った時と狭い画面）は強調も渡さぬ
+  if (!dependenciesOn.value || compact.value) return undefined;
+  const rowId = hoveredRowId.value ?? focusedRowId.value;
+  const taskId = rowId ? taskIdOfRow(rowId) : selectedTask.value?.id;
+  return taskId ? edgeEnds.value.get(taskId) : undefined;
+});
+// 図の描き直しは一こまに一度にまとめる。一覧の上を速く動かすと、離れた行の leave と次の行の
+// enter が続けて来るので、間の「強調なし」を描かずに次の行の強調だけを描く。
+// 図を押している間（pointerdown から離すまで）は描き直さず、離した後に最新の強調を一度だけ描く。
+// arc-vue は強調が変わると SVG を丸ごと差し替えるので、押している間に描き直すと、押した棒の要素が
+// 離す前に消え、click が届かず課題が開かぬ（行の focus の強調は、棒を押した mousedown の blur で
+// 外れる）
+const highlightTaskId = ref<string | undefined>(highlightTarget.value);
+// 押し始めた pointer の id。null は押していない。別の指やペンの pointer が押し離ししても、押し始めた
+// pointer を離すまでは保留を続ける
+const chartPressedPointerId = ref<number | null>(null);
+let highlightFrame = 0;
+function drawHighlight() {
+  cancelAnimationFrame(highlightFrame);
+  if (chartPressedPointerId.value !== null) return;
+  highlightFrame = requestAnimationFrame(() => {
+    highlightTaskId.value = highlightTarget.value;
+  });
+}
+watch(highlightTarget, drawHighlight);
+function onChartPointerDown(event: PointerEvent) {
+  // 押している間の別の pointer の pointerdown は、保留を続けるだけ（押し始めた id を上書きせぬ）
+  if (chartPressedPointerId.value === null) chartPressedPointerId.value = event.pointerId;
+  cancelAnimationFrame(highlightFrame);
+}
+// 押し始めた pointer を離した時（図の外で離した時も）、その押しを取り消された時、その pointer が
+// ボタンを離したまま動いた時（離した pointerup が窓の外に落ちた時）と、窓が focus を失った時
+// （id によらず）に解く。click は pointerup の後に来るので、解くのは次の task に回す（click と
+// taskClick を描き直しの前に済ませる）
+let releaseTimer: ReturnType<typeof setTimeout> | undefined;
+function releaseChartPress() {
+  if (chartPressedPointerId.value === null) return;
+  clearTimeout(releaseTimer);
+  releaseTimer = setTimeout(() => {
+    chartPressedPointerId.value = null;
+    drawHighlight();
+  }, 0);
+}
+function releaseChartPressOf(event: PointerEvent) {
+  if (event.pointerId !== chartPressedPointerId.value) return;
+  if (event.type === 'pointermove' && event.buttons !== 0) return;
+  releaseChartPress();
+}
+useEventListener(window, 'pointerup', releaseChartPressOf, { capture: true });
+useEventListener(window, 'pointercancel', releaseChartPressOf, { capture: true });
+useEventListener(window, 'pointermove', releaseChartPressOf, { capture: true, passive: true });
+useEventListener(window, 'blur', releaseChartPress);
+onBeforeUnmount(() => {
+  cancelAnimationFrame(highlightFrame);
+  clearTimeout(releaseTimer);
+});
+
+// focus の強調は、keyboard で移した focus（:focus-visible）の時だけ立てる。mouse や tap で押した時も
+// button は focus を受け、離れた後も残るので、それで強調すると消えぬ（mouse の利用者には hover の
+// 強調がある）。:focus-visible を知らぬ browser（matches が throw する）では、keyboard の利用者を
+// 落とさぬよう強調する
+function isFocusVisible(element: Element) {
+  try {
+    return element.matches(':focus-visible');
+  } catch {
+    return true;
+  }
+}
+function onRowFocus(event: FocusEvent, rowId: string) {
+  focusedRowId.value = isFocusVisible(event.currentTarget as Element) ? rowId : null;
+}
+
 function formatRangeDate(date: string) {
   const [year, month, day] = date.split('-');
   return `${year}/${Number(month)}/${Number(day)}`;
@@ -901,7 +1003,12 @@ const LEGEND_BAR = `linear-gradient(to right, ${GANTT_PALETTE.TierLow} 40%, ${GA
                 class="flex w-full items-center gap-1.5 border-t border-border/60 px-2 text-left hover:bg-muted/40"
                 :style="{ height: `${rowH}px` }"
                 :title="item.task.title"
+                :data-testid="`gantt-row-${item.rowId}`"
                 @click="openTask(byId.get(item.task.id)!)"
+                @mouseenter="hoveredRowId = item.rowId"
+                @mouseleave="hoveredRowId = null"
+                @focus="onRowFocus($event, item.rowId)"
+                @blur="focusedRowId = null"
               >
                 <span class="min-w-0 flex-1">
                   <span class="block font-mono text-[11px] leading-tight text-muted-foreground">
@@ -928,8 +1035,13 @@ const LEGEND_BAR = `linear-gradient(to right, ${GANTT_PALETTE.TierLow} 40%, ${GA
         <div
           ref="chartBox"
           class="relative min-w-0 flex-1 touch-pan-y touch-pinch-zoom overflow-x-auto overscroll-x-contain [&_.koyori-gantt-scroll]:touch-pan-y [&_.koyori-gantt-scroll]:touch-pinch-zoom"
+          @pointerdown.capture="onChartPointerDown"
         >
-          <GanttChart v-bind="chart" @task-click="onTaskClick" />
+          <GanttChart
+            v-bind="chart"
+            :highlight-task-id="highlightTaskId"
+            @task-click="onTaskClick"
+          />
           <!-- 狭い画面: 題と群れの見出しを図の行の上に重ねる -->
           <template v-if="compact">
             <template

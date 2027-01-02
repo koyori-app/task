@@ -5,6 +5,7 @@ import { createPinia, setActivePinia } from 'pinia';
 import { QueryClient, VUE_QUERY_CLIENT } from '@tanstack/vue-query';
 import GanttPage from '@/pages/@tenant/gantt/+Page.vue';
 import type { components } from '@/generated/api';
+import { htmlTheme } from '../html-theme';
 
 type ScheduleTask = components['schemas']['ScheduleTask'];
 
@@ -389,6 +390,75 @@ export const DependencyToggle: Story = {
     await userEvent.click(canvas.getByRole('switch', { name: '依存の矢印' }));
     await waitFor(() => expect(canvas.queryByTestId('gantt-legend-dependency')).toBeNull());
   },
+};
+
+// 依存の多い図（24 件の課題、26 本の辺）。遅れの辺と済みの辺、点の行（予定開始の無い課題）と
+// 厳守の菱形を含む。辺は強弱の階層（tiered）で描き、一覧の行に hover・focus した課題の辺を濃くする
+const PROJECTS = [PROJECT_ENG, PROJECT_DOC];
+const denseTasks: ScheduleTask[] = Array.from({ length: 24 }, (_, i) => {
+  const seq = 100 + i;
+  const start = 6 + ((i * 5) % 13); // 7/6〜7/18
+  const length = 2 + (i % 5);
+  const date = (d: number) => `2026-07-${String(d).padStart(2, '0')}`;
+  return task(seq, {
+    title: `依存の図 ${i + 1}`,
+    project: PROJECTS[i % 2]!,
+    status: i % 7 === 3 ? DONE : TODO,
+    progress_pct: i % 7 === 3 ? 100 : (i * 17) % 90,
+    // 六つに一つは予定開始を置かず、目安の日の点で描く
+    ...(i % 6 === 5 ? {} : { planned_start_on: date(start) }),
+    soft_deadline: `${date(start + length)}T00:00:00Z`,
+    ...(i % 5 === 0 ? { hard_deadline: `${date(start + length + 2)}T00:00:00Z` } : {}),
+    assignees: [{ user_id: members[i % 3]!.id, role: 'primary' }],
+  });
+});
+const denseRelations = denseTasks
+  .flatMap((t, i) =>
+    [1, 3]
+      .map((step) => denseTasks[i + step])
+      .filter((next): next is ScheduleTask => !!next)
+      .map((next) => ({ from_task_id: t.id, to_task_id: next.id })),
+  )
+  .slice(0, 26);
+
+async function playDependencyEmphasis(canvasElement: HTMLElement) {
+  const canvas = within(canvasElement);
+  const row = (await canvas.findByText('依存の図 2')).closest('button')!;
+  const strong = () => canvasElement.querySelector('svg path[stroke-width="2.5"]');
+  await waitFor(() =>
+    expect(canvasElement.querySelector('svg path[stroke-dasharray]')).not.toBeNull(),
+  );
+  await expect(strong()).toBeNull();
+  // keyboard の focus で、その課題の辺が濃く太くなり、離れると戻る
+  row.focus();
+  await waitFor(() => expect(strong()).not.toBeNull());
+  row.blur();
+  await waitFor(() => expect(strong()).toBeNull());
+  await userEvent.hover(row);
+  await waitFor(() => expect(strong()).not.toBeNull());
+  await userEvent.unhover(row);
+  await waitFor(() => expect(strong()).toBeNull());
+}
+
+export const DependencyEmphasis: Story = {
+  name: '依存の辺の強弱と強調（暗い表示）',
+  decorators: [withContext()],
+  beforeEach: () => createMockFetch({ tasks: denseTasks, relations: denseRelations }),
+  play: async ({ canvasElement }) => playDependencyEmphasis(canvasElement),
+};
+
+export const DependencyEmphasisLight: Story = {
+  name: '依存の辺の強弱と強調（明るい表示）',
+  decorators: [withContext()],
+  beforeEach: () => {
+    const restoreTheme = htmlTheme('light')();
+    const restoreFetch = createMockFetch({ tasks: denseTasks, relations: denseRelations });
+    return () => {
+      restoreFetch();
+      restoreTheme();
+    };
+  },
+  play: async ({ canvasElement }) => playDependencyEmphasis(canvasElement),
 };
 
 async function playUnscheduledDrawerScroll(canvasElement: HTMLElement) {

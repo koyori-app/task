@@ -16,8 +16,8 @@ allowBuilds:
   vue-demi: true
 catalog:
   '@floating-ui/dom': 1.8.0
-  '@koyori-app/arc': 0.1.0-alpha.9
-  '@koyori-app/arc-vue': 0.1.0-alpha.9
+  '@koyori-app/arc': 0.1.0-alpha.11
+  '@koyori-app/arc-vue': 0.1.0-alpha.11
   '@koyori-app/ui-vue': 0.16.0
   '@lezer/highlight': 1.2.5
   '@tiptap/core': 3.35.1
@@ -47,8 +47,8 @@ catalog:
 minimumReleaseAgeExclude:
   - '@koyori-app/openapi-vue-query'
   - '@koyori-app/ui-vue'
-  - '@koyori-app/arc@0.1.0-alpha.9'
-  - '@koyori-app/arc-vue@0.1.0-alpha.9'
+  - '@koyori-app/arc@0.1.0-alpha.11'
+  - '@koyori-app/arc-vue@0.1.0-alpha.11'
 overrides:
   vite: 'catalog:'
   # pdfjs-dist の任意の依存。Node 向けの native 部品で、ブラウザで動かす物には要らぬので入れぬ

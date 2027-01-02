@@ -58,6 +58,23 @@ export function dependencyState(
 }
 
 /**
+ * 課題の id から、辺の端の id へ。辺は、その課題が図に最初に出る行（担当者で群れて一つの課題が
+ * 幾つも出る時は最初の行）を結ぶので、辺の端の id はその行の id（`GanttListItem.rowId`）になる。
+ * 担当者で群れた図では `課題の id:利用者の id` の形で、課題の id とは違う。畳んだ群れの中にしか
+ * 出ぬ課題は図に行が無いので入れぬ。
+ */
+export function edgeEndIds(layout: GanttLayout): Map<string, string> {
+  const ids = new Map<string, string>();
+  for (const group of layout.groups) {
+    if (group.collapsed) continue;
+    for (const item of group.items) {
+      if (!ids.has(item.task.id)) ids.set(item.task.id, item.rowId);
+    }
+  }
+  return ids;
+}
+
+/**
  * 予定の関係を、arc へ渡す辺と、狭い画面の行の印に組む（cmd_426 の六つの決め）。
  *
  * - 両端が図の行にある辺は、その行（担当者で群れて一つの課題が幾つも出る時は最初の行）を結ぶ。
@@ -71,21 +88,20 @@ export function dependencyEdges(input: DependencyInput): {
   marks: Map<string, DependencyMark>;
 } {
   const byId = new Map(input.tasks.map((task) => [task.id, task]));
-  // 課題の id から、図に出る最初の行と、畳んだ群れの見出しの行の番号へ
-  const rowOf = new Map<string, string>();
+  // 課題の id から、図に出る最初の行（辺の端の id）と、畳んだ群れの見出しの行の番号へ
+  const rowOf = edgeEndIds(input.layout);
   const collapsedRowOf = new Map<string, number>();
   let rowIndex = 0;
   for (const group of input.layout.groups) {
     const groupRow = rowIndex;
     rowIndex += 1;
-    for (const item of group.items) {
-      if (group.collapsed) {
-        if (!collapsedRowOf.has(item.task.id)) collapsedRowOf.set(item.task.id, groupRow);
-        continue;
-      }
-      if (!rowOf.has(item.task.id)) rowOf.set(item.task.id, item.rowId);
+    if (!group.collapsed) {
+      rowIndex += group.items.length;
+      continue;
     }
-    if (!group.collapsed) rowIndex += group.items.length;
+    for (const item of group.items) {
+      if (!collapsedRowOf.has(item.task.id)) collapsedRowOf.set(item.task.id, groupRow);
+    }
   }
 
   const edges: DependencyEdge[] = [];
