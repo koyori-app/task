@@ -1,6 +1,7 @@
 import * as Sentry from '@sentry/vue';
 import type { App } from 'vue';
 import { isAuthPagePath } from '@/lib/auth-pages';
+import { routeTransactionNamesIntegration } from '@/lib/sentry-route-names';
 
 const DEFAULT_TRACES_SAMPLE_RATE = 0.1;
 
@@ -165,6 +166,8 @@ export const sentryBrowserConfig = (app: App) => {
       environment: import.meta.env.PUBLIC_ENV__SENTRY_ENVIRONMENT || import.meta.env.MODE,
       // browserTracingIntegration が無いと fetch / XHR に trace ヘッダが付かない
       integrations: [
+        // 名を直す hook は browserTracingIntegration の処理より前に走らせる（並び順が要る）
+        routeTransactionNamesIntegration(),
         Sentry.browserTracingIntegration(),
         // SDK 11 の既定（'page'）は遷移で session を作り直さない。v10 と同じく遷移ごとに作る
         Sentry.browserSessionIntegration({ lifecycle: 'route' }),
