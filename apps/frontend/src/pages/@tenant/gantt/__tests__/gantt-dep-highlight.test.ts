@@ -170,6 +170,15 @@ function focusVisibleOn(element: Element, visible: boolean | 'throw') {
   });
 }
 
+const group = (wrapper: VueWrapper, key: string) =>
+  wrapper.get(`[data-testid="gantt-group-${key}"]`);
+// 図の箱（GanttChart を包む、押しを受ける要素）を押す
+async function pressChart(wrapper: VueWrapper) {
+  chart(wrapper).element.parentElement!.dispatchEvent(new Event('pointerdown'));
+  await flushPromises();
+}
+const nextTask = () => new Promise((resolve) => setTimeout(resolve, 0));
+
 async function settle() {
   await flushPromises();
   flushFrames();
@@ -282,5 +291,97 @@ describe('依存の辺の強弱と強調', () => {
     await row(wrapper, 'b').trigger('mouseenter');
     await settle();
     expect(highlight(wrapper)).toBeUndefined();
+  });
+
+  it('乗った行が一覧から消えると hover の強調を解き、行が戻っても立てぬ', async () => {
+    const wrapper = mountPage();
+    await settle();
+    await row(wrapper, 'a').trigger('mouseenter');
+    await settle();
+    expect(highlight(wrapper)).toBe('a');
+    // 群れを畳むと行が消える（消えた行には mouseleave が来ない）
+    await group(wrapper, 'p-eng').trigger('click');
+    await settle();
+    expect(highlight(wrapper)).toBeUndefined();
+    await group(wrapper, 'p-eng').trigger('click');
+    await settle();
+    expect(highlight(wrapper)).toBeUndefined();
+  });
+
+  it('担当者で群れた図で乗った行の群れを畳むと、別の群れの同じ課題の行に解決されぬ', async () => {
+    page.searchAll = { group: ['assignee'] };
+    const wrapper = mountPage();
+    await settle();
+    await row(wrapper, 'b:u2').trigger('mouseenter');
+    await settle();
+    expect(highlight(wrapper)).toBe('b:u1');
+    // bob の群れ（u2）を畳む。b は alice の群れにも出るが、乗っていた行は消えた
+    await group(wrapper, 'u2').trigger('click');
+    await settle();
+    expect(highlight(wrapper)).toBeUndefined();
+  });
+
+  it('focus した行が一覧から消えると focus の強調を解き、行が戻っても立てぬ', async () => {
+    const wrapper = mountPage();
+    await settle();
+    focusVisibleOn(row(wrapper, 'a').element, true);
+    await row(wrapper, 'a').trigger('focus');
+    await settle();
+    expect(highlight(wrapper)).toBe('a');
+    await group(wrapper, 'p-eng').trigger('click');
+    await settle();
+    expect(highlight(wrapper)).toBeUndefined();
+    await group(wrapper, 'p-eng').trigger('click');
+    await settle();
+    expect(highlight(wrapper)).toBeUndefined();
+  });
+
+  it('消えた行の hover は、開いている課題の強調を隠さぬ', async () => {
+    page.searchAll = { group: ['assignee'] };
+    const wrapper = mountPage();
+    await settle();
+    // 担当の無い c を開き、bob の群れの b の行に乗る
+    await row(wrapper, 'c').trigger('click');
+    await row(wrapper, 'b:u2').trigger('mouseenter');
+    await settle();
+    expect(highlight(wrapper)).toBe('b:u1');
+    await group(wrapper, 'u2').trigger('click');
+    await settle();
+    expect(highlight(wrapper)).toBe('c');
+  });
+
+  it('図を押している間は強調を描き直さず、離した後に最新の強調を描く', async () => {
+    const wrapper = mountPage();
+    await settle();
+    focusVisibleOn(row(wrapper, 'a').element, true);
+    await row(wrapper, 'a').trigger('focus');
+    await settle();
+    expect(highlight(wrapper)).toBe('a');
+    // 棒を押すと、mousedown で行の focus が外れる
+    await pressChart(wrapper);
+    await row(wrapper, 'a').trigger('blur');
+    await settle();
+    expect(highlight(wrapper)).toBe('a');
+    window.dispatchEvent(new Event('pointerup'));
+    await nextTask();
+    await settle();
+    expect(highlight(wrapper)).toBeUndefined();
+  });
+
+  it('押しを取り消された時と、窓が focus を失った時も、押している間の保留を解く', async () => {
+    const wrapper = mountPage();
+    await settle();
+    for (const release of ['pointercancel', 'blur']) {
+      await row(wrapper, 'b').trigger('mouseenter');
+      await settle();
+      await pressChart(wrapper);
+      await row(wrapper, 'b').trigger('mouseleave');
+      await settle();
+      expect(highlight(wrapper), release).toBe('b');
+      window.dispatchEvent(new Event(release));
+      await nextTask();
+      await settle();
+      expect(highlight(wrapper), release).toBeUndefined();
+    }
   });
 });
